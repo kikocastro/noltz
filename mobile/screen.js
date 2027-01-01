@@ -1,4 +1,4 @@
-import { Notebook, Document, titleOf, folderOf, pathFor } from './notebook.js'
+import { Notebook, Document, titleOf, folderOf, pathFor, sameListing } from './notebook.js'
 import { copyTitle, restore } from './files.js'
 import { Library } from './library.js'
 import { renderRows } from './reader.js'
@@ -14,7 +14,7 @@ export function start(host) {
     const title = $('title')
     const article = $('reader')
     const library = new Library(
-        (path, line, version) => run(() => open(path, line, version)),
+        (path, line, version) => run(() => openListed(path, line, version)),
         path => run(() => actions(path)),
     )
 
@@ -23,11 +23,15 @@ export function start(host) {
     async function run(action) {
         if (busy || $('sheet').open) return
         busy = true
+        const slow = setTimeout(() => document.body.classList.add('busy'), 150)
         try {
             await action()
         } catch (error) {
             toast(error.message)
         } finally {
+            clearTimeout(slow)
+            document.body.classList.remove('busy')
+            $('loading').hidden = true
             busy = false
             if (incoming.length && book) queueMicrotask(receive)
         }
@@ -44,6 +48,8 @@ export function start(host) {
     }
 
     function display(next) {
+        if (mode === 'home' && next !== 'home') library.remember()
+        const returning = mode !== 'home' && next === 'home'
         mode = next
         const editing = mode === 'edit'
         const reading = mode === 'read'
@@ -62,12 +68,14 @@ export function start(host) {
             body.value = title.value = ''
             article.replaceChildren()
             library.draw()
+            if (returning) library.restore()
             return
         }
+        $('here').disabled = !reading
         const copy = doc.path && !book.info.editInPlace
         $('filename').textContent = doc.path ? titleOf(doc.path) : doc.title || 'New note'
         $('save').textContent = copy ? 'Save a copy' : 'Save'
-        $('edit').lastChild.textContent = reading ? (copy ? 'Edit a copy' : 'Edit') : 'Back to editing'
+        $('edit').ariaLabel = reading ? (copy ? 'Edit a copy' : 'Edit') : 'Back to editing'
         status(mode === 'preview' ? 'Preview' : (doc.folder || book.info.name))
     }
 
@@ -91,7 +99,7 @@ export function start(host) {
         const choices = [['pick', 'Open a folder on this device', 'primary']]
         if (!book?.info.private) choices.push(['private', 'Return to private notes'])
         const op = await choose('Notes folder',
-            'Uninstalling Noltz deletes private notes. In device folders, edits are saved as copies.', choices)
+            'Uninstalling Noltz deletes private notes. Notes in device folders are edited in place.', choices)
         if (op) await libraryAt(await host.request(op), true)
     }
 
@@ -167,6 +175,25 @@ export function start(host) {
         }
         doc = next
         await render(false, line, scroll)
+        if (target) slide(1)
+    }
+
+    // A followed link comes in from the right and Back from the left.
+    function slide(side) {
+        if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
+        article.animate([{ transform: `translateX(${side * 56}px)`, opacity: 0 }, { transform: 'none', opacity: 1 }],
+            { duration: 220, easing: 'cubic-bezier(.2, 0, 0, 1)' })
+    }
+
+    async function openListed(path, line, version) {
+        try {
+            await open(path, line, version)
+        } catch (error) {
+            if (book.info.private) throw error
+            await relist()
+            if (!library.paths.has(path)) throw new Error('This note was moved or deleted.')
+            await open(path, line, version)
+        }
     }
 
     async function follow(target) {
@@ -176,14 +203,20 @@ export function start(host) {
             return
         }
         if (/^[a-z][a-z0-9+.-]*:/i.test(target)) throw new Error('This type of link is unsupported.')
-        if (!book.info.private) {
-            const current = await host.request('list')
-            if (current.workspace !== book.info.workspace || current.warning ||
-                current.notes.length !== library.paths.size || current.notes.some(n => !library.paths.has(n.path))) {
-                throw new Error('The folder changed or is incomplete. Refresh it before opening the link.')
+        // Resolve against the index at hand: listing a device folder takes seconds.
+        // Only a miss pays for a fresh listing.
+        let path = await book.catalog.call('resolve', doc.path, target)
+        if (path) {
+            try {
+                return await open(path, undefined, null, target)
+            } catch (error) {
+                if (book.info.private) throw error
             }
         }
-        const path = await book.catalog.call('resolve', doc.path, target)
+        if (!book.info.private) {
+            await relist()
+            path = await book.catalog.call('resolve', doc.path, target)
+        }
         if (!path) throw new Error('No matching note or multiple matches. Check the path.')
         await open(path, undefined, null, target)
     }
@@ -281,26 +314,71 @@ export function start(host) {
         }
     }
 
-    async function relist() {
-        const listing = await host.request('list')
-        book.close()
-        book = new Notebook(host, listing)
+    function adopt(listing) {
+        const old = book
+        book = new Notebook(host, listing, undefined, old)
+        old.close()
+        if (doc) doc.book = book
         library.show(book, false)
     }
 
-    async function actions(path) {
+    async function relist() {
+        adopt(await host.request('list'))
+    }
+
+    // Another app may have changed the folder. Look without blocking taps, and replace
+    // nothing while a note is being edited.
+    let refreshing = false
+    async function refresh() {
+        if (refreshing || !book || book.info.private) return
+        refreshing = true
+        const from = book
+        try {
+            const listing = await host.request('list')
+            const idle = !busy && !$('sheet').open && (mode === 'home' || mode === 'read')
+            if (book !== from || !idle || sameListing(from.info, listing)) return
+            const seen = doc && from.info.notes.find(n => n.path === doc.path)
+            adopt(listing)
+            const now = doc && library.paths.get(doc.path)
+            if (seen && now && (seen.modified !== now.modified || seen.size !== now.size)) await run(reload)
+        } catch {
+            // The list on screen stays. Opening a note reports what is wrong with it.
+        } finally {
+            refreshing = false
+        }
+    }
+
+    async function reload() {
+        const data = await book.request('read', { path: doc.path })
+        if (data.version === doc.version) return
+        doc = new Document(book, data)
+        await render(false, undefined, article.scrollTop)
+        toast('This note changed. Showing the latest version.')
+    }
+
+    // The same sheet behind a row's button and behind the title of the open note.
+    async function actions(path, reading = false) {
         const name = titleOf(path)
-        const picked = await choose(name, folderOf(path).slice(0, -1) || book.info.name, [
-            ['open', 'Open'], ['rename', 'Rename…'], ['duplicate', 'Duplicate'], ['link', 'Copy link'],
+        const folder = folderOf(path)
+        const picked = await choose(name, folder.slice(0, -1) || book.info.name, [
+            reading ? ['folder', folder ? 'Go to folder' : 'Go to all notes'] : ['open', 'Open'],
+            ['rename', 'Rename…'], ['duplicate', 'Duplicate'], ['link', 'Copy link'],
             ['path', 'Copy path'], ['share', 'Share text'], ['delete', 'Delete', 'danger'],
         ])
         if (picked === 'open') await open(path)
-        if (picked === 'rename') await rename(path)
+        if (picked === 'folder') {
+            display('home')
+            library.open(folder)
+        }
+        if (picked === 'rename') {
+            const to = await rename(path)
+            if (to && reading) await open(to)
+        }
         if (picked === 'duplicate') await duplicate(path)
         if (picked === 'link') await copy(await book.catalog.call('link', path), 'Link copied')
         if (picked === 'path') await copy(path, 'Path copied')
         if (picked === 'share') await host.request('share', { title: name, text: (await book.request('read', { path })).text })
-        if (picked === 'delete') await remove(path)
+        if (picked === 'delete' && await remove(path) && reading) display('home')
     }
 
     async function copy(text, done) {
@@ -333,6 +411,7 @@ export function start(host) {
         await book.request('rename', { path, version, to })
         await relist()
         toast('Note renamed', 1600)
+        return to
     }
 
     async function remove(path) {
@@ -354,6 +433,7 @@ export function start(host) {
                 toast('Note restored', 1600)
             }),
         })
+        return true
     }
 
     async function leaveEditor() {
@@ -374,18 +454,21 @@ export function start(host) {
         }
         if (mode === 'read' && trail.length) {
             const prior = trail.pop()
-            return open(prior.path, undefined, prior.version, null, prior.scroll)
+            await open(prior.path, undefined, prior.version, null, prior.scroll)
+            return slide(-1)
         }
         if (mode !== 'home') return display('home')
         if ($('query').value) {
             $('query').value = ''
             return library.draw()
         }
-        if (library.folder) {
-            library.folder = ''
-            return library.draw()
-        }
+        if (library.folder) return library.up()
         await host.request('exit')
+    }
+
+    function loading(text) {
+        $('loading').lastChild.textContent = text
+        $('loading').hidden = false
     }
 
     function receive() {
@@ -401,9 +484,8 @@ export function start(host) {
 
     function event(name, text) {
         if (name === 'pause' && doc?.dirty) doc.checkpoint(status)
-        if (name === 'resume' && mode === 'home' && book && !book.info.private) {
-            run(async () => libraryAt(await host.request('list')))
-        }
+        if (name === 'resume') refresh()
+        if (name === 'scanning') loading('Reading folder…')
         if (name === 'back') {
             if ($('sheet').open) $('sheet').close()
             else run(back)
@@ -425,6 +507,7 @@ export function start(host) {
     $('location').onclick = () => run(location)
     $('refresh').onclick = () => run(async () => libraryAt(await host.request('list')))
     $('back').onclick = () => run(back)
+    $('here').onclick = () => run(() => actions(doc.path, true))
     $('edit').onclick = () => run(() => edit())
     $('save').onclick = () => run(() => save())
     $('preview').onclick = () => run(() => render(true))

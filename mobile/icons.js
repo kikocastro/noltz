@@ -1,5 +1,7 @@
 const strokes = {
     back: 'M20 12H4m7-7-7 7 7 7',
+    down: 'm7 10 5 5 5-5',
+    chevron: 'm9 6 6 6-6 6',
     plus: 'M12 5v14M5 12h14',
     refresh: 'M20 10a8 8 0 1 0-1.6 7M20 4v6h-6',
     folder: 'M2.5 7V5.5Q2.5 4 4 4h5l2 2h9q1.5 0 1.5 1.5v11Q21.5 20 20 20H4q-1.5 0-1.5-1.5V7M3 9h18',

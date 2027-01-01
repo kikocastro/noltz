@@ -45,16 +45,33 @@ header { display: flex; align-items: center; padding: 8px max(6px, var(--pad) - 
 .scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 var(--pad) 110px }
 .heading { display: flex; align-items: baseline; gap: 14px; padding: 18px 0 }
 h1 { font-size: 2.26rem; font-weight: 680; letter-spacing: -.048em; line-height: 1.17 }
-#total, #progress, .filters { color: var(--dim) }
+#total, #progress { color: var(--dim) }
 .notice { padding: 14px 16px; font-size: .9rem; background: var(--wash); border-radius: 14px; line-height: 1.45; margin-bottom: 12px }
 .search { background: var(--wash); color: var(--dim); display: flex; align-items: center; gap: 12px; padding: 0 16px; min-height: 52px; border-radius: 17px }
 .search i { display: flex }
 .search input { flex: 1; color: var(--ink); height: 48px; padding: 0 }
 .search:focus-within { box-shadow: inset 0 0 0 1.5px var(--accent) }
-.filters { margin: 6px -9px 0; display: flex; justify-content: space-between }
-.filters button { font-size: .85rem; padding: 0 9px; gap: 6px; overflow-wrap: anywhere }
-.filters .icon { width: 17px }
-#sort { flex-shrink: 0 }
+.heading h1 { min-width: 0 }
+#where { max-width: 100%; padding: 0; gap: 4px; justify-content: flex-start; text-align: left }
+#where span { min-width: 0; overflow-wrap: anywhere }
+#where:disabled, #here:disabled { opacity: 1 }
+#where i, #here i { display: flex; flex-shrink: 0 }
+#where .icon { width: 22px; color: var(--dim) }
+#where:disabled .icon, #here:disabled .icon { display: none }
+#crumbs { display: flex; align-items: center; overflow-x: auto; white-space: nowrap; scrollbar-width: none; margin: -14px 0 10px }
+#crumbs[hidden] { display: none }
+#crumbs button { flex-shrink: 0; font-size: .89rem; color: var(--accent); padding: 0 4px }
+#crumbs button:disabled { color: var(--dim); opacity: 1 }
+#crumbs .icon { width: 14px; flex-shrink: 0; color: var(--dim) }
+#views { display: flex; gap: 6px; margin-top: 10px }
+#views[hidden] { display: none }
+#views button { font-size: .85rem; min-height: 36px; padding: 0 14px; border-radius: 12px; color: var(--dim) }
+#views button[aria-pressed="true"] { background: var(--wash); color: var(--accent); font-weight: 600 }
+.folder { width: 100%; justify-content: flex-start; gap: 13px; min-height: 58px; padding: 0; border-radius: 0; border-bottom: 1px solid var(--line); text-align: left }
+.folder b { flex: 1; min-width: 0; font-weight: 600; font-size: 1.04rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.folder span { color: var(--dim); font-size: .85rem }
+.folder .icon { flex-shrink: 0; color: var(--accent) }
+.folder .icon:last-child { width: 16px; color: var(--dim) }
 #progress { font-size: .81rem; padding: 6px 0 }
 #progress:empty { padding: 0 }
 #empty { display: flex; flex-direction: column; align-items: center; text-align: center; margin-top: clamp(0px,10vh,120px) }
@@ -77,10 +94,15 @@ h2 { font-size: 1.48rem; font-weight: 660; letter-spacing: -.035em; overflow-wra
 .entry time, .entry span { font-size: .85rem; font-weight: 400; color: var(--dim) }
 .entry span { grid-column: 1/-1; line-height: 1.46; font-size: .95rem }
 .entry .path { font-size: .79rem; color: var(--accent) }
-.fab { position: absolute; bottom: 22px; right: var(--pad); height: 56px; box-shadow: 0 6px 18px #24145729; border-radius: 19px }
+.fab { position: absolute; bottom: 20px; right: var(--pad); width: 48px; height: 48px; padding: 0; justify-content: center; box-shadow: 0 4px 12px #24145729; border-radius: 16px }
 #note header { border-bottom: 1px solid var(--line) }
 .identity { min-width: 0; flex: 1; line-height: 1.42; padding-right: 5px }
-.identity b { font-size: 1rem; font-weight: 600 }
+.identity { position: relative }
+.identity b { min-width: 0; font-size: 1rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#here { display: flex; align-items: center; gap: 2px; max-width: 100%; min-height: 0; padding: 0; text-align: left; position: static }
+#here::after { content: ""; position: absolute; inset: 0 }
+#here:disabled::after { display: none }
+#here .icon { flex-shrink: 0; width: 17px; color: var(--dim) }
 .identity span { color: var(--dim); font-size: .79rem }
 #save { border-radius: 14px; padding: 0 15px; font-size: .92rem }
 #reader { font-size: 1.09rem; line-height: 1.65; overflow-wrap: anywhere; padding-top: 20px; user-select: text }
@@ -90,6 +112,7 @@ h2 { font-size: 1.48rem; font-weight: 660; letter-spacing: -.035em; overflow-wra
 #reader h1 { font-size: 1.85em }
 #reader h2 { font-size: 1.4em }
 #reader a { color: var(--accent); text-underline-offset: .15em; text-decoration-thickness: 1px }
+#reader a:active { background: var(--tint); border-radius: 4px }
 #reader .blank { height: .81em }
 #reader .quote { border-inline-start: 3px solid var(--accent); padding-inline-start: 14px; color: var(--dim) }
 #reader .front, #reader .table, #reader .code, .mono { font: .9em/1.6 ui-monospace, monospace; background: var(--wash); min-height: 1.6em; padding-inline: .62em }
@@ -110,6 +133,20 @@ h2 { font-size: 1.48rem; font-weight: 660; letter-spacing: -.035em; overflow-wra
 .grip { position: absolute; top: 0; bottom: 0; right: 0; width: 22px; cursor: col-resize; touch-action: none; user-select: none }
 .grip::after { content: ''; position: absolute; top: 22%; bottom: 22%; right: 3px; width: 3px; border-radius: 2px; background: var(--line) }
 .grip:focus-visible::after, .grip:active::after { background: var(--accent) }
+/* On a phone: smaller type, and the first column stays while the rest scrolls.
+   Separate borders, so they travel with the pinned cells. */
+@media (max-width: 599px) {
+    #reader table { font-size: .8em; line-height: 1.35; border-collapse: separate; border-spacing: 0 }
+    #reader th, #reader td { padding: .3em .45em; min-width: 0; border-width: 0 1px 1px 0 }
+    #reader tr:first-of-type > * { border-top-width: 1px }
+    #reader tr > :first-child { border-left-width: 1px; position: sticky; left: 0; z-index: 1; background: var(--bg) }
+    #reader tr > th:first-child { background: linear-gradient(var(--wash), var(--wash)), var(--bg) }
+    #reader th > div, #reader td > div { max-width: 13em }
+    #reader tr > :first-child > div { max-width: 8em }
+    #reader table.sized th > div, #reader table.sized td > div { max-width: none }
+    .grip { width: 16px }
+    .grip::after { opacity: .55 }
+}
 #reader .rule { margin: 1.2em 0; border-top: 1px solid var(--line) }
 .mono { border-radius: 5px; padding: .14em .32em }
 .bold { font-weight: 700 }
@@ -161,3 +198,18 @@ dialog::backdrop { background: #0b081852 }
     @keyframes rise { from { opacity: 0; transform: translateY(12px) } }
 }
 #reader.plain { white-space: pre-wrap; font-family: monospace }
+
+/* Waiting is visible: a bar for a slow action, a spinner while a folder is listed. */
+#busy { position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 5; display: none;
+  overflow: hidden; pointer-events: none; }
+#busy::before { content: ""; display: block; width: 40%; height: 100%; background: var(--accent); }
+body.busy:not(:has(dialog[open])) #busy { display: block; }
+#loading { position: fixed; inset: 0; z-index: 4; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 14px; background: var(--bg); color: var(--dim); }
+#loading i { width: 34px; height: 34px; border-radius: 50%; border: 3px solid var(--line); border-top-color: var(--accent); }
+@media (prefers-reduced-motion: no-preference) {
+  #busy::before { animation: sweep 1s ease-in-out infinite; }
+  #loading i { animation: spin .8s linear infinite; }
+  @keyframes sweep { from { transform: translateX(-100%) } to { transform: translateX(260%) } }
+  @keyframes spin { to { transform: rotate(1turn) } }
+}

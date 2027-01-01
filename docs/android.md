@@ -6,13 +6,15 @@ Personal, offline build for Android 13 and later. The interface is in English. N
 
 - **New note** starts a Markdown file. The same action is available by holding the launcher icon. Sharing plain text or Markdown to Noltz opens an unsaved draft.
 - **On this device** is app-private storage. **Save** commits the note. Editing creates a separate local checkpoint after 250 ms of inactivity. A restart restores a pending draft for review. The last keystrokes can be lost if the process dies first.
-- **Open folder** opens a directory in local device storage using Android's folder picker. Noltz remembers the selected tree. New files can go into an existing folder. An existing file is edited with **Save a copy** because this provider cannot conditionally replace it. A cloud or virtual provider is unsupported.
+- **Open folder** opens a directory in local device storage using Android's folder picker. Noltz remembers the selected tree. New files can go into an existing folder. **Save** replaces an existing file in place, so a sync tool on the same folder sees the edit. A cloud or virtual provider is unsupported.
+- The provider has no compare-and-swap. Before a save Noltz checks that the file still matches what was opened, writes the new bytes beside it, moves the old file aside as `Recovered <id>.md`, checks it again and only then puts the new one in its place. A change by another app refuses the save and offers **Save a copy**. An interrupted save leaves the `Recovered` note in the folder.
+- **Folders** lists one folder at a time with a path above it. Tap the screen title for the whole folder tree, and an open note's title for its actions, including **Go to folder**. **Recent** lists every note below the current folder by date. Search stays inside the folder and offers **Search all folders**.
 - **⋮** beside a note offers **Open**, **Rename…**, **Duplicate**, **Copy link**, **Copy path**, **Share text** and **Delete**. Delete asks first, moves the note into a hidden `.trash` folder in the same workspace and offers **Undo**. Rename does not rewrite links to the note. It says how many point there.
 - The eye opens a read-only preview. Back returns to editing. Tap a task in a saved private note to stage its change, then review and save it. A repeated task can require manual editing.
-- Search ignores accents and case. A folder filter limits the results and sets the destination for new notes. Refresh to see changes by other apps. Unresolved links create nothing.
+- Search ignores accents and case. The current folder limits the results and sets the destination for new notes. Refresh to see changes by other apps. Unresolved links create nothing.
 - The share icon offers text sharing and **Export .md file**. Export creates a new file in a chosen local folder and keeps the current workspace. **Uninstalling deletes private notes and drafts.** Export copies you want to keep first.
 
-The editor shows Markdown source, including unsupported syntax. The preview lays tables out in columns. Drag a column's right border to resize it and double-tap the border to fit it again. Widths last until the app closes and the note's bytes stay as they are. Front matter stays as text. No embedded images, Git review, graph or desktop workspace sync. The reader falls back to source for large documents. Maximum 2 MiB per file, 4,000 notes, 512 folders, 24 path segments and 30,000 directory entries. The content index has a 16 MiB input budget. Search lists up to 100 matches. The UI flags partial listings and incomplete content search.
+The editor shows Markdown source, including unsupported syntax. The preview lays tables out in columns. Drag a column's right border to resize it and double-tap the border to fit it again. Widths last until the app closes and the note's bytes stay as they are. On a narrow screen tables use smaller text and keep the first column in view. Front matter stays as text. No embedded images, Git review, graph or desktop workspace sync. The reader falls back to source for large documents. Maximum 2 MiB per file, 4,000 notes, 512 folders, 24 path segments and 30,000 directory entries. The content index has a 128 MiB input budget. Search lists up to 100 matches. The UI flags partial listings and incomplete content search.
 
 ## Build and update
 
@@ -55,7 +57,7 @@ adb -s "$DEVICE" install --user 0 -r -t app/build/outputs/apk/androidTest/debug/
 adb -s "$DEVICE" shell am instrument --user 0 -w com.kikocastro.noltz.debug.test/com.kikocastro.noltz.SandboxRunner
 ```
 
-Check the instrumentation summary. The runner gives each test disposable private storage. For manual picker tests, choose a throwaway folder containing synthetic Markdown. Check that editing a file produces a distinct copy, refusing an existing destination, and that an export leaves the active folder unchanged.
+Check the instrumentation summary. The runner gives each test disposable private storage. For manual picker tests, choose a throwaway folder containing synthetic Markdown. Check that saving an edit keeps the file's name and folder and leaves no other file behind, that a change made elsewhere while the note is open refuses the save, that **Save a copy** refuses an existing destination, and that an export leaves the active folder unchanged.
 
 ## Port boundaries
 

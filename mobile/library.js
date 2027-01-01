@@ -12,8 +12,23 @@ function when(ms) {
     return (d.toDateString() === new Date().toDateString() ? time : date).format(d)
 }
 
+const parentOf = folder => folderOf(folder.slice(0, -1))
+const nameOf = folder => folder.slice(0, -1).split('/').pop()
+// Segment by segment, so a folder's children stay right under it.
+function byTree(a, b) {
+    const x = a.split('/'), y = b.split('/')
+    for (let i = 0; i < Math.min(x.length, y.length); i++) {
+        const order = alphabet.compare(x[i], y[i])
+        if (order) return order
+    }
+    return x.length - y.length
+}
+
 export class Library {
-    #alphabetical = false
+    // By name, one folder at a time. Otherwise everything below it, newest first.
+    #byName = true
+    #scrolls = new Map()
+    #scroll = 0
     #ticket = 0
     #limit = 80
     #timer
@@ -29,24 +44,32 @@ export class Library {
             clearTimeout(this.#timer)
             this.#timer = setTimeout(() => this.draw(), 120)
         }
-        $('sort').onclick = () => {
-            this.#alphabetical = !this.#alphabetical
-            $('sort').lastChild.textContent = this.#alphabetical ? 'A to Z' : 'Recent'
-            this.draw()
-        }
-        $('scope').onclick = () => this.#scope()
+        $('byName').onclick = () => this.#view(true)
+        $('recent').onclick = () => this.#view(false)
+        $('where').onclick = () => this.#jump()
     }
 
     show(book, reset) {
         this.book = book
         const info = book.info
         this.paths = new Map(book.notes.map(n => [n.path, n]))
+        // Every folder with a note below it, and how many.
+        this.folders = new Map()
+        for (const n of book.notes) {
+            for (let folder = folderOf(n.path); folder; folder = parentOf(folder)) {
+                this.folders.set(folder, (this.folders.get(folder) || 0) + 1)
+            }
+        }
         if (reset) {
             this.folder = ''
+            this.#byName = this.folders.size > 0
             this.#limit = 80
+            this.#scrolls.clear()
+            this.#scroll = 0
             $('query').value = ''
             $('library').scrollTop = 0
         }
+        while (this.folder && !this.folders.has(this.folder)) this.folder = parentOf(this.folder)
         $('workspace').textContent = info.name
         $('warning').textContent = info.warning || ''
         $('warning').hidden = !info.warning
@@ -65,36 +88,85 @@ export class Library {
         })
     }
 
-    async #scope() {
-        const folders = new Set()
-        for (const n of this.book.notes) {
-            let path = folderOf(n.path)
-            while (path) {
-                folders.add(path)
-                path = folderOf(path.slice(0, -1))
-            }
-        }
-        const selected = await choose('Search in', this.book.info.name, [
-            ['', 'All folders'], ...[...folders].sort(alphabet.compare).map(f => [f, f.slice(0, -1)])
+    // A hidden list forgets where it was.
+    remember() { this.#scroll = $('library').scrollTop }
+    restore() { $('library').scrollTop = this.#scroll }
+
+    go(folder, scroll = 0) {
+        this.#scrolls.set(this.folder, $('library').scrollTop)
+        this.folder = folder
+        this.#limit = 80
+        $('query').value = ''
+        this.draw()
+        $('library').scrollTop = scroll
+    }
+
+    open(folder) {
+        this.#byName = this.folders.size > 0
+        this.go(folder)
+    }
+
+    up() {
+        const parent = parentOf(this.folder)
+        this.go(parent, this.#scrolls.get(parent))
+    }
+
+    #view(byName) {
+        this.#byName = byName
+        this.#limit = 80
+        this.draw()
+    }
+
+    async #jump() {
+        const label = (folder, text) => folder === this.folder ? text + '  ✓' : text
+        const picked = await choose('Go to folder', this.book.info.name, [
+            ['', label('', 'All notes')],
+            ...[...this.folders.keys()].sort(byTree).map(f =>
+                [f, label(f, '\u2003'.repeat(f.split('/').length - 2) + nameOf(f))]),
         ])
-        if (selected !== null) {
-            this.folder = selected
-            this.#limit = 80
-            this.draw()
-        }
+        if (picked !== null) this.go(picked)
+    }
+
+    #heading() {
+        $('where').firstElementChild.textContent = this.folder ? nameOf(this.folder) : 'Notes'
+        $('where').disabled = !this.folders.size
+        const crumbs = $('crumbs')
+        crumbs.hidden = !this.folder
+        const path = []
+        for (let folder = this.folder; folder; folder = parentOf(folder)) path.unshift(folder)
+        crumbs.replaceChildren(...['', ...path].flatMap((folder, i) => {
+            const button = element('button', folder ? nameOf(folder) : this.book.info.name)
+            button.disabled = folder === this.folder
+            button.onclick = () => this.go(folder, this.#scrolls.get(folder))
+            return i ? [icon('chevron'), button] : [button]
+        }))
+        crumbs.scrollLeft = crumbs.scrollWidth
+    }
+
+    #folderRow(folder) {
+        const row = element('button', '', 'folder')
+        row.append(icon('folder'), element('b', nameOf(folder)),
+            element('span', String(this.folders.get(folder))), icon('chevron'))
+        row.onclick = () => this.go(folder)
+        return row
     }
 
     async draw() {
         const ticket = ++this.#ticket
         const book = this.book
         const query = $('query').value.trim()
-        $('scope').lastChild.textContent = this.folder.slice(0, -1) || 'All folders'
-        $('sort').hidden = !!query
+        this.#heading()
+        $('byName').textContent = this.folders.size ? 'Folders' : 'A to Z'
+        $('byName').setAttribute('aria-pressed', this.#byName)
+        $('recent').setAttribute('aria-pressed', !this.#byName)
+        $('views').hidden = !!query
         const list = $('entries')
-        const notes = book.notes.filter(n => n.path.startsWith(this.folder))
-        $('total').textContent = notes.length || ''
+        const inside = book.notes.filter(n => n.path.startsWith(this.folder))
+        $('total').textContent = inside.length || ''
         if (!book.notes.length) return list.replaceChildren()
         let hits
+        let notes = inside
+        let folders = []
         if (query) {
             try {
                 hits = await book.catalog.call('search', query, this.folder)
@@ -103,11 +175,16 @@ export class Library {
                 return
             }
         } else {
-            if (this.#alphabetical) notes.sort((a, b) => alphabet.compare(titleOf(a.path), titleOf(b.path)))
+            if (this.#byName) {
+                notes = inside.filter(n => folderOf(n.path) === this.folder)
+                    .sort((a, b) => alphabet.compare(titleOf(a.path), titleOf(b.path)))
+                folders = [...this.folders.keys()].filter(f => parentOf(f) === this.folder).sort(byTree)
+            }
             hits = notes.slice(0, this.#limit)
         }
         if (ticket !== this.#ticket) return
         const rows = document.createDocumentFragment()
+        for (const folder of folders) rows.append(this.#folderRow(folder))
         for (const hit of hits) {
             const note = this.paths.get(hit.path)
             if (!note) continue
@@ -115,7 +192,8 @@ export class Library {
             entry.append(element('b', titleOf(note.path)), element('time', when(note.modified)))
             const preview = hit.excerpt || note.preview
             if (preview) entry.append(element('span', preview))
-            const path = folderOf(note.path).slice(0, -1)
+            // Below the current folder only. The heading already names the rest.
+            const path = folderOf(note.path).slice(this.folder.length, -1)
             if (path) entry.append(element('span', path, 'path'))
             entry.onclick = () => this.#open(note.path, hit.line, query ? note.version : null)
             const more = element('button', '', 'more')
@@ -126,7 +204,12 @@ export class Library {
             row.append(entry, more)
             rows.append(row)
         }
-        if (!hits.length) rows.append(element('p', 'No notes found.', 'muted'))
+        if (!hits.length && !folders.length) rows.append(element('p', 'No notes found.', 'muted'))
+        if (query && this.folder) {
+            const all = element('button', 'Search all folders', 'link')
+            all.onclick = () => { this.folder = ''; this.draw() }
+            rows.append(all)
+        }
         if (!query && hits.length < notes.length) {
             const more = element('button', 'Show more', 'link')
             more.onclick = () => { this.#limit += 80; this.draw() }

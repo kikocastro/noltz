@@ -86,6 +86,43 @@ internal interface NoteTree {
     fun rename(path: String, version: String, to: String): Note
 }
 
+// The calls a provider without compare-and-swap or exclusive rename offers, within one folder.
+internal interface Folder {
+    fun has(name: String): Boolean
+    fun read(name: String): ByteArray
+    // A new file. Never writes over an existing one.
+    fun create(name: String, bytes: ByteArray)
+    // Returns the name the file got. The provider picks another rather than replace a file.
+    fun rename(from: String, to: String): String
+    fun delete(name: String)
+}
+
+// Nothing is truncated. The old file moves aside and is removed only once the new one is in
+// place and the old one still holds what was edited. A crash leaves it as a "Recovered" note.
+internal fun Folder.replace(name: String, bytes: ByteArray, unchanged: (ByteArray) -> Boolean) {
+    if (!has(name) || !unchanged(read(name))) conflict()
+    val staged = ".noltz-${UUID.randomUUID()}.tmp"
+    var left: String? = staged
+    try {
+        create(staged, bytes)
+        val backup = rename(name, "Recovered ${UUID.randomUUID()}.md")
+        try {
+            if (!unchanged(read(backup))) conflict()
+            val placed = rename(staged, name)
+            left = if (placed == name) null else placed
+            if (left != null || !read(name).contentEquals(bytes) || !unchanged(read(backup))) conflict()
+        } catch (e: Exception) {
+            if (has(name) || rename(backup, name) != name) {
+                throw VaultError("Save conflict. The previous version is in $backup.")
+            }
+            throw e
+        }
+        runCatching { delete(backup) }
+    } finally {
+        left?.let { runCatching { delete(it) } }
+    }
+}
+
 internal const val TRASH = ".trash"
 
 // The first free name in the trash, so that an earlier deletion is never replaced.

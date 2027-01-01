@@ -26,13 +26,10 @@ class VaultStore internal constructor(
     })
 
     private val selection = File(state, "selection")
-    private var current: Pair<String, NoteTree>? = null
+    private val trees = HashMap<String, NoteTree>()
 
-    private fun open(location: String): NoteTree {
-        current?.takeIf { it.first == location }?.let { return it.second }
-        val tree = if (location == PRIVATE) LocalNotes(File(state, "notes").toPath()) else selected(location)
-        current = Pair(location, tree)
-        return tree
+    private fun open(location: String): NoteTree = trees.getOrPut(location) {
+        if (location == PRIVATE) LocalNotes(File(state, "notes").toPath()) else selected(location)
     }
 
     private fun draftFile(id: String) = File(state, "draft-$id.json")
@@ -62,7 +59,8 @@ class VaultStore internal constructor(
         }
     }
 
-    private fun list(location: String, switching: Boolean): JSONObject {
+    // Runs under the lock and returns the slow part, which runs outside it.
+    private fun list(location: String, switching: Boolean): () -> JSONObject {
         val id = fingerprint(location)
         val local = location == PRIVATE
         val notes = JSONArray()
@@ -77,51 +75,67 @@ class VaultStore internal constructor(
             warnings.add("Could not read the draft. A copy was kept in private storage.")
             result.put("draft", JSONObject.NULL)
         }
-        try {
-            val tree = open(location)
-            val listing = tree.scan()
-            result.put("name", tree.name).put("editInPlace", tree.editInPlace)
-            for (note in listing.notes) {
-                notes.put(JSONObject().put("path", note.name).put("size", note.size).put("modified", note.modified))
+        val opened = runCatching { open(location) }
+        return {
+            try {
+                val tree = opened.getOrThrow()
+                val listing = tree.scan()
+                result.put("name", tree.name).put("editInPlace", tree.editInPlace)
+                for (note in listing.notes) {
+                    notes.put(JSONObject().put("path", note.name).put("size", note.size).put("modified", note.modified))
+                }
+                if (listing.incomplete) {
+                    warnings.add("Some notes are missing from the list. A folder is inaccessible or a reading limit was reached.")
+                }
+            } catch (e: Exception) {
+                if (switching || local) throw e
+                result.put("name", "Folder unavailable").put("unavailable", true).put("editInPlace", false)
+                warnings.add("Folder access lost. Select the folder again.")
             }
-            if (listing.incomplete) {
-                warnings.add("Some notes are missing from the list. A folder is inaccessible or a reading limit was reached.")
-            }
-        } catch (e: Exception) {
-            if (switching || local) throw e
-            result.put("name", "Folder unavailable").put("unavailable", true).put("editInPlace", false)
-            warnings.add("Folder access lost. Select the folder again.")
+            if (warnings.isNotEmpty()) result.put("warning", warnings.joinToString(" "))
+            if (switching) synchronized(VaultStore::class.java) { selection.replace(location) }
+            result
         }
-        if (warnings.isNotEmpty()) result.put("warning", warnings.joinToString(" "))
-        if (switching) selection.replace(location)
-        return result
     }
 
     // One lock also serializes a previous Activity's last checkpoint with a newly opened
     // Activity. Consult the current choice on disk before accepting any delayed request.
-    fun request(op: String, args: JSONObject): JSONObject = synchronized(VaultStore::class.java) {
-        try {
-            dispatch(op, args)
-        } catch (e: VaultError) {
-            throw e
-        } catch (_: CharacterCodingException) {
-            throw VaultError("Use valid UTF-8 text.")
-        } catch (_: SecurityException) {
-            unavailable()
-        } catch (_: IOException) {
-            throw VaultError("Could not access the file. Check the folder and available space.")
+    fun request(op: String, args: JSONObject): JSONObject =
+        if (op == "list" || op == "select" || op == "private") prepare(op, args)() else locked { dispatch(op, args) }
+
+    // Listing a large folder takes seconds. Choose what to list in order with the other
+    // requests, then let the caller read the folder while notes are still being opened.
+    fun prepare(op: String, args: JSONObject): () -> JSONObject {
+        val scan = locked {
+            Files.createDirectories(state.toPath())
+            when (op) {
+                "select" -> list(args.getString("uri"), true)
+                "private" -> list(PRIVATE, true)
+                else -> list(location(), false)
+            }
         }
+        return { explained(scan) }
     }
+
+    private fun <T> locked(block: () -> T): T = synchronized(VaultStore::class.java) { explained(block) }
+
+    private fun <T> explained(block: () -> T): T = try {
+        block()
+    } catch (e: VaultError) {
+        throw e
+    } catch (_: CharacterCodingException) {
+        throw VaultError("Use valid UTF-8 text.")
+    } catch (_: SecurityException) {
+        unavailable()
+    } catch (_: IOException) {
+        throw VaultError("Could not access the file. Check the folder and available space.")
+    }
+
+    private fun location() = if (selection.exists()) selection.readText() else PRIVATE
 
     private fun dispatch(op: String, args: JSONObject): JSONObject {
         Files.createDirectories(state.toPath())
-        val location = if (selection.exists()) selection.readText() else PRIVATE
-        when (op) {
-            "select" -> return list(args.getString("uri"), true)
-            "private" -> return list(PRIVATE, true)
-            "list" -> return list(location, false)
-        }
-
+        val location = location()
         val id = fingerprint(location)
         if (args.getString("workspace") != id) throw VaultError("The active folder changed.")
         if (op == "clearDraft") {

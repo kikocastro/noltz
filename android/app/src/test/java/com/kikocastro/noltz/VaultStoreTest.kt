@@ -216,6 +216,47 @@ class VaultStoreTest {
         assertFalse(File(root, "Moved.md").exists())
     }
 
+    // Shared storage as its provider behaves: rename picks another name instead of replacing.
+    private class Shared(var onRename: (MutableMap<String, ByteArray>, String) -> Unit = { _, _ -> }) : Folder {
+        val files = mutableMapOf("A.md" to "original".toByteArray())
+        val texts get() = files.mapValues { it.value.decodeToString() }
+        override fun has(name: String) = name in files
+        override fun read(name: String) = files.getValue(name)
+        override fun create(name: String, bytes: ByteArray) {
+            check(files.putIfAbsent(name, bytes) == null)
+        }
+        override fun rename(from: String, to: String): String {
+            onRename(files, to)
+            val name = if (to in files) "(1) $to" else to
+            files[name] = files.remove(from)!!
+            return name
+        }
+        override fun delete(name: String) { files.remove(name) }
+        fun save(text: String) = replace("A.md", text.toByteArray()) { it.decodeToString() == "original" }
+    }
+
+    @Test fun sharedFilesAreReplacedOnlyWhileUnchanged() {
+        val clean = Shared()
+        clean.save("change")
+        assertEquals(mapOf("A.md" to "change"), clean.texts)
+
+        val edited = Shared().also { it.files["A.md"] = "synced".toByteArray() }
+        refused { edited.save("change") }
+        assertEquals(mapOf("A.md" to "synced"), edited.texts)
+
+        // Another writer gets in just before the old file moves aside.
+        val late = Shared { files, to -> if (to.startsWith("Recovered ")) files["A.md"] = "synced".toByteArray() }
+        refused { late.save("change") }
+        assertEquals(mapOf("A.md" to "synced"), late.texts)
+
+        // Another writer takes the name while it is free.
+        val taken = Shared { files, to -> if (to == "A.md") files.putIfAbsent("A.md", "synced".toByteArray()) }
+        refused { taken.save("change") }
+        assertEquals("synced", taken.texts["A.md"])
+        assertEquals(setOf("synced", "original"), taken.texts.values.toSet())
+        assertEquals(2, taken.files.size)
+    }
+
     @Test fun boundsAndAmbiguitiesAreVisible() {
         val folder = object : NoteTree by LocalNotes(temp.newFolder().toPath()) {
             override fun children(folder: String, limit: Int) = listOf(

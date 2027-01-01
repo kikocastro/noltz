@@ -6,6 +6,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 // A persisted tree grant is the only access to shared storage. ExternalStorageProvider
 // assigns path-based IDs. Never apply its ID or append semantics to a cloud provider.
@@ -13,9 +14,10 @@ internal class AndroidNotes(
     private val resolver: ContentResolver,
     private val tree: Uri,
 ) : NoteTree {
-    override val editInPlace = false
+    override val editInPlace = true
     private val root: String
-    private val ids = HashMap<String, String>()
+    // A listing runs beside reads and writes.
+    private val ids = ConcurrentHashMap<String, String>()
 
     init {
         if (tree.scheme != ContentResolver.SCHEME_CONTENT ||
@@ -78,25 +80,57 @@ internal class AndroidNotes(
         return resolver.openInputStream(uri)?.use { it.note(id) } ?: unavailable()
     }
 
-    // SAF does not provide compare-and-swap or exclusive rename. Create a fresh file
-    // only. Never open an existing note in truncate mode, even after rechecking it.
+    private inner class Shared(private val path: String, private val folder: String) : Folder {
+        private val prefix = child(folder, "")
+        private fun uri(name: String) = document(prefix + name)
+
+        override fun has(name: String) = children(path, MAX_ENTRIES + 1).any { it.name == name }
+
+        override fun read(name: String): ByteArray =
+            resolver.openInputStream(uri(name))?.use { it.readNBytes(MAX_NOTE + 1) } ?: unavailable()
+
+        override fun create(name: String, bytes: ByteArray) {
+            val type = if (name.endsWith(".md", ignoreCase = true)) "text/markdown" else "application/octet-stream"
+            val uri = DocumentsContract.createDocument(resolver, document(folder), type, name)
+                ?: unavailable()
+            val id = DocumentsContract.getDocumentId(uri)
+            if (uri.authority != tree.authority || id != prefix + name || displayName(uri) != name) conflict()
+            val file = resolver.openFileDescriptor(uri, "wa") ?: unavailable()
+            ParcelFileDescriptor.AutoCloseOutputStream(file).use { stream ->
+                if (stream.channel.size() != 0L) conflict()
+                stream.write(bytes)
+                stream.fd.sync()
+            }
+            if (!read(name).contentEquals(bytes)) conflict()
+        }
+
+        override fun rename(from: String, to: String): String {
+            val id = renameDocument(prefix + from, to)
+            if (!id.startsWith(prefix) || '/' in id.removePrefix(prefix)) invalidPath()
+            return id.removePrefix(prefix)
+        }
+
+        override fun delete(name: String) {
+            if (!DocumentsContract.deleteDocument(resolver, uri(name))) unavailable()
+        }
+    }
+
+    // A null version creates. Otherwise the note is replaced only if it still matches it.
     override fun save(path: String, bytes: ByteArray, version: String?): Note {
-        if (version != null) throw VaultError("Use Save a copy to keep the original note.")
         val parent = path.substringBeforeLast('/', "")
+        val prefix = if (parent.isEmpty()) "" else "$parent/"
         val name = path.substringAfterLast('/')
-        val siblings = children(if (parent.isEmpty()) "" else "$parent/", MAX_ENTRIES + 1)
-        if (siblings.size > MAX_ENTRIES || siblings.any { key(it.name) == key(name) }) conflict()
+        val siblings = children(prefix, MAX_ENTRIES + 1)
+        if (siblings.size > MAX_ENTRIES) conflict()
 
         val folder = resolve(parent)
-        val uri = DocumentsContract.createDocument(resolver, document(folder), "text/markdown", name)
-            ?: unavailable()
-        val id = DocumentsContract.getDocumentId(uri)
-        if (uri.authority != tree.authority || id != child(folder, name) || displayName(uri) != name) conflict()
-        val file = resolver.openFileDescriptor(uri, "wa") ?: unavailable()
-        ParcelFileDescriptor.AutoCloseOutputStream(file).use { stream ->
-            if (stream.channel.size() != 0L) conflict()
-            stream.write(bytes)
-            stream.fd.sync()
+        val files = Shared(prefix, folder)
+        val id = child(folder, name)
+        if (version == null) {
+            if (siblings.any { key(it.name) == key(name) }) conflict()
+            files.create(name, bytes)
+        } else {
+            files.replace(name, bytes) { fingerprint(id, it) == version }
         }
         ids.remove(path)
         val result = read(path)
@@ -116,8 +150,7 @@ internal class AndroidNotes(
 
     // The provider has no conditional delete. Copy the bytes aside first, then check again.
     override fun delete(path: String, version: String) {
-        ids.clear()
-        ids[""] = root
+        ids.keys.retainAll(setOf(""))
         val note = read(path)
         if (note.version != version) conflict()
         val bytes = encoded(note.text)
@@ -134,8 +167,7 @@ internal class AndroidNotes(
 
     // The bytes are never rewritten. The provider picks another name rather than replace a file.
     override fun rename(path: String, version: String, to: String): Note {
-        ids.clear()
-        ids[""] = root
+        ids.keys.retainAll(setOf(""))
         if (read(path).version != version) conflict()
         val parent = path.substringBeforeLast('/', "")
         val old = path.substringAfterLast('/')

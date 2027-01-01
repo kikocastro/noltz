@@ -12,12 +12,25 @@ export function pathFor(title, folder = '') {
     return folder + name + '.md'
 }
 
+// Whether a fresh listing would change anything on screen.
+export function sameListing(a, b) {
+    const keys = ['workspace', 'name', 'warning', 'unavailable', 'editInPlace']
+    if (keys.some(k => a[k] !== b[k]) || a.notes.length !== b.notes.length) return false
+    const known = new Map(a.notes.map(n => [n.path, n]))
+    return b.notes.every(n => known.get(n.path)?.size === n.size && known.get(n.path)?.modified === n.modified)
+}
+
+// Bytes of text the search index holds. It uses about three times as much memory.
+const INDEX_BYTES = 128 * 1024 * 1024
+
 // Each listing owns an index. Read at most one file ahead of user actions.
 // A late read can only address the old worker, never its replacement.
 export class Notebook {
     #host
     #closed = false
-    constructor(host, listing, makeIndex = notes => new Catalog(notes)) {
+    // `previous` is the index this one replaces. Unchanged files are not read again.
+    constructor(host, listing, makeIndex = notes => new Catalog(notes), previous) {
+        this.cache = previous?.info.workspace === listing.workspace ? previous.cache : new Map()
         this.#host = host
         this.info = listing
         this.notes = [...listing.notes].sort((a, b) => b.modified - a.modified)
@@ -29,29 +42,40 @@ export class Notebook {
     }
     async index(update) {
         await this.catalog.ready
-        let budget = 16 * 1024 * 1024
+        let budget = INDEX_BYTES
         let missed = 0
         let last = 0
         for (const [i, note] of this.notes.entries()) {
             if (this.#closed) return
             if (note.size > budget || budget <= 0) { missed++; continue }
-            let data
-            try {
-                data = await this.request('read', { path: note.path })
-            } catch {
-                missed++
-                continue
+            let known = this.cache.get(note.path)
+            if (known?.size !== note.size || known.modified !== note.modified) known = null
+            if (!known) {
+                let data
+                try {
+                    data = await this.request('read', { path: note.path })
+                } catch {
+                    missed++
+                    continue
+                }
+                if (this.#closed) return
+                const length = new TextEncoder().encode(data.text).length
+                known = { size: note.size, modified: note.modified, version: data.version,
+                    value: new Source(data.text).value, length }
             }
+            if (known.length > budget) { missed++; continue }
+            budget -= known.length
+            if (!await this.catalog.call('supply', note.path, known.value)) { missed++; continue }
             if (this.#closed) return
-            const length = new TextEncoder().encode(data.text).length
-            if (length > budget) { missed++; continue }
-            budget -= length
-            const source = new Source(data.text)
-            if (!await this.catalog.call('supply', note.path, source.value)) { missed++; continue }
-            if (this.#closed) return
-            note.version = data.version
-            const excerpt = await this.catalog.call('excerpt', source.value.slice(0, 2048).replace(/[\uD800-\uDBFF]$/, ''))
-            note.preview = excerpt.slice(0, 220).trim().replace(/\s+/g, ' ')
+            if (known.preview === undefined) {
+                const head = known.value.slice(0, 2048).replace(/[\uD800-\uDBFF]$/, '')
+                const excerpt = await this.catalog.call('excerpt', head)
+                known.preview = excerpt.slice(0, 220).trim().replace(/\s+/g, ' ')
+                if (this.#closed) return
+            }
+            this.cache.set(note.path, known)
+            note.version = known.version
+            note.preview = known.preview
             if (performance.now() - last > 350) {
                 update(i + 1, missed)
                 last = performance.now()

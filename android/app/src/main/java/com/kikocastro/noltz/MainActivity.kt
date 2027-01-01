@@ -24,6 +24,7 @@ import java.util.concurrent.Executors
 
 // Finish the previous window's last checkpoint before a replacement reads the workspace.
 private val fileQueue = Executors.newSingleThreadExecutor()
+private val scanQueue = Executors.newSingleThreadExecutor()
 
 class MainActivity : ComponentActivity() {
     private lateinit var page: WebView
@@ -49,12 +50,13 @@ class MainActivity : ComponentActivity() {
         if (result.resultCode != Activity.RESULT_OK || uri == null) {
             reply(id, true, JSONObject.NULL)
         } else {
+            event("scanning")
             fileQueue.execute {
                 val modes = data.flags and
                     (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
                 try {
                     contentResolver.takePersistableUriPermission(uri, modes)
-                    dispatchStore(id, "select", JSONObject().put("uri", uri.toString()))
+                    dispatchScan(id, "select", JSONObject().put("uri", uri.toString()))
                 } catch (_: Exception) {
                     reply(id, false, "Could not keep access to the folder.")
                 }
@@ -154,9 +156,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun dispatchStore(id: String, op: String, args: JSONObject) {
+    private fun dispatchStore(id: String, op: String, args: JSONObject) =
+        answer(id) { reply(id, true, store.request(op, args)) }
+
+    // Queued after earlier writes, but a long listing must not hold up the next read.
+    private fun dispatchScan(id: String, op: String, args: JSONObject) = answer(id) {
+        val scan = store.prepare(op, args)
+        scanQueue.execute { answer(id) { reply(id, true, scan()) } }
+    }
+
+    private fun answer(id: String, work: () -> Unit) {
         try {
-            reply(id, true, store.request(op, args))
+            work()
         } catch (e: VaultError) {
             reply(id, false, e.message ?: "Could not access the note.")
         } catch (_: Exception) {
@@ -170,7 +181,8 @@ class MainActivity : ComponentActivity() {
             val args = runCatching { JSONObject(argsJson) }.getOrNull()
                 ?: return reply(id, false, "Invalid request.")
             when (op) {
-                "list", "read", "save", "draft", "clearDraft", "private", "delete", "rename" ->
+                "list", "private" -> fileQueue.execute { dispatchScan(id, op, args) }
+                "read", "save", "draft", "clearDraft", "delete", "rename" ->
                     fileQueue.execute { dispatchStore(id, op, args) }
                 else -> runOnUiThread {
                     if (isDestroyed || isFinishing) return@runOnUiThread

@@ -21,13 +21,17 @@
         <button id="location" class="location" data-icon="folder"><span id="workspace">Folder</span></button>
       </header>
       <div id="library" class="scroll">
-        <div class="heading"><h1>Notes</h1><span id="total"></span></div>
+        <div class="heading">
+          <h1><button id="where"><span>Notes</span><i data-icon="down"></i></button></h1>
+          <span id="total"></span>
+        </div>
+        <nav id="crumbs" aria-label="Folder path" hidden></nav>
         <p id="warning" class="notice" hidden></p>
         <div id="finder" hidden>
           <label class="search"><i data-icon="search"></i><input id="query" type="search" placeholder="Search notes" aria-label="Search notes" autocomplete="off"></label>
-          <div class="filters">
-            <button id="scope" data-icon="folder">All folders</button>
-            <button id="sort" data-icon="sort">Recent</button>
+          <div id="views">
+            <button id="byName">Folders</button>
+            <button id="recent">Recent</button>
           </div>
           <div id="progress" role="status"></div>
         </div>
@@ -51,19 +55,19 @@
           <button id="browse" class="link" data-icon="folder">Open folder</button>
         </div>
       </div>
-      <button id="add" class="fab primary" data-icon="plus" hidden>New note</button>
+      <button id="add" class="fab primary" data-icon="plus" aria-label="New note" hidden></button>
     </section>
     <section id="note" hidden>
       <header>
         <button id="back" data-icon="back" aria-label="Back"></button>
-        <div class="identity"><b id="filename"></b><span id="status" role="status"></span></div>
+        <div class="identity"><button id="here"><b id="filename"></b><i data-icon="down"></i></button><span id="status" role="status"></span></div>
         <button id="outline" aria-label="Contents and links" data-icon="outline"></button>
         <button id="share" aria-label="Share" data-icon="share"></button>
         <button id="preview" aria-label="Preview" data-icon="eye"></button>
         <button id="save" class="primary">Save</button>
       </header>
       <article id="reader" class="scroll" tabindex="0"></article>
-      <button id="edit" class="fab primary" data-icon="pen">Edit</button>
+      <button id="edit" class="fab primary" data-icon="pen" aria-label="Edit"></button>
       <div id="compose">
         <input id="title" placeholder="Note title" aria-label="Note title" enterkeyhint="next" autocomplete="off" maxlength="180">
         <textarea id="body" placeholder="Write here…" aria-label="Note text" autocapitalize="sentences"></textarea>
@@ -78,6 +82,8 @@
     <div id="options"></div>
     <button id="cancel">Cancel</button>
   </dialog>
+  <div id="busy" aria-hidden="true"></div>
+  <div id="loading" role="status"><i></i><span>Loading notes…</span></div>
   <output id="toast" hidden></output>
 </body>
 </html>

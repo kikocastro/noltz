@@ -70,3 +70,15 @@ test('English validation and draft status preserve non-English titles and text',
     await doc.checkpoint(text => messages.push(text))
     assert.deepEqual(messages, ['Local draft'])
 })
+
+test('a vault of tens of megabytes is searchable in full', async () => {
+    const text = 'horta '.repeat(1024 * 1024 / 6)
+    const notes = Array.from({ length: 60 }, (_, i) => ({ path: `n${i}.md`, size: text.length, modified: i }))
+    let supplied = 0
+    const book = new Notebook({ request: async () => ({ text, version: 'v' }) }, { workspace: 'w', notes },
+        () => ({ close() {}, call: async op => op === 'supply' ? (supplied++, true) : '' }))
+    let missed
+    await book.index((_, n) => { missed = n })
+    assert.equal(missed, 0)
+    assert.equal(supplied, 60)
+})
