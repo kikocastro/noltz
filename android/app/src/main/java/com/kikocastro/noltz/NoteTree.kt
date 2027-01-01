@@ -12,10 +12,10 @@ import java.text.Normalizer
 import java.util.UUID
 
 internal const val MAX_NOTE = 2 * 1024 * 1024
-internal const val MAX_ENTRIES = 30_000
-private const val MAX_NOTES = 4_000
+internal const val MAX_ENTRIES = 60_000
+private const val MAX_NOTES = 20_000
 private const val MAX_DEPTH = 24
-private const val MAX_FOLDERS = 512
+private const val MAX_FOLDERS = 4_096
 
 internal class VaultError(message: String) : IOException(message)
 internal fun conflict(): Nothing = throw VaultError("The note changed, moved or already exists. Save a copy.")

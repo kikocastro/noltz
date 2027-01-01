@@ -261,11 +261,11 @@ class VaultStoreTest {
         val folder = object : NoteTree by LocalNotes(temp.newFolder().toPath()) {
             override fun children(folder: String, limit: Int) = listOf(
                 Entry("a.md"), Entry("a.md"), Entry("huge.md", size = MAX_NOTE + 1L)
-            ) + List(5000) { Entry("$it.md") }
+            ) + List(25_000) { Entry("$it.md") }
         }
         val result = folder.scan()
         assertTrue(result.incomplete)
-        assertEquals(4000, result.notes.size)
+        assertEquals(20_000, result.notes.size)
         assertFalse(result.notes.any { it.name == "a.md" || it.name == "huge.md" })
     }
 }

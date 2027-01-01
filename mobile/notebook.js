@@ -27,21 +27,64 @@ const INDEX_BYTES = 128 * 1024 * 1024
 // A late read can only address the old worker, never its replacement.
 export class Notebook {
     #host
+    #store
     #closed = false
     // `previous` is the index this one replaces. Unchanged files are not read again.
     constructor(host, listing, makeIndex = notes => new Catalog(notes), previous) {
         this.cache = previous?.info.workspace === listing.workspace ? previous.cache : new Map()
         this.#host = host
+        // Private notes already sit in app storage. A second copy would gain nothing.
+        this.#store = listing.private ? undefined : host.store
         this.info = listing
         this.notes = [...listing.notes].sort((a, b) => b.modified - a.modified)
         this.catalog = makeIndex(this.notes)
     }
     request(op, args = {}) {
         if (this.#closed) throw new Error('The active folder changed.')
-        return this.#host.request(op, { ...args, workspace: this.info.workspace })
+        const reply = this.#host.request(op, { ...args, workspace: this.info.workspace })
+        if (op !== 'read') return reply
+        return reply.then(data => {
+            // A writer can keep both size and date. The text just read is the evidence.
+            const known = this.cache.get(args.path)
+            if (known && known.version !== data.version) {
+                this.cache.delete(args.path)
+                this.#write([], [args.path])
+            }
+            return data
+        })
+    }
+    // Stored text only saves reading. Without it the folder is simply read again.
+    async #restore() {
+        if (!this.#store || this.cache.size) return
+        try {
+            for (const { path, workspace, ...known } of await this.#store.load(this.info.workspace)) {
+                if (!this.cache.has(path)) this.cache.set(path, { ...known, saved: true })
+            }
+        } catch (error) {
+            console.warn('Index not restored: ' + error?.name)
+        }
+    }
+    async #write(paths, removed = []) {
+        if (!this.#store || !paths.length && !removed.length) return
+        const entries = paths.flatMap(path => {
+            const known = this.cache.get(path)
+            return known ? [{ ...known, path, saved: undefined }] : []
+        })
+        try {
+            await this.#store.write(this.info.workspace, entries, removed)
+            for (const path of paths) {
+                const known = this.cache.get(path)
+                if (known) known.saved = true
+            }
+        } catch (error) {
+            console.warn('Index not stored: ' + error?.name)
+        }
     }
     async index(update) {
         await this.catalog.ready
+        await this.#restore()
+        let unsaved = []
+        let reads = 0
         let budget = INDEX_BYTES
         let missed = 0
         let last = 0
@@ -59,6 +102,7 @@ export class Notebook {
                     continue
                 }
                 if (this.#closed) return
+                reads++
                 const length = new TextEncoder().encode(data.text).length
                 known = { size: note.size, modified: note.modified, version: data.version,
                     value: new Source(data.text).value, length }
@@ -76,12 +120,28 @@ export class Notebook {
             this.cache.set(note.path, known)
             note.version = known.version
             note.preview = known.preview
+            // Without a date, a later start could not tell a changed file apart.
+            if (!known.saved && note.modified > 0) unsaved.push(note.path)
+            if (unsaved.length >= 50) {
+                await this.#write(unsaved)
+                unsaved = []
+            }
             if (performance.now() - last > 350) {
                 update(i + 1, missed)
                 last = performance.now()
             }
         }
-        if (!this.#closed) update(this.notes.length, missed)
+        if (this.#closed) return
+        update(this.notes.length, missed)
+        // A partial listing proves nothing about the notes it leaves out.
+        const gone = []
+        if (!this.info.warning && !this.info.unavailable) {
+            const listed = new Set(this.notes.map(n => n.path))
+            for (const path of this.cache.keys()) if (!listed.has(path)) gone.push(path)
+            for (const path of gone) this.cache.delete(path)
+        }
+        await this.#write(unsaved, gone)
+        if (this.#store) console.info(`Index: ${reads} read of ${this.notes.length}`)
     }
     close() {
         this.#closed = true

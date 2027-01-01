@@ -1,3 +1,5 @@
+import { store } from './store.js'
+
 // Only this adapter knows about the native message channel.
 let next = 0
 const calls = new Map()
@@ -10,6 +12,7 @@ window.noltzReply = (id, success, result) => {
 }
 
 export const android = {
+    store,
     request(op, args = {}) {
         return new Promise((resolve, reject) => {
             const id = String(++next)

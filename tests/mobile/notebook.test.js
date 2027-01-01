@@ -82,3 +82,82 @@ test('a vault of tens of megabytes is searchable in full', async () => {
     assert.equal(missed, 0)
     assert.equal(supplied, 60)
 })
+
+// Stands in for the browser database, across app starts.
+function memory() {
+    const kept = new Map()
+    return {
+        kept,
+        async load(workspace) {
+            for (const [key, entry] of kept) if (entry.workspace !== workspace) kept.delete(key)
+            return [...kept.values()].map(entry => ({ ...entry }))
+        },
+        async write(workspace, entries, removed) {
+            for (const path of removed) kept.delete(path)
+            for (const entry of entries) kept.set(entry.path, { ...entry, workspace })
+        }
+    }
+}
+
+// One app start over the same folder: which files it read and what search received.
+async function launch(store, files, extra = {}) {
+    const reads = []
+    const supplied = new Map()
+    const host = { store, request: async (op, { path }) => {
+        reads.push(path)
+        return { text: files[path].text, version: files[path].text }
+    } }
+    const listing = { workspace: 'w', ...extra, notes: Object.entries(files)
+        .map(([path, f]) => ({ path, size: f.text.length, modified: f.modified })) }
+    const book = new Notebook(host, listing, () => ({ close() {}, call: async (op, path, text) => {
+        if (op === 'supply') supplied.set(path, text)
+        return op === 'supply' ? true : ''
+    } }))
+    await book.index(() => {})
+    return { book, reads: reads.sort(), supplied }
+}
+
+test('a later start reads only the files that changed', async () => {
+    const store = memory()
+    const files = { 'a.md': { text: 'um', modified: 1 }, 'b.md': { text: 'dois', modified: 2 },
+        'c.md': { text: 'três', modified: 3 } }
+    assert.deepEqual((await launch(store, files)).reads, ['a.md', 'b.md', 'c.md'])
+
+    files['b.md'] = { text: 'DOIS', modified: 4 }
+    delete files['c.md']
+    const next = await launch(store, files)
+    assert.deepEqual(next.reads, ['b.md'])
+    assert.deepEqual([next.supplied.get('a.md'), next.supplied.get('b.md')], ['um', 'DOIS'])
+    assert.deepEqual([...store.kept.keys()].sort(), ['a.md', 'b.md'])
+
+    assert.deepEqual((await launch(store, files, { workspace: 'other' })).reads, ['a.md', 'b.md'])
+    assert.equal(store.kept.get('a.md').workspace, 'other')
+})
+
+test('a partial listing forgets nothing and opening a note corrects stale text', async () => {
+    const store = memory()
+    const files = { 'a.md': { text: 'um', modified: 1 }, 'b.md': { text: 'dois', modified: 2 } }
+    await launch(store, files)
+    await launch(store, { 'a.md': files['a.md'] }, { warning: 'Some files could not be listed.' })
+    assert.equal(store.kept.size, 2)
+
+    // Same size and date, other bytes.
+    files['a.md'] = { text: 'UM', modified: 1 }
+    const { book, reads } = await launch(store, files)
+    assert.deepEqual(reads, [])
+    await book.request('read', { path: 'a.md' })
+    assert.deepEqual((await launch(store, files)).reads, ['a.md'])
+})
+
+test('private notes, undated files and a broken store are read every time', async () => {
+    const store = memory()
+    const files = { 'a.md': { text: 'um', modified: 1 }, 'b.md': { text: 'dois', modified: 0 } }
+    await launch(store, files, { private: true })
+    assert.equal(store.kept.size, 0)
+    await launch(store, files)
+    assert.deepEqual([...store.kept.keys()], ['a.md'])
+
+    const broken = { load: async () => { throw new Error('no') }, write: async () => { throw new Error('no') } }
+    const { supplied } = await launch(broken, files)
+    assert.equal(supplied.size, 2)
+})
