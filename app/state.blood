@@ -27,6 +27,8 @@ pub enum Msg {
     /// In the link box: `LinkFocus(true)` goes to the address.
     LinkText(str), LinkUrl(str), LinkFocus(bool), LinkDone
     OpenNote(u32), OpenAt { note: u32, line: u64 }
+    /// A note from the sidebar, kept apart from the one in front: in a new tab, or in a split.
+    OpenAside { path: str, split: bool }
     /// The file list with only this folder, or with all if it is empty.
     ShowOnly(str)
     Folder(str), ShowTab(u64), CloseTab(u64), RevealTabs(u64)

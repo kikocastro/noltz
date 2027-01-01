@@ -21,6 +21,8 @@ Press **⇧⌘C** for Contents or **⇧⌘B** for Backlinks. Drag either sidebar
 
 Use **⇧⌘E** to focus the file list or **⌥⌘E** for the right panel. Arrow keys move through rows and expand or collapse folders. Press **⌥⌘↩** for the selected item’s menu and **Escape** to return to the page.
 
+A click on a note in the file list, a pin or **Recent** opens it in place of the tab in front. **⌘-click** opens it in a new tab, **⌥-click** in a second column, and the row's menu has **Open in new tab** and **Open in split**. The replaced tab's undo history goes with it, as when you close a tab. A tab with unsaved or conflicting edits stays and the note opens beside it. Back and forward follow the same rule. This is Mac only: Android shows one note at a time.
+
 ## Read notes side by side
 
 | Action | Keys |

@@ -105,7 +105,7 @@ pub fn State.navigate(mut s: State, move m: PlaceMsg) needs { ui.WindowHost, std
                 if !s.catalog.files.contains(path) && !s.catalog.children.contains(path) { return s.say("That folder is unavailable", true) }
                 s.show_only(path)
                 s.show_home(true)
-            } else if s.vault.find(path).is_some() { s.visit(path, .None) }
+            } else if s.vault.find(path).is_some() { s.visit_here(path, .None) }
             else { s.say("That note is unavailable", true) }
         }
         .Resume(path) => {

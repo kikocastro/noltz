@@ -220,7 +220,7 @@ test "the menu of a note in the file list" {
         r.a.s.open_note("One.md", .None)
         r.send_tick()
         r.right_row("Win.md")
-        assert r.menu() == "Open, Open in split, Rename…, Move to folder…, Duplicate, Copy link, Copy path, Pin to sidebar, Show in Finder, Move to Trash…"
+        assert r.menu() == "Open, Open in new tab, Open in split, Rename…, Move to folder…, Duplicate, Copy link, Copy path, Pin to sidebar, Show in Finder, Move to Trash…"
         assert r.a.s.docs.len() == 1 && r.a.s.is_ringed(.Note("Win.md"))
         r.choose("Duplicate")
         assert std.sys.Fs.read_text("${r.dir}/Win copy.md")? == "um\r\nação\r\n" && r.a.s.docs[r.a.s.cur].path == "Win copy.md"
@@ -526,7 +526,7 @@ test "in read-only mode what would write is dimmed, and nothing changes" {
         assert r.menu().contains("(Rename…), Copy path, Copy link, Reveal in sidebar, Pin to sidebar, Show in Finder, (Move to Trash…)")
         r.key(.Escape, ui.Mods {})
         r.right_row("Two.md")
-        assert r.menu() == "Open, Open in split, (Rename…), (Move to folder…), (Duplicate), Copy link, Copy path, Pin to sidebar, Show in Finder, (Move to Trash…)"
+        assert r.menu() == "Open, Open in new tab, Open in split, (Rename…), (Move to folder…), (Duplicate), Copy link, Copy path, Pin to sidebar, Show in Finder, (Move to Trash…)"
         r.key(.Escape, ui.Mods {})
         r.right_row("Pasta/")
         assert r.menu().starts_with("(New note here…), Search in folder…, Pin to sidebar, Show only this folder, Expand")
@@ -669,7 +669,7 @@ test "a click with ⌃ opens the menu and does not click" {
         r.key(.Escape, ui.Mods {})
         let (x, y) = middle(r.w.rect_of(row_id("A.md")))
         r.button(x, y, 8)
-        assert r.menu().starts_with("Open, Open in split") && r.a.s.docs[r.a.s.cur].path == "E.md"
+        assert r.menu().starts_with("Open, Open in new tab, Open in split") && r.a.s.docs[r.a.s.cur].path == "E.md"
         r.key(.Escape, ui.Mods {})
         let (x, y) = middle(r.w.rect_of(row_id("Pasta/")))
         r.button(x, y, 8)
@@ -772,7 +772,7 @@ test "the three dots of a row open its menu, and a note goes to the Trash from t
         r.frames(2)
         let (x, y) = middle(r.w.rect_of(row_id("B.md").child("more").child("hit")))
         r.click(x, y)
-        assert r.menu() == "Open, Open in split, Rename…, Move to folder…, Duplicate, Copy link, Copy path, Pin to sidebar, Show in Finder, Move to Trash…"
+        assert r.menu() == "Open, Open in new tab, Open in split, Rename…, Move to folder…, Duplicate, Copy link, Copy path, Pin to sidebar, Show in Finder, Move to Trash…"
         // The row under the button was not opened with it.
         assert r.a.s.docs[r.a.s.cur].path == "E.md"
         r.choose("Copy link")
@@ -783,6 +783,63 @@ test "the three dots of a row open its menu, and a note goes to the Trash from t
         r.frames(2)
         assert !std.sys.Fs.exists("${r.dir}/B.md")?
         assert std.sys.Fs.exists("${r.dir}/A.md")?
+        r.sh.close()
+    }
+}
+
+const HELD_CMD: u32 = 1
+const HELD_OPT: u32 = 4
+
+/// Clicks the row of the file list with a key held.
+fn Rig.click_row(mut r: Rig, path: str, mods: u32 = 0) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let (x, y) = middle(r.w.rect_of(row_id(path)))
+    r.button(x, y, mods)
+}
+
+test "a click on a note in the sidebar takes the place of the tab in front" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        for n in ["A", "B", "C", "D"] { std.sys.write_text("${t.path()}/$n.md", "note $n\n")? }
+        let r = Rig.open(t.path())?
+        r.click_row("A.md")
+        assert r.a.s.docs.len() == 1 && r.text() == "note A\n"
+        r.type("mine ")
+        r.click_row("B.md")
+        assert r.a.s.docs.len() == 1 && r.text() == "note B\n"
+        assert std.sys.Fs.read_text("${r.dir}/A.md")?.starts_with("mine ")
+        r.cmd('[')
+        assert r.a.s.docs.len() == 1 && r.a.s.docs[r.a.s.cur].path == "A.md"
+        r.cmd(']')
+        assert r.a.s.docs.len() == 1 && r.a.s.docs[r.a.s.cur].path == "B.md"
+
+        r.click_row("C.md", HELD_CMD)
+        assert r.open_tabs(r.a.s.focus) == "B C"
+        // In the middle of the row of tabs, the place is kept.
+        r.click_row("B.md")
+        r.click_row("D.md")
+        assert r.open_tabs(r.a.s.focus) == "D C" && r.a.s.docs[r.a.s.cur].path == "D.md"
+
+        r.click_row("A.md", HELD_OPT)
+        assert r.a.s.pane_ids().len() == 2 && r.a.s.docs[r.a.s.cur].path == "A.md" && r.a.s.docs.len() == 3
+        r.right_row("B.md")
+        r.choose("Open in new tab")
+        assert r.open_tabs(r.a.s.focus) == "A B"
+        r.sh.close()
+    }
+}
+
+test "a tab whose edits cannot be saved stays when another note is clicked" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.click_row("One.md")
+        r.type("mine ")
+        std.sys.write_text("${r.dir}/One.md", "theirs, and longer\n")?
+        r.click_row("Two.md")
+        assert r.a.s.docs.len() == 2 && r.a.s.docs[r.a.s.cur].path == "Two.md"
+        assert std.sys.Fs.read_text("${r.dir}/One.md")? == "theirs, and longer\n"
         r.sh.close()
     }
 }

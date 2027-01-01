@@ -206,10 +206,14 @@ priv fn draw_tree_row(s: State, p: Palette, i: u64, lit: bool, mut v: ui.View<Ms
         draw_row_more(s, p, i, is_cur || ringed, mut v)
     }
     let on: Under = if s.tree[i].note is .Some(_) { .Note(s.tree[i].path.clone()) } else { .Folder(s.tree[i].path.clone()) }
+    let note = if s.tree[i].note is .Some(_) { s.tree[i].path.clone() } else { "" }
     let said = s.git_words(s.tree[i].path)
-    if said.is_empty() { v.on_input_masked(ui.InputMask.of(.Down)) { move e => context_press(on, e) }; return }
-    let mine = s.has_tip(said, "")
-    v.on_input_masked(tip_mask().with(.Down)) { move e => if e.kind is .Down { .. } { context_press(on, e) } else { tip_input(mine, said, "", e) } }
+    let mine = !said.is_empty() && s.has_tip(said, "")
+    let mask = if said.is_empty() { ui.InputMask.of(.Down) } else { tip_mask().with(.Down) }
+    v.on_input_masked(mask) { move e =>
+        if e.kind is .Down { .. } { if note.is_empty() { context_press(on, e) } else { note_press(on, note, e) } }
+        else if said.is_empty() { .Pass } else { tip_input(mine, said, "", e) }
+    }
 }
 
 /// The three dots at the end of a row of the file list, for the menu that the right button opens. They show

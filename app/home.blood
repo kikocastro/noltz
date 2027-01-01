@@ -231,6 +231,17 @@ pub fn draw_home(s: State, p: Palette, key: str, mut v: ui.View<Msg>) {
 priv fn State.pin_count(s: State) -> u64 { std.num.min(s.places.pins.len(), if s.win_h < 470.0 { 0 } else if s.win_h < 610.0 { 1 } else { 3 }) }
 pub fn State.pinned_h(s: State) -> f32 { if s.pin_count() == 0 { 0.0 } else { (1.0 + s.pin_count().to_f32()) * TREE_ROW_H } }
 
+/// A pin names itself under the pointer, and takes the presses that a row of the tree does.
+priv fn pin_input(mut v: ui.View<Msg>, s: State, path: str) {
+    let folder = path.ends_with("/")
+    let on: Under = if folder { .Folder(path.clone()) } else { .Note(path.clone()) }
+    let mine = s.has_tip(path, "")
+    v.on_input_masked(tip_mask().with(.Down)) { move e =>
+        if e.kind is .Down { .. } { if folder { context_press(on, e) } else { note_press(on, path, e) } }
+        else { tip_input(mine, path, "", e) }
+    }
+}
+
 priv fn nav_row(p: Palette, mut v: ui.View<Msg>, key: str, icon: str, on: bool, text: str, hint: str, move msg: Msg) {
     let st = v.style(ui.Style { bg: .Some(if on { p.active } else { p.side }), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), hover_bg: .Some(p.hover) })
     v.row(key, ui.Box { h: .Fixed { pt: TREE_ROW_H }, align: .Center, gap: 8.0, style: st }) { mut v =>
@@ -261,7 +272,7 @@ pub fn draw_navigation(s: State, p: Palette, quiet: f32, mut v: ui.View<Msg>) {
                 for i in 0..s.pin_count() {
                     let path = s.places.pins[i]
                     nav_row(p, mut v, "pin$i", if path.ends_with("/") { "folder" } else { "pin" }, !s.home && path == s.here(), short_name(path), "", .Places(.Open(path.clone())))
-                    tip(mut v, s, path, "")
+                    pin_input(mut v, s, path)
                 }
             }
             v.row("tree", ui.Box { h: .Fixed { pt: TREE_ROW_H }, align: .Center }) { mut v =>

@@ -25,6 +25,35 @@ pub fn State.open_note(mut s: State, path: str, line: Option<u64>) needs { ui.Wi
     s.after_switch()
 }
 
+/// Opens a note where the one in front is, as a click in the sidebar does: that tab goes, unless it has
+/// edits that could not be saved. A note that has a tab already is shown there.
+pub fn State.visit_here(mut s: State, path: str, line: Option<u64>) needs { ui.WindowHost, std.sys.Fs } {
+    let (old, count) = (s.tab_to_replace(), s.docs.len())
+    s.visit(path, line)
+    s.take_place_of(old, count)
+}
+
+/// The tab in front, if the note in it is on screen.
+fn State.tab_to_replace(s: State) -> Option<u64> { if s.has_doc() && !s.home { .Some(s.docs[s.cur].id) } else { .None } }
+
+/// Moves the tab that was just added to where tab `old` is, which goes. Nothing happens if none was added.
+fn State.take_place_of(mut s: State, old: Option<u64>, count: u64) {
+    let .Some(id) = old else { return }
+    if s.docs.len() != count + 1 { return }
+    for i in 0..count {
+        if s.docs[i].id != id { continue }
+        if s.docs[i].dirty() || s.docs[i].conflict { return }
+        s.keep_folds(i)
+        let .Ok(doc) = (try s.docs.pop()) else { return }
+        let (pane, front) = (doc.pane, doc.id)
+        let _ = (try s.docs.remove(i)).ok()
+        let _ = (try s.docs.insert(i, move doc)).ok()
+        s.set_front(pane, front)
+        s.cur = i
+        return
+    }
+}
+
 /// Append an already checked note without committing or switching the current tab.
 fn State.append_tab(mut s: State, path: str, text: str, stamp: core.vault.Stamp) needs { ui.WindowHost } {
     let title = s.title_of(path)
@@ -169,7 +198,9 @@ fn State.travel(mut s: State, forward: bool) needs { ui.WindowHost, std.sys.Fs }
         if forward { s.back.push(move here) } else { s.forward.push(move here) }
     }
     if to.research is .Some(r) { return s.restore_research(r) }
+    let (old, count) = (s.tab_to_replace(), s.docs.len())
     s.open_note(to.path, .Some(to.line))
+    s.take_place_of(old, count)
     if s.has_doc() && s.docs[s.cur].path == to.path && to.anchor.is_some() {
         s.docs[s.cur].back_at = to.anchor
         s.docs[s.cur].aim = .None

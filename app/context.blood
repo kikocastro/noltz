@@ -14,7 +14,7 @@ pub enum Action {
     /// Runs a command on the page, where the selection is.
     Do(Cmd)
     Close, CloseOthers, CloseRight, CloseLeft, CloseAll, SplitRight, SplitDown, NextPane
-    Open, OpenBeside, Rename, Move, Duplicate, Trash, CopyLink, CopyPath, Reveal, Finder
+    Open, OpenTab, OpenBeside, Rename, Move, Duplicate, Trash, CopyLink, CopyPath, Reveal, Finder
     NewHere, SearchFolder, Only, Pin, Unpin, Overview, Expand, Collapse
     EditLink, Cut, Copy, Paste, SelectAll
     /// Headings in the table of contents: the section on the page, then the list itself.
@@ -30,7 +30,7 @@ pub enum Action {
 /// shown is that of `cmd`, else `keys`.
 pub struct Choice { pub menu: Menu, pub group: u32, pub act: Action, pub name: str, pub cmd: Option<Cmd> = .None, pub keys: str = "" }
 
-pub const CHOICES: [Choice; 122] = [
+pub const CHOICES: [Choice; 123] = [
     Choice { menu: .Tab, group: 1, act: .Close, name: "Close", cmd: .Some(.CloseTab) },
     Choice { menu: .Tab, group: 1, act: .CloseOthers, name: "Close others", cmd: .Some(.CloseOthers) },
     Choice { menu: .Tab, group: 1, act: .CloseRight, name: "Close to the right", cmd: .Some(.CloseRight) },
@@ -50,6 +50,7 @@ pub const CHOICES: [Choice; 122] = [
     Choice { menu: .Tab, group: 5, act: .Trash, name: "Move to Trash…", cmd: .Some(.TrashNote) },
 
     Choice { menu: .Note, group: 1, act: .Open, name: "Open" },
+    Choice { menu: .Note, group: 1, act: .OpenTab, name: "Open in new tab" },
     Choice { menu: .Note, group: 1, act: .OpenBeside, name: "Open in split" },
     Choice { menu: .Note, group: 2, act: .Rename, name: "Rename…", cmd: .Some(.RenameNote) },
     Choice { menu: .Note, group: 2, act: .Move, name: "Move to folder…", cmd: .Some(.MoveNote) },
@@ -287,7 +288,7 @@ pub fn State.can(s: State, t: Thing, a: Action) -> bool {
             if s.tab_at(path) is .Some(i) { return if s.tabs(s.docs[i].pane).len() > 1 { s.has_room(s.docs[i].pane, false) } else { s.pane_ids().len() > 1 } }
             !s.has_doc() || s.has_room(s.focus, false)
         }
-        .Rename | .Move | .Trash | .Reveal | .Duplicate => s.vault.find(path) is .Some(_)
+        .OpenTab | .Rename | .Move | .Trash | .Reveal | .Duplicate => s.vault.find(path) is .Some(_)
         .CopyPath => !path.is_empty()
         .CopyLink => t is .Link(_) || s.vault.find(path) is .Some(_)
         .Collapse => { for f in s.open_folders.items() { if f.starts_with(path) && f != s.top { return true } }; false }
@@ -554,8 +555,9 @@ pub fn State.act(mut s: State, t: Thing, a: Action) needs { ui.WindowHost, std.s
         .NextPane => if tab is .Some(i) { s.show_tab(i); s.move_tab() }
         .Open => match t {
             .Link(l) => if l.embed is .Some(_) { s.visit(path, l.line) } else { s.follow(l.to) }
-            _ => s.visit(path, .None)
+            _ => s.visit_here(path, .None)
         }
+        .OpenTab => s.visit(path, .None)
         .OpenBeside => s.open_beside(path, if t is .Link(l) { l.line } else { .None })
         .Rename => s.ask_about(path, .Rename)
         .Move => s.ask_about(path, .MoveTo)
@@ -772,6 +774,18 @@ pub fn context_press(on: Under, e: ui.InputEvent) -> ui.Reply<Msg> {
         }
         _ => .Pass
     }
+}
+
+/// ⌘ on a note in the sidebar opens it in a new tab, ⌥ in a split. ⌃ is the right button.
+pub fn aside_press(mods: ui.Mods, path: str) -> Option<Msg> {
+    if mods.ctrl || !(mods.cmd || mods.opt) { return .None }
+    .Some(.OpenAside { path: path.clone(), split: mods.opt })
+}
+
+/// A press on a note in the sidebar: kept aside, or its menu. Anything else is left to the click.
+pub fn note_press(on: Under, path: str, e: ui.InputEvent) -> ui.Reply<Msg> {
+    if e.kind is .Down { button, .. } && button is .Left && aside_press(e.mods, path) is .Some(msg) { return .Send(move msg) }
+    context_press(on, e)
 }
 
 /// While the menu is open every key is for it.

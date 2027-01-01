@@ -910,7 +910,8 @@ pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         .List(m) => s.list_msg(move m)
         .Tip(m) => s.tip_msg(move m)
         .ScrollLinks(d) => s.scroll_links(d)
-        .OpenNote(id) => { let path = s.vault.notes[id.to_u64()].path.clone(); s.visit(path, .None) }
+        .OpenNote(id) => { let path = s.vault.notes[id.to_u64()].path.clone(); s.visit_here(path, .None) }
+        .OpenAside { path, split } => if split { s.run_at(.OpenBeside, .Some(path.clone())) } else { s.visit(path, .None) }
         .OpenAt { note, line } => { let path = s.vault.notes[note.to_u64()].path.clone(); s.visit(path, .Some(line)) }
         .Places(m) => s.navigate(move m)
         .ShowOnly(path) => s.show_only(path)
