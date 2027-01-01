@@ -156,11 +156,18 @@ h2 { font-size: 1.48rem; font-weight: 660; letter-spacing: -.035em; overflow-wra
 .tag { color: var(--accent) }
 .bullet, .ordered, .task { display: flex; gap: 9px }
 .marker { color: var(--accent); min-width: 1.1em }
-.task button { flex-shrink: 0; width: 44px; margin: -4px -7px -4px -12px; min-height: 44px; align-self: flex-start }
-.task button::before { content: ''; width: 18px; height: 18px; border: 2px solid var(--dim); border-radius: 6px }
-.task button[aria-checked=true]::before { content: '✓'; color: var(--action); background: var(--accent); border-color: var(--accent); font-weight: bold; line-height: 18px }
-.task button:disabled { opacity: 1 }
+.task button, .prop button { flex-shrink: 0; width: 44px; margin: -4px -7px -4px -12px; min-height: 44px; align-self: flex-start }
+.task button::before, .prop button::before { content: ''; width: 18px; height: 18px; border: 2px solid var(--dim); border-radius: 6px }
+.task button[aria-checked=true]::before, .prop button[aria-checked=true]::before { content: '✓'; color: var(--action); background: var(--accent); border-color: var(--accent); font-weight: bold; line-height: 18px }
+.task button:disabled, .prop button:disabled { opacity: 1 }
 .task > span { padding-block: 4px; min-width: 0 }
+#reader .props { white-space: normal; font-size: .9em; line-height: 1.5; margin: 0 0 1.2em; padding-bottom: 6px; border-bottom: 1px solid var(--line) }
+.props summary { color: var(--dim); min-height: 40px; align-content: center; cursor: pointer }
+.prop { display: grid; grid-template-columns: minmax(0, 32%) minmax(0, 1fr); column-gap: 12px; padding: 5px 0 }
+.prop-name { color: var(--dim) }
+.prop-value { grid-column: 2; min-width: 0 }
+.prop .chip { display: inline-block; max-width: 100%; background: var(--wash); border-radius: 8px; padding: 1px 9px; margin: 0 6px 6px 0 }
+.prop.raw .prop-value { white-space: pre-wrap; font: .9em/1.5 ui-monospace, monospace }
 #compose { flex: 1 }
 #title { font-size: 1.67rem; font-weight: 620; letter-spacing: -.03em; padding: 20px var(--pad) 8px }
 #body { width: 100%; flex: 1; resize: none; font-size: 1.09rem; line-height: 1.62; padding: 16px var(--pad) 32px; caret-color: var(--accent); scroll-padding-bottom: 32px }

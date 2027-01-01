@@ -9,11 +9,47 @@ export function element(tag, text = '', className = '') {
 
 // Source strings only become textContent. Links are inert until the host resolves
 // a tap. Markdown cannot supply HTML, URLs for images, styles or event handlers.
-export function renderRows(article, rows, { link, tick, widths }) {
+// Names and values, folded or open as the reader left them.
+function renderProps(row, { inline, toggle, fold }) {
+    const props = element('details', '', 'props')
+    props.open = fold?.open ?? true
+    props.ontoggle = () => fold?.save(props.open)
+    props.dataset.line = 0
+    props.dataset.end = row.end
+    props.append(element('summary', 'Properties'))
+    for (const field of row.fields) {
+        const prop = element('div', '', `prop ${field.kind}`)
+        prop.dataset.line = field.line
+        const value = element('div', '', 'prop-value')
+        if (field.kind === 'check') {
+            const box = element('button')
+            box.setAttribute('role', 'checkbox')
+            box.setAttribute('aria-checked', String(field.on))
+            box.setAttribute('aria-label', field.name)
+            box.disabled = !toggle
+            if (toggle) box.onclick = () => toggle(field.line)
+            value.append(box)
+        } else if (field.kind === 'list') {
+            value.append(...field.values.map(run => {
+                const chip = element('span', '', 'chip')
+                chip.append(...inline([run]))
+                return chip
+            }))
+        } else {
+            value.append(...inline(field.values))
+        }
+        if (field.name) prop.append(element('div', field.name, 'prop-name'))
+        prop.append(value)
+        props.append(prop)
+    }
+    return props
+}
+
+export function renderRows(article, rows, { link, tick, toggle, fold, widths }) {
     const page = document.createDocumentFragment()
     const headings = []
     const inline = runs => runs.map(run => {
-        const node = element(run.target && link ? 'a' : 'span', run.text, run.style)
+        const node = element(run.target && link ? 'a' : 'span', run.text, run.style ?? '')
         if (run.target && link) {
             node.href = '#'
             node.onclick = event => {
@@ -25,6 +61,11 @@ export function renderRows(article, rows, { link, tick, widths }) {
     })
     for (let line = 0; line < rows.length; line++) {
         const row = rows[line]
+        if (row.kind === 'hidden') continue
+        if (row.kind === 'props') {
+            page.append(renderProps(row, { inline, toggle, fold }))
+            continue
+        }
         if (row.cells?.length && rows[line + 1]?.kind === 'trule') {
             const top = line
             const body = []

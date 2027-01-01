@@ -9,6 +9,7 @@ export function start(host) {
     let book, doc, mode = 'home', busy = false, headings = []
     const trail = []
     const tableWidths = new Map()
+    const foldedProps = new Set()
     const incoming = []
     const body = $('body')
     const title = $('title')
@@ -123,8 +124,15 @@ export function start(host) {
 
     function jump(line) {
         // The `|---|` line of a table has no row of its own.
-        const block = article.querySelector(`[data-line="${line}"]`) ||
-            article.querySelector(`[data-line="${line - 1}"]`)
+        const props = article.querySelector('.props')
+        let block
+        if (props && line < Number(props.dataset.end)) {
+            props.open = true
+            block = [...props.querySelectorAll('.prop')].reverse().find(p => Number(p.dataset.line) <= line) || props
+        } else {
+            block = article.querySelector(`[data-line="${line}"]`) ||
+                article.querySelector(`[data-line="${line - 1}"]`)
+        }
         if (!block) return
         block.scrollIntoView({ block: 'center' })
         block.classList.add('focus-line')
@@ -145,6 +153,11 @@ export function start(host) {
                 },
                 link: preview ? null : target => run(() => follow(target)),
                 tick: preview || !book.info.editInPlace ? null : at => run(() => tick(at)),
+                toggle: preview || !book.info.editInPlace ? null : at => run(() => tick(at, true)),
+                fold: {
+                    open: !foldedProps.has(at('props')),
+                    save: open => open ? foldedProps.delete(at('props')) : foldedProps.add(at('props')),
+                },
             })
             if (!value) article.textContent = 'Empty note.'
             article.classList.remove('plain')
@@ -231,14 +244,18 @@ export function start(host) {
         else if (picked) jump(picked.line)
     }
 
-    async function tick(at) {
+    async function tick(at, property = false) {
         const scroll = article.scrollTop
         const source = doc.source
         const lines = source.value.split('\n')
         const date = new Date()
         const day = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000
-        const replacement = await book.catalog.call('tick', lines[at], String(day))
-        if (replacement === null) throw new Error('Edit this task directly in the note.')
+        let replacement = property
+            ? await book.catalog.call('toggle', source.value, String(at))
+            : await book.catalog.call('tick', lines[at], String(day))
+        if (replacement === null) throw new Error(`Edit this ${property ? 'property' : 'task'} directly in the note.`)
+        if (property && lines[at].endsWith('\r')) replacement += '\r'
+
         const start = lines.slice(0, at).reduce((sum, line) => sum + line.length + 1, 0)
         const end = start + lines[at].length
         source.update(source.value.slice(0, start) + replacement + source.value.slice(end), { start, end })
@@ -247,7 +264,7 @@ export function start(host) {
         body.setSelectionRange(start + replacement.length, start + replacement.length)
         body.scrollTop = scroll
         changed()
-        toast('Review the task and tap Save.')
+        toast(`Review the ${property ? 'property' : 'task'} and tap Save.`)
     }
 
     async function save(asCopy = false) {

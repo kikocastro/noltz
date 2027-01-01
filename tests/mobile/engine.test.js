@@ -35,6 +35,19 @@ test('reader crosses memory growth with Unicode and untrusted text intact', asyn
     assert.equal(call('tick', 'não é tarefa', '20000'), null)
 })
 
+test('reader properties arrive as fields and keep line numbers', async () => {
+    const call = await engine(bytes, [])
+    const text = '---\r\ncreated: 2026-04-19\r\nlistened: false\r\nrating:\r\nsources:\r\n  - memory:1\r\n  - memory:2\r\nmore:\r\n  nested: x\r\n---\r\n# Title\r\n'
+    const rows = call('render', text)
+    assert.equal(rows[0].kind, 'props')
+    assert.equal(rows[0].end, 10)
+    assert.deepEqual(rows[0].fields.map(f => [f.name, f.kind, f.line]),
+        [['created', 'date', 1], ['listened', 'check', 2], ['rating', 'text', 3], ['sources', 'list', 4], ['more', 'raw', 7]])
+    assert.deepEqual(rows[0].fields[3].values.map(v => v.text), ['memory:1', 'memory:2'])
+    assert.equal(rows[10].kind, 'h1')
+    assert.equal(call('toggle', text, '2'), 'listened: true')
+})
+
 test('reader tables arrive as cells and the note keeps its bytes', async () => {
     const call = await engine(bytes, [])
     const text = '| Plant | Days |\n|---|--:|\n| Mint \\| lime | 30 |\n'

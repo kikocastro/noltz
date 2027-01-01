@@ -5,7 +5,11 @@ namespace portable
 struct Run { text: str, style: str = "", target: str = "" }
 
 @derive(std.Json)
-struct Row { kind: str, indent: u32, marker: str = "", runs: Vec<Run> = [], cells: Vec<Vec<Run>> = [] }
+struct Row { kind: str, indent: u32, marker: str = "", runs: Vec<Run> = [], cells: Vec<Vec<Run>> = [], fields: Vec<Field> = [], end: u64 = 0 }
+
+/// One property. `line` is where its name is, and `on` whether a checkbox is ticked.
+@derive(std.Json)
+struct Field { name: str, kind: str, line: u64, values: Vec<Run> = [], on: bool = false }
 
 fn page(text: str) -> Vec<Row> {
     let rows: Vec<Row> = []
@@ -39,7 +43,62 @@ fn page(text: str) -> Vec<Row> {
         rows.push(move row)
     }
     tables(text.split("\n"), mut rows)
+    properties(text, mut rows)
     rows
+}
+
+// The first `---` line carries the properties as names and values, and the rest of the block is not
+// shown. A block that is never closed stays text.
+fn properties(text: str, mut rows: Vec<Row>) {
+    if !text.starts_with("---") { return }
+    let b = core.buffer.Buffer.from_text(text)
+    let end = core.props.end_of(b)
+    if end == 0 || end > rows.len() { return }
+    for i in 0..end { rows[i].kind = "hidden"; rows[i].runs = [] }
+    rows[0].kind = "props"
+    rows[0].end = end
+    for p in core.props.read(b, end) {
+        let kind = match p.kind {
+            .Text => "text"
+            .Number => "number"
+            .Date => "date"
+            .Check => "check"
+            .List => "list"
+            .Raw => "raw"
+        }
+        let field = Field { name: p.name.clone(), kind, line: p.line, on: p.is_on() }
+        if p.kind is .Raw {
+            field.values.push(Run { text: as_written(b, p) })
+        } else {
+            for item in p.items { if !item.text.is_empty() { field.values.push(value_run(item.text)) } }
+        }
+        rows[0].fields.push(move field)
+    }
+}
+
+// What is not understood shows as it is written, without its name.
+fn as_written(b: core.buffer.Buffer, p: core.props.Prop) -> str {
+    let out = ""
+    for i in p.line..p.to {
+        let line = b.line(i)
+        if i > p.line { out.push("\n"); out.push(line) }
+        else if p.name.is_empty() { out.push(line) }
+        else {
+            let rest = line[p.name.len()..].trim()
+            out.push(if rest.starts_with(":") { rest[1..].trim() } else { rest })
+        }
+    }
+    out.trim().clone()
+}
+
+// A value that is a link can be followed.
+fn value_run(text: str) -> Run {
+    if text.starts_with("http://") || text.starts_with("https://") { return Run { text: text.clone(), target: text.clone() } }
+    if !text.starts_with("[[") || !text.ends_with("]]") || text.len() <= 4 { return Run { text: text.clone() } }
+    let target: str = text[2..text.len() - 2].clone()
+    let shown = ""
+    for part in target.split("|") { shown = part.clone() }
+    Run { text: shown, target }
 }
 
 fn add_runs(line: str, spans: Vec<core.md.Span>, mut runs: Vec<Run>) {

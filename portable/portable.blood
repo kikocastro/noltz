@@ -38,10 +38,26 @@ fn dispatch(mut s: core.vault.Snapshot, a: Vec<str>) -> str {
             }
             if core.sections.place(a[2]) is .Block { "null" } else { "0" }
         }
+        "toggle" => std.json.encode(toggled(a[1], std.num.parse_i64(a[2]) ?? -1))
         "tick" => {
             let day = std.num.parse_i64(a[2]) ?? 0
             std.json.encode((try core.tasks.ticked(a[1], core.tasks.Settings.defaults(), day)).ok())
         }
         _ => ""
     }
+}
+
+// The line of the checkbox property on line `n`, ticked or unticked.
+fn toggled(text: str, n: i64) -> Option<str> {
+    let b = core.buffer.Buffer.from_text(text)
+    for p in core.props.read(b, core.props.end_of(b)) {
+        if p.line.to_i64() != n { continue }
+        let .Some(edit) = core.props.toggle(b, p) else { return .None }
+        let line = b.line(p.line)
+        let out = line[..edit.from.col].clone()
+        out.push(edit.text)
+        out.push(line[edit.to.col..])
+        return .Some(out)
+    }
+    .None
 }

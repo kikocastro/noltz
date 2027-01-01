@@ -27,6 +27,17 @@ test "portable calls expose paths instead of numeric IDs" {
     assert dispatch(mut s, ["render"]).is_empty()
 }
 
+test "portable pages give properties as names and values, and tick a checkbox in its line alone" {
+    let s = core.vault.Snapshot.new(["One.md"])
+    let text = "---\nwhen: 2026-04-19\ndone: false # keep\ntags: [a, b]\nsee: \"[[Two|other]]\"\n---\nbody"
+    let page = dispatch(mut s, ["render", text.clone(), ""])
+    assert page.contains(r#""kind":"props""#) && page.contains(r#""name":"tags","kind":"list""#)
+    assert page.contains(r#""text":"other""#) && page.contains(r#""target":"Two|other""#)
+    assert dispatch(mut s, ["toggle", text.clone(), "2"]) == std.json.encode("done: true # keep")
+    assert dispatch(mut s, ["toggle", text, "1"]) == "null"
+    assert dispatch(mut s, ["render", "---\nopen: yes", ""]).contains(r#""kind":"front""#)
+}
+
 test "portable links name a note by title, or by folder when titles repeat" {
     let s = core.vault.Snapshot.new(["One.md", "A/Two.md", "B/Two.md"])
     assert dispatch(mut s, ["link", "One.md", ""]) == std.json.encode("[[One]]")
