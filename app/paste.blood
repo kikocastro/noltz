@@ -1,0 +1,208 @@
+/// Pasting and dropping: a web address over selected words makes a link, and an image is saved in the
+/// vault and shown. In a table, cells and lines fill cells; elsewhere cells make a table. Inside code and properties, and with "Paste as plain text", only text goes in.
+namespace app
+
+/// Files dropped on the window at a point of it.
+pub struct Drop { pub x: f32, pub y: f32, pub files: Vec<str> }
+
+/// What was dropped since the last turn.
+pub fn dropped() -> Option<Drop> needs { MacDrop } {
+    let none: Vec<u8> = []
+    let size = MacDrop.take(mut none)
+    if size == 0 { return .None }
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    if MacDrop.take(mut bytes) != size { return .None }
+    let files: Vec<str> = [f.clone() for f in std.text.from_utf8_lossy(bytes).split("\0")]
+    .Some(Drop { x: MacDrop.x(), y: MacDrop.y(), files: move files })
+}
+
+/// Whether Markdown would mean nothing at `p`: in a code block, in inline code or in the properties.
+priv fn State.is_literal(s: State, p: core.buffer.Pos) -> bool {
+    let kind = s.docs[s.cur].layout.lines[p.line].kind
+    if kind.block is .Code | .Fence | .Front { return true }
+    core.md.in_code(s.docs[s.cur].buf.line(p.line), kind.content, p.col)
+}
+
+fn State.clipboard_text(s: State) -> str needs { ui.WindowHost } {
+    if s.held_text is .Some(t) { return t.clone() }
+    ui.engine.host_clipboard_read(s.ruler.host) ?? ""
+}
+
+/// Puts `text` on the clipboard. False if macOS refused it.
+pub fn State.put_clipboard(mut s: State, text: str) -> bool needs { ui.WindowHost } {
+    if s.held_text is .Some(_) { if s.held_shut { return false }; s.held_text = .Some(text.clone()); return true }
+    ui.engine.host_clipboard_write(s.ruler.host, text)
+}
+
+/// The same for Copy, and for Cut, which may only take `text` out of the note if this is true. Says why if not.
+pub fn State.keep_text(mut s: State, text: str, cut: bool) -> bool needs { ui.WindowHost } {
+    if text.is_empty() { return false }
+    let done = s.put_clipboard(text)
+    if !done { s.say(if cut { "Not cut: macOS did not take it on the clipboard" } else { "Not copied: macOS did not take it on the clipboard" }, true) }
+    done
+}
+
+/// Pastes in the note in use. `plain` converts nothing.
+pub fn State.paste(mut s: State, plain: bool) needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    if s.shut() { return s.say(s.why_shut(), true) }
+    let i = s.cur
+    s.complete = .None
+    let sel = s.docs[i].buf.sel
+    let literal = plain || s.is_literal(sel.anchor) || s.is_literal(sel.head)
+    let text = s.clipboard_text()
+    let address = text.trim().clone()
+    if !core.md.is_url(address) { address = "" }
+    if !literal {
+        // Files first: with them the Finder also gives their names as text, and their icons as images.
+        let files = (try ui.desktop.clipboard_read_files()).ok() ?? []
+        let pictures: Vec<str> = [f.clone() for f in files if core.vault.is_picture(f)]
+        if !pictures.is_empty() { return s.embed_files(pictures, files.len() - pictures.len()) }
+        // Office apps add a picture of the text they copy. Browsers may add the address of an image.
+        if text.is_empty() || !address.is_empty() {
+            match (try ui.desktop.clipboard_read_png()) {
+                .Ok(got) => if got is .Some(png) { return s.embed_png(png) }
+                .Err(_) => if text.is_empty() { return s.say("Image not saved: it is too big or cannot be read", true) }
+            }
+        }
+        let cells = s.cell_spot()
+        if !address.is_empty() && sel.anchor != sel.head && (cells is .None || (cells is .Some(q) && q.inside())) {
+            // In a table a `|` would end the cell.
+            if cells is .Some(_) { address = address.replace("|", "%7C") }
+            let first = std.num.min(sel.anchor.line, sel.head.line)
+            let kind = s.docs[i].layout.lines[first].kind
+            let start = kind.content
+            // The type of a callout stays in front, like any other marker.
+            if kind.opens && core.md.callout_head(s.docs[i].buf.line(first), start) is .Some(h) { start = h.title }
+            s.balance()
+            let done = s.docs[i].buf.link_selection(start, address)
+            if done is .Some(_) { return s.edited(done) }
+        }
+    }
+    if text.is_empty() {
+        if literal { s.say("There is no text to paste", true) }
+        return
+    }
+    if s.cell_spot() is .Some(q) { return s.paste_cells(q, text, plain) }
+    if !literal && core.table.is_sheet(text) && s.paste_table(text) { return }
+    s.edited(s.put_text(text))
+}
+
+/// Pastes in a table: cells go from the first selected one on, and so do lines, each in a cell of its own.
+/// `plain` puts all in one cell, as text on one line.
+priv fn State.paste_cells(mut s: State, q: CellSpot, text: str, plain: bool) needs { ui.WindowHost } {
+    let i = s.cur
+    let one: str = text.trim().clone()
+    let rows = if plain { [] } else { core.table.grid(text) ?? (if one.contains("\n") || one.contains("\r") { core.table.column(text) } else { [] }) }
+    if rows.is_empty() { return s.edited(s.put_in(one)) }
+    if rows.len() == 1 && rows[0].len() == 1 { return s.edited(s.put_in(rows[0][0])) }
+    if s.fold_stops(q.t.top, q.t.end - 1, false) { return }
+    let g = q.range()
+    let p = core.table.fill(s.docs[i].buf, q.t, g.r0, g.c0, rows)
+    s.edited(s.docs[i].buf.set_lines(q.t.top, q.t.end - q.t.top, p.lines.clone(), p.sel))
+}
+
+/// Makes a table of the cells in `text`, below the caret's line or in its place if that is empty. False
+/// where a table can't go: in a quote, or over several selected lines.
+priv fn State.paste_table(mut s: State, text: str) -> bool needs { ui.WindowHost } {
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    if sel.anchor.line != sel.head.line || s.docs[i].layout.lines[sel.head.line].kind.block is .Quote(_) | .Table { return false }
+    let .Some(rows) = core.table.grid(text) else { return false }
+    if s.fold_stops(sel.head.line, sel.head.line, true) { return true }
+    let from = std.num.min(sel.anchor.col, sel.head.col)
+    let to = std.num.max(sel.anchor.col, sel.head.col)
+    s.docs[i].buf.set_caret(core.buffer.Pos { line: sel.head.line, col: to }, false)
+    s.edited(s.docs[i].buf.put_table(core.table.compose(rows, []), to - from))
+    true
+}
+
+priv fn State.embed_png(mut s: State, png: Vec<u8>) needs { ui.WindowHost, std.sys.Fs } {
+    let name = if s.clock is .Some(now) { "Pasted image ${core.daily.format_date(now, "YYYYMMDDHHmmss")}.png" } else { "Pasted image.png" }
+    match (try s.vault.add_picture(name, png)) {
+        .Ok(path) => { s.put_embeds([path.clone()]); s.say("Saved $path", false) }
+        .Err(e) => s.say("Image not saved: ${save_error(e)}", true)
+    }
+}
+
+/// Puts the image files `files` in the note, copied into the vault unless they are there already. One that
+/// fails is named and left out. `others` files came with them and are no images.
+priv fn State.embed_files(mut s: State, files: Vec<str>, others: u64) needs { ui.WindowHost, std.sys.Fs } {
+    let paths: Vec<str> = []
+    let failed = ""
+    for f in files {
+        match (try s.vault.import_picture(f)) {
+            .Ok(path) => paths.push(move path)
+            .Err(e) => failed = "${std.path.file_name(f) ?? f} not saved: ${save_error(e)}"
+        }
+    }
+    let n = paths.len()
+    if n > 0 { s.put_embeds(paths) }
+    if !failed.is_empty() { s.say(failed, true) }
+    else if others > 0 { s.say("${count(others, "file")} left out: not an image Noltz can show", true) }
+    else { s.say(if n == 1 { "Added ${paths[0]}" } else { "Added $n images" }, false) }
+}
+
+priv fn save_error(e: core.vault.SaveError) -> str {
+    match e { .Conflict => "the name is taken", .Io(why) => why.clone() }
+}
+
+/// Replaces the selection with the images at `paths`, one to a line, as one step to undo.
+priv fn State.put_embeds(mut s: State, paths: Vec<str>) needs { ui.WindowHost } {
+    let i = s.cur
+    let from = s.docs[i].path.clone()
+    let all: Vec<str> = [s.vault.embed(p, from) for p in paths]
+    let sel = s.docs[i].buf.sel
+    let n = std.num.min(sel.anchor.line, sel.head.line)
+    let kind = s.docs[i].layout.lines[n].kind
+    let gap = match kind.block {
+        // A row of a table has to stay on its line.
+        .Table => " "
+        // Every line of a quote or callout needs its marks.
+        .Quote(_) => "\n${s.docs[i].buf.line(n)[..kind.content.to_u64()]}"
+        _ => "\n"
+    }
+    // Notes may already name an image that was missing until now.
+    s.forget_pictures()
+    if s.cell_spot() is .Some(_) { return s.edited(s.put_in(std.text.join(all, " "))) }
+    s.edited(s.put_text(std.text.join(all, gap)))
+}
+
+/// Puts dropped images where they were dropped.
+pub fn State.drop_files(mut s: State, d: Drop) needs { ui.WindowHost, std.sys.Fs } {
+    if s.vault.read_only { return s.say(READ_ONLY, true) }
+    let pictures: Vec<str> = [f.clone() for f in d.files if core.vault.is_picture(f)]
+    if pictures.is_empty() { return s.say("Only PNG, JPEG, GIF, WebP and BMP images can be dropped here", true) }
+    let hit: Option<(u64, f32, f32)> = .None
+    for id in s.pane_ids() {
+        let at = s.pane_box(id)
+        let x = d.x - s.side_w() - at.x
+        let y = d.y - at.y - TOPBAR_H
+        if x >= 0.0 && x < at.w && y >= 0.0 && y < s.page_h(id) && s.front(id) is .Some(_) { hit = .Some((id, x, y)) }
+    }
+    let .Some(to) = hit else { return s.say("Drop images on the text of a note", true) }
+    let (pane, x, y) = to
+    // Before any image is written.
+    if s.front(pane) is .Some(k) && s.is_shut(k) { return s.say(READING, true) }
+    s.panel = .None
+    s.context = .None
+    s.complete = .None
+    s.drop_link()
+    if s.leave_field() is .Some(_) { s.settle() }
+    if pane != s.focus { s.focus_pane(pane) }
+    let i = s.cur
+    let p = s.place_at(x, y)
+    if s.is_literal(p) { return s.say("Images can't go in code or properties", true) }
+    // Not before the marks of a quote or a list, which are out of sight too.
+    p.col = std.num.max(p.col, s.docs[i].layout.lines[p.line].kind.content.to_u64())
+    // Nor inside a link or an image, whose Markdown is out of sight.
+    if p.col > 0 && (!s.docs[i].layout.lines[p.line].pics.is_empty() || s.link_at(p) is .Some(_)) { p.col = s.docs[i].buf.line(p.line).len() }
+    let was = s.docs[i].buf.sel
+    let rev = s.docs[i].buf.rev
+    s.point_to(p, x - s.text_x(pane), false)
+    if s.fold_stops_selection() { return }
+    s.embed_files(pictures, d.files.len() - pictures.len())
+    if s.docs[i].buf.rev == rev {
+        s.docs[i].buf.set_caret(was.anchor, false)
+        s.docs[i].buf.set_caret(was.head, true)
+    }
+}

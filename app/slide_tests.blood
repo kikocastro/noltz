@@ -1,0 +1,165 @@
+namespace app
+
+priv const PARTS: str = "# Olá\nintro\n\n## A\nação um\n\n- item\n    - filho\n        - neto\n    - segundo\n- outro\n\n## B\nbeta\n## C\nfim\n"
+
+/// Where line `n` is drawn, from the top of the page, by the clock of the state.
+priv fn Rig.drawn(r: Rig, n: u64) -> f32 {
+    let c = r.a.s.cur
+    let y = r.a.s.docs[c].layout.tops[n] + PAGE_TOP - r.a.s.docs[c].scroll
+    if r.a.s.slide is .Some(q) { y + drift(r.a.s.docs[c].layout, q.strips, r.a.s.docs[c].layout.tops[n], q.progress(r.now)) } else { y }
+}
+
+priv fn Rig.click_arrow(mut r: Rig, line: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let (x, y) = r.arrow_at(line)
+    r.send(.Move { x, y })
+    r.send(.Down { x, y })
+    r.send(.Up { x, y })
+}
+
+test "folding slides what is below while the layout is already done" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note(PARTS)?
+        r.w.prefer(.Full)
+        r.at(15, 0)
+        r.frames(40)
+        assert !r.w.wants_frame_now()
+        let was = r.drawn(12)
+        r.click_arrow(3)
+        assert r.a.s.docs[0].layout.lines[3].fold_to == 12 && r.a.s.slide is .Some(_)
+        assert (r.drawn(12) - was).abs() < 0.5 && r.drawn(3) == r.a.s.docs[0].layout.tops[3] + PAGE_TOP
+        r.frames(4)
+        let half = r.drawn(12)
+        let place = r.a.s.docs[0].layout.tops[12] + PAGE_TOP
+        assert half < was - 5.0 && half > place + 5.0
+        // It opens again from where it is, and what was going comes back as clear as it still was.
+        r.click_arrow(3)
+        assert r.a.s.slide is .Some(q) && q.fades.len() == 1 && !q.fades[0].leaves && q.fades[0].alpha > 0.05 && q.fades[0].alpha < 0.95
+        assert (r.drawn(12) - half).abs() < 0.5 && r.open_wide()
+        // The lines that come back are right below the heading, as they were.
+        assert r.a.s.slide is .Some(q) && q.fades[0].start.abs() < 0.5
+        r.frames(40)
+        assert r.a.s.slide is .None && !r.w.wants_frame_now() && r.drawn(12) == was
+        assert r.a.s.docs[0].buf.rev == 0
+        r.sh.close()
+    }
+}
+
+test "keys and clicks during the movement act on where things end up" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note(PARTS)?
+        r.w.prefer(.Full)
+        r.at(15, 0)
+        r.click_arrow(3)
+        r.frames(2)
+        // Where line 13 ends up, not where it is drawn.
+        let c = r.a.s.docs[0].layout.tops[13]
+        let page = r.page()
+        r.send(.Down { x: page.x + r.a.s.text_x(r.a.s.focus) + 1.0, y: page.y + PAGE_TOP + c + 12.0 })
+        r.send(.Up { x: page.x + r.a.s.text_x(r.a.s.focus) + 1.0, y: page.y + PAGE_TOP + c + 12.0 })
+        assert r.head() == (core.buffer.Pos { line: 13, col: 0 }) && r.a.s.slide is .Some(_)
+        // Typing ends it.
+        r.type("ã")
+        assert r.a.s.slide is .None && r.a.s.docs[0].buf.line(13) == "ãbeta"
+        // So does undo of it, and scrolling.
+        r.click_arrow(3)
+        assert r.a.s.slide is .Some(_)
+        r.cmd('z')
+        assert r.a.s.slide is .None && r.text() == PARTS
+        r.sh.close()
+    }
+}
+
+test "folds that open for a search or an edit open at once, and Reduce Motion stops all of it" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note(PARTS)?
+        r.w.prefer(.Full)
+        r.fold(3)
+        r.frames(40)
+        r.a.s.open_note("F.md", .Some(8))
+        r.a.s.settle()
+        assert r.open_wide() && r.a.s.slide is .None
+        r.fold(3)
+        r.frames(40)
+        // Backspace at the start of the line below would reach into what is hidden.
+        r.at(12, 0)
+        r.key(.Backspace, ui.Mods {})
+        assert r.open_wide() && r.a.s.slide is .None && r.text() == PARTS
+        r.a.s.still = true
+        r.click_arrow(3)
+        assert r.a.s.docs[0].layout.lines[3].fold_to == 12 && r.a.s.slide is .None
+        r.sh.close()
+    }
+}
+
+test "folding all of a long note moves only what is on screen, in every direction" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = ""
+        for k in 0..1250u64 { text.push("## Seção $k\num\n\n- a\n    - b\n\n```\ncode\n") ; text.push("```\n") }
+        r.with_note(text)?
+        r.w.prefer(.Full)
+        let ctrl = ui.Mods { cmd: true, ctrl: true }
+        for line in [0u64, 5402, 11000] {
+            r.a.s.open_note("F.md", .Some(line))
+            r.frames(40)
+            for ch in ["[", "]"] {
+                r.send(.Key { key: .Char { ch: if ch == "[" { '[' } else { ']' } }, mods: ctrl })
+                assert r.a.s.docs[0].layout.any_fold == (ch == "[")
+                let .Some(q) = r.a.s.slide else { assert false; return }
+                let n: u64 = 0
+                for f in q.fades { n += f.to - f.from }
+                for s in q.strips { for k in s.from..s.to { if !r.a.s.docs[0].layout.lines[k].away { n += 1 } } }
+                assert n > 10 && n < 150
+                // In order from top to bottom all the way.
+                for p in [0.0f32, 0.5, 1.0] {
+                    for k in 1..q.strips.len() {
+                        let a = q.strips[k - 1]
+                        let b = q.strips[k]
+                        assert r.a.s.docs[0].layout.tops[b.from] + b.shift(p) >= r.a.s.docs[0].layout.tops[a.to - 1] + a.shift(p) - 0.5
+                    }
+                }
+                r.frames(3)
+            }
+            r.frames(40)
+            assert r.a.s.slide is .None && r.open_wide()
+        }
+        r.sh.close()
+    }
+}
+
+test "a diagram moves and fades with a fold as it is, and follows the page's width once" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let flow = "```mermaid\nflowchart LR\n  A[Olá] --> B[Ação]\n```\n"
+        r.with_note("# T\n\n## A\n${flow}\n## B\n${flow}\nfim\n")?
+        r.w.prefer(.Full)
+        r.frames(40)
+        assert r.line(3).role is .Shown && r.line(9).role is .Shown
+        let h = r.line(3).h
+        r.click_arrow(2)
+        let .Some(q) = r.a.s.slide else { assert false; return }
+        // The one that goes has its picture; the one below is in the lines that slide.
+        assert q.gone.framed.len() == 1 && q.gone.drawing_on(q.gone.framed[0].from) is .Some(_)
+        assert q.strips[q.strips.len() - 1].start > h && r.line(9).drawing[0].art is .Some(_)
+        r.frames(3)
+        r.click_arrow(2)
+        r.frames(40)
+        assert r.line(3).role is .Shown && r.line(3).h == h && r.a.s.slide is .None
+        r.key(.Char { ch: '-' }, ui.Mods { cmd: true, ctrl: true })
+        assert r.line(3).drawing[0].brief.width == r.a.s.docs[0].layout.width
+        r.sh.close()
+    }
+}

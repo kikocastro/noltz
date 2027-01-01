@@ -1,0 +1,234 @@
+/// Properties as fields. What is typed stays in `State.field` until the field is left; then it goes
+/// into the note as one edit, through the same way as every other edit. A field that is left as it
+/// was changes nothing.
+namespace app
+
+/// Whether `m` can happen while a field stays open. Everything else puts its text in the note first.
+/// A press looks at what it hit before it does so.
+pub fn Msg.keeps_field(m: Msg) -> bool {
+    match m {
+        .Tick | .Tip(_) | .Scroll { .. } | .ScrollTree(_) | .ScrollLinks(_) | .ScrollPick(_) | .Contents(.Scroll(_)) | .Drag { .. } | .Release => true
+        .FieldText(_) | .FieldKey(_) | .Dismiss | .Press { .. } | .TitleBarDoubleClick | .Context(_) => true
+        .Map { .. } => m.moves_map()
+        _ => false
+    }
+}
+
+/// What came of putting a field's text in the note.
+@derive(Copy)
+priv enum Put { Same, Done(core.buffer.Change), Refused }
+
+/// How many values of property `k` the keyboard stops at. A list has one more, to add to it.
+pub fn State.stops(s: State, k: u64) -> u64 {
+    let p = s.docs[s.cur].layout.props[k]
+    match p.kind { .Raw => 0, .List => p.items.len() + 1, _ => 1 }
+}
+
+/// Where the text field goes, for the layout. `.None` if there is none.
+pub fn State.slot(mut s: State) -> Option<Slot> needs { ui.WindowHost } {
+    let .Some(f) = s.field else { return .None }
+    let w = s.ruler.width(f.text, ui.FACE_REGULAR, s.zoom * FIELD)
+    .Some(Slot { prop: f.prop, item: f.item, w })
+}
+
+/// Moves the keyboard to item `item` of property `prop`, and the page to where it shows.
+priv fn State.open_field(mut s: State, prop: u64, item: u64) needs { ui.WindowHost } {
+    if s.shut() { return s.say(s.why_shut(), true) }
+    let i = s.cur
+    if prop >= s.docs[i].layout.props.len() || item >= s.stops(prop) { return s.drop_field() }
+    let p = s.docs[i].layout.props[prop]
+    let text = if item < p.items.len() { p.items[item].text.clone() } else { "" }
+    s.field = .Some(Field { prop, item, text: text.clone(), was: text })
+    s.want_field = true
+    s.complete = .None
+    s.docs[i].peek = true
+    let slot = s.slot()
+    let lay = std.mem.replace(mut s.docs[i].layout, Layout {})
+    lay.fold(false)
+    lay.show_source(0, 0)
+    lay.show_slot(slot)
+    if lay.line_of(prop, item) is .Some(n) {
+        lay.ensure_to(s.docs[i].buf, mut s.ruler, n)
+        s.docs[i].scroll = aimed(s.docs[i].scroll, lay.tops[n], lay.lines[n].h, s.page_h(s.docs[i].pane), lay.height(), false)
+    }
+    s.docs[i].layout = move lay
+}
+
+/// Closes the field without its text and gives the keyboard back to the page.
+pub fn State.drop_field(mut s: State) {
+    if s.field is .None { return }
+    s.field = .None
+    s.want_field = false
+    s.want_page = true
+}
+
+/// Closes the field and puts its text in the note, even if it is no date: nothing typed is lost.
+/// Returns what that changed.
+pub fn State.leave_field(mut s: State) -> Option<core.buffer.Change> needs { ui.WindowHost } {
+    if s.field is .None { return .None }
+    let put = s.put_field(false)
+    s.drop_field()
+    if put is .Done(c) { .Some(c) } else { .None }
+}
+
+/// `strict` refuses what is no date where there was one.
+priv fn State.put_field(mut s: State, strict: bool) -> Put needs { ui.WindowHost } {
+    let .Some(f) = s.field.clone() else { return .Same }
+    if f.text == f.was || f.prop >= s.docs[s.cur].layout.props.len() { return .Same }
+    let p = s.docs[s.cur].layout.props[f.prop].clone()
+    let text = f.text.trim().clone()
+    if strict && p.kind is .Date && !text.is_empty() && !core.props.is_date(text) { return .Refused }
+    let edit = if f.item < p.items.len() {
+        core.props.set(s.docs[s.cur].buf, p, f.item, text)
+    } else {
+        for it in p.items { if it.text == text { s.say("“$text” is already there", false); return .Same } }
+        core.props.add(s.docs[s.cur].buf, p, text)
+    }
+    if s.edit_prop(edit) is .Some(c) { .Done(c) } else { .Same }
+}
+
+/// The one way fields change the note. The page and the caret stay where they are.
+priv fn State.edit_prop(mut s: State, edit: Option<core.props.Edit>) -> Option<core.buffer.Change> needs { ui.WindowHost } {
+    let .Some(e) = edit else { return .None }
+    let c = s.docs[s.cur].buf.splice(e.from, e.to, e.text)
+    s.changed(c)
+    c
+}
+
+pub fn State.type_in_field(mut s: State, text: str) {
+    let .Some(f) = s.field.clone() else { return }
+    s.field = .Some(Field { text: text.clone(), bad: false, ..f })
+}
+
+pub fn State.field_key(mut s: State, k: FieldKey) needs { ui.WindowHost } {
+    let .Some(f) = s.field.clone() else { return }
+    let p = s.docs[s.cur].layout.props[f.prop].clone()
+    let adding = p.kind is .List && f.item == p.items.len()
+    match k {
+        .Toggle => {
+            let e = core.props.toggle(s.docs[s.cur].buf, p)
+            let _ = s.edit_prop(e)
+        }
+        .Day(later) => { if core.props.step_date(f.text.trim(), later) is .Some(day) { s.type_in_field(day) } }
+        .Drop => {
+            // In an empty field at the end of a list: takes out the item before it.
+            if !adding || p.items.is_empty() { return }
+            let e = core.props.remove(s.docs[s.cur].buf, p, p.items.len() - 1)
+            let _ = s.edit_prop(e)
+            s.open_field(f.prop, p.items.len() - 1)
+        }
+        .Done => {
+            if !s.settle_field() { return }
+            // One item after another, until Return on an empty field.
+            if adding && !f.text.trim().is_empty() { s.open_field(f.prop, s.stops(f.prop) - 1) } else { s.drop_field() }
+        }
+        .Next(forward) => {
+            if !s.settle_field() { return }
+            let n = s.stops(f.prop)
+            // Clearing an item took it out, so the next one is in its place.
+            let gone = p.kind is .List && !adding && n <= p.items.len()
+            let next = if gone { f.item } else { f.item + 1 }
+            if forward && next < n && !(adding && n > p.items.len() + 1) { s.open_field(f.prop, next) }
+            else if !forward && f.item > 0 { s.open_field(f.prop, f.item - 1) }
+            else { s.go_to_prop(f.prop, forward, !forward) }
+        }
+        .Line(down) => { if s.settle_field() { s.go_to_prop(f.prop, down, true) } }
+    }
+}
+
+/// Puts the text in the note before the keyboard moves on. False if it can't go there: the field stays.
+priv fn State.settle_field(mut s: State) -> bool needs { ui.WindowHost } {
+    if !(s.put_field(true) is .Refused) { return true }
+    if s.field.clone() is .Some(f) { s.field = .Some(Field { bad: true, ..f }) }
+    s.say("That is not a date. Write it like 2026-12-31.", true)
+    false
+}
+
+/// To the property below or above `k` that has fields, at its last stop if `last`. Below the last one
+/// is the note; above the first one there is nothing.
+priv fn State.go_to_prop(mut s: State, k: u64, down: bool, last: bool) needs { ui.WindowHost } {
+    let n = s.docs[s.cur].layout.props.len()
+    let at = k
+    loop {
+        if down && at + 1 >= n { return s.drop_field() }
+        if !down && at == 0 { at = k; break }
+        at = if down { at + 1 } else { at - 1 }
+        if s.stops(at) > 0 { break }
+    }
+    s.open_field(at, if last { s.stops(at) - 1 } else { 0 })
+}
+
+/// Goes to the property at the caret, else to the first one. Without any, asks for a new one.
+pub fn State.edit_props(mut s: State) needs { ui.WindowHost } {
+    let line = s.docs[s.cur].buf.sel.head.line
+    let n = s.docs[s.cur].layout.props.len()
+    let first = n
+    for k in 0..n {
+        if s.stops(k) == 0 { continue }
+        let p = s.docs[s.cur].layout.props[k]
+        if first == n || (line >= p.line && line < p.to) { first = k }
+    }
+    if first == n { s.show_panel(.AddProp) } else { s.open_field(first, 0) }
+}
+
+/// What the panel offers for the name, or name and value, typed so far.
+pub fn State.offer_prop(s: State, mut out: Vec<Item>) {
+    if s.query.trim().is_empty() || !s.has_doc() { return }
+    let .Some(line) = core.props.line_for(s.query) else {
+        out.push(Item { label: "That can't be the name of a property", detail: "", to: .Info })
+        return
+    }
+    let p = core.props.read_text("---\n$line\n---")
+    if p.is_empty() { return }
+    if core.props.find(s.docs[s.cur].layout.props, p[0].name) is .Some(_) {
+        out.push(Item { label: "This note already has “${p[0].name}”", detail: "", to: .Info })
+        return
+    }
+    let kind = match p[0].kind { .Check => "Checkbox", .Date => "Date", .List => "List", .Number => "Number", _ => "Text" }
+    out.push(Item { label: "Add “${p[0].name}”", detail: kind, to: .AddProp })
+}
+
+/// Adds the property and, if it has no value yet, goes to its field.
+pub fn State.add_prop(mut s: State, typed: str) needs { ui.WindowHost } {
+    let i = s.cur
+    let .Some(line) = core.props.line_for(typed) else { return }
+    let e = core.props.insert(s.docs[i].buf, s.docs[i].layout.front_end, line)
+    if s.edit_prop(e) is .None { return s.say("Properties can't go in this note", true) }
+    s.docs[i].peek = true
+    let n = s.docs[i].layout.props.len()
+    if n == 0 { return }
+    let p = s.docs[i].layout.props[n - 1]
+    if p.items.is_empty() || p.items[0].text.is_empty() { s.open_field(n - 1, 0) }
+}
+
+/// The control `q` of a list that had `count` stops before the field at `item` was left.
+pub fn State.spot_after(s: State, q: Spot, item: u64, count: u64) -> Option<Spot> {
+    let now = s.stops(q.prop)
+    if q.part is .More { return .Some(Spot { item: now - 1, ..q }) }
+    if now >= count || q.item < item { return .Some(q) }
+    // The item in the field was cleared, so it is gone.
+    if q.item == item { .None } else { .Some(Spot { item: q.item - 1, ..q }) }
+}
+
+/// A click on a control. False if the click is for the text after all.
+pub fn State.press_spot(mut s: State, q: Spot, p: core.buffer.Pos) -> bool needs { ui.WindowHost } {
+    let i = s.cur
+    if s.shut() && (q.part is .New || (s.docs[i].reading && !(q.part is .Value | .Chip))) { s.say(s.why_shut(), true); return true }
+    if q.part is .New { s.show_panel(.AddProp); return true }
+    if q.prop >= s.docs[i].layout.props.len() { return false }
+    let prop = s.docs[i].layout.props[q.prop].clone()
+    match q.part {
+        .Tick(_) => { let _ = s.edit_prop(core.props.toggle(s.docs[i].buf, prop)) }
+        .Less => { let _ = s.edit_prop(core.props.remove(s.docs[i].buf, prop, q.item)) }
+        .Earlier | .Later => {
+            if core.props.step_date(prop.items[0].text, q.part is .Later) is .Some(day) {
+                let _ = s.edit_prop(core.props.set(s.docs[i].buf, prop, 0, day))
+            }
+        }
+        // A link is followed, as anywhere else. Beside it, and with Tab, it can be edited.
+        .Value | .Chip => { if s.shut() || s.link_at(p) is .Some(_) { return false }; s.open_field(q.prop, q.item) }
+        .More | .Blank => s.open_field(q.prop, q.item)
+        .New | .Input => return false
+    }
+    true
+}

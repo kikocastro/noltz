@@ -1,0 +1,422 @@
+/// Other notes shown inside a page: `![[Note]]` and `![[Note#Heading]]`.
+///
+/// An `Embed` belongs to the line that names it and is laid out by the same code as the page, over a
+/// copy of the text it shows. Layout only asks for one (`Layout.wanted`); `State.settle` builds it from
+/// the open tab of that note, else from the vault's copy in memory. It is kept until the note
+/// changes, and nothing here can write.
+namespace app
+
+/// An embed in an embed in an embed; those further in stay links.
+priv const MOST_DEEP: u64 = 3
+/// How many are built inside one, however they nest.
+priv const MOST_INSIDE: u64 = 30
+/// Longer ones are cut, at this many lines of plain text or bytes.
+priv const MOST_ROWS: f32 = 30.0
+priv const MOST_BYTES: u64 = 20_000
+/// How long edits must rest before embeds follow them.
+priv const QUIET_NS: u64 = 200_000_000
+
+/// Where a target led, and what that note held then: the edits of its tab, or its file.
+@derive(Eq)
+priv struct Source { path: str, tab: u64 = 0, rev: u64 = 0, mtime_ns: u64 = 0, size: u64 = 0 }
+
+/// What an embed was built from; it is out of date once `was` is not what `target` leads to.
+priv struct Origin { target: str, from: str, was: Option<Source> }
+
+/// A line that embeds something, on the way in from the page.
+priv struct Step { path: str, line: u64 }
+
+pub struct Wanted { pub line: u64, pub target: str, pub width: f32 }
+
+/// Where a click leads.
+@derive(Eq, Show)
+pub struct Door { pub path: str, pub line: Option<u64> }
+
+pub struct Embed {
+    pub target: str
+    /// From the line's top; below 0 until it is placed.
+    pub y: f32 = -1.0
+    pub w: f32
+    pub h: f32 = 0.0
+    pub title: str = ""
+    /// The text it shows, which is a message if `is_note` is off.
+    pub buf: core.buffer.Buffer
+    pub layout: Layout
+    pub is_note: bool = false
+    /// Lines of `layout` that are shown.
+    pub shown: u64 = 0
+    /// There is more than is shown.
+    pub cut: bool = false
+    /// Names a file that is no note, such as a PDF: its line shows the name instead.
+    pub hidden: bool = false
+    /// Where the text is from, and the line there that it starts on.
+    priv path: str = ""
+    priv line: u64 = 0
+    priv whole: bool = false
+    priv origins: Vec<Origin> = []
+    priv stale: bool = false
+}
+
+priv fn head_h(size: f32) -> f32 { size * 2.0 }
+priv fn foot_h(size: f32) -> f32 { size * 2.3 }
+
+// ---- In the layout
+
+/// Whether `sp` is `![[..]]` around something other than an image.
+priv fn is_embed(line: str, sp: core.md.Span) -> bool {
+    let at = sp.target_start.to_u64()
+    let b: [u8] = line
+    sp.kind is .Image && sp.target_end > sp.target_start && at >= 2 && b[at - 1] == '[' && b[at - 2] == '['
+        && !core.vault.is_picture(line[at..sp.target_end.to_u64()])
+}
+
+/// The embed for `sp` among those the line had, asking for it if it is missing or out of date.
+pub fn Layout.embed_of(mut l: Layout, i: u64, line: str, sp: core.md.Span, width: f32, mut had: Vec<Embed>, mut hidden: Vec<Embed>) -> Option<Embed> {
+    let target = line[sp.target_start.to_u64()..sp.target_end.to_u64()].clone()
+    for k in 0..had.len() {
+        if had[k].target != target { continue }
+        let .Ok(e) = (try had.remove(k)) else { break }
+        e.y = -1.0
+        if e.stale || e.w != width || e.layout.size != l.size { l.wanted.push(Wanted { line: i, target, width }) }
+        if e.hidden { hidden.push(move e); return .None }
+        return .Some(move e)
+    }
+    l.wanted.push(Wanted { line: i, target, width })
+    .None
+}
+
+/// Adds a row with an embed at `y`. Returns where the next row goes.
+pub fn LineBox.put_embed(mut out: LineBox, move e: Embed, y: f32) -> f32 {
+    let n = out.segs.len().to_u32()
+    let h = e.h + PIC_PAD * 2.0
+    out.rows.push(Row { y, h, first: n, end: n, pic: true })
+    e.y = y + PIC_PAD
+    out.embeds.push(move e)
+    y + h
+}
+
+/// Has every embed built again when it is next laid out. Until then it stays as it is.
+pub fn Layout.doubt_embeds(mut l: Layout) {
+    for i in 0..l.lines.len() {
+        for k in 0..l.lines[i].embeds.len() { l.lines[i].embeds[k].stale = true; l.lines[i].ready = false }
+    }
+}
+
+/// Where a click at a point in line `i` leads, if an embed is there; `x` from the text column, `y`
+/// from the line's top.
+pub fn Layout.door_at(l: Layout, i: u64, x: f32, y: f32) -> Option<Door> {
+    if i >= l.lines.len() || l.lines[i].away { return .None }
+    let left = x - l.lines[i].inset
+    for e in l.lines[i].embeds {
+        if e.y < 0.0 || left < 0.0 || left >= e.w || y < e.y || y >= e.y + e.h { continue }
+        if e.path.is_empty() { return .None }
+        let at = y - e.y - head_h(e.layout.size)
+        if !e.is_note || at < 0.0 {
+            return .Some(Door { path: e.path.clone(), line: if e.whole || !e.is_note { .None } else { .Some(e.line) } })
+        }
+        let n = std.num.min(e.layout.line_at(at), std.num.max(e.shown, 1) - 1)
+        if at < e.layout.tops[e.shown] && e.layout.door_at(n, left - e.layout.size * INSET, at - e.layout.tops[n]) is .Some(d) { return .Some(d) }
+        return .Some(Door { path: e.path.clone(), line: .Some(e.line + n) })
+    }
+    .None
+}
+
+/// Asks again next turn for what is still missing: line numbers don't outlast an edit.
+pub fn Layout.put_off_embeds(mut l: Layout) {
+    for w in move std.mem.replace(mut l.wanted, []) { if w.line < l.lines.len() { l.lines[w.line].ready = false } }
+}
+
+/// A place `w` wide in the title of the embed that ends line `i`, for the mark of a folded line.
+pub fn Layout.embed_corner(l: Layout, i: u64, w: f32) -> Option<ui.Rect> {
+    if l.lines[i].embeds.is_empty() || !l.lines[i].rows[l.lines[i].rows.len() - 1].pic { return .None }
+    let at: Option<ui.Rect> = .None
+    for e in l.lines[i].embeds { if e.y >= 0.0 { at = .Some(ui.Rect { x: l.lines[i].inset + e.w - w - 10.0, y: e.y + l.size * 0.2, w, h: l.size * 1.6 }) } }
+    at
+}
+
+/// A layout of text from the middle of a note, where `---` is a rule.
+priv fn layout_inside(b: core.buffer.Buffer, width: f32, size: f32, font: Font, dark: bool) -> Layout {
+    let l = Layout { width, size, font, dark }
+    let carry: core.md.Carry = .Body
+    let framer = Framer {}
+    for i in 0..b.line_count() {
+        let text = b.line(i)
+        let kind = core.md.scan_line(text, mut carry)
+        framer.see(i, text, kind, carry)
+        l.lines.push(LineBox { h: guess_height(text.len(), kind, width, size), kind })
+    }
+    l.frame(move framer, (0, 0))
+    l.restack()
+    l
+}
+
+// ---- Building
+
+priv fn State.source_of(s: State, target: str, from: str) -> Option<Source> {
+    let .Some(id) = s.vault.resolve(target, from) else { return .None }
+    let path = s.vault.notes[id.to_u64()].path.clone()
+    for d in s.docs { if d.path == path { return .Some(Source { path, tab: d.id, rev: d.buf.rev }) } }
+    .Some(Source { path, mtime_ns: s.vault.notes[id.to_u64()].mtime_ns, size: s.vault.notes[id.to_u64()].size })
+}
+
+/// Notes that something an embed may show has changed. Embeds follow at the next pause.
+pub fn State.stir(mut s: State) {
+    s.news += 1
+    s.quiet_at = s.now_ns + QUIET_NS
+}
+
+/// Marks the embeds of `lay` that are out of date, at most once for each change and never while
+/// someone is typing.
+pub fn State.check_embeds(s: State, mut lay: Layout) {
+    if lay.news == s.news || s.now_ns < s.quiet_at { return }
+    lay.news = s.news
+    for i in 0..lay.lines.len() {
+        for k in 0..lay.lines[i].embeds.len() {
+            let old = false
+            for o in lay.lines[i].embeds[k].origins { if s.source_of(o.target, o.from) != o.was { old = true } }
+            if old { lay.lines[i].embeds[k].stale = true; lay.lines[i].ready = false }
+        }
+    }
+}
+
+/// Builds the embeds that `lay`, the page of the note at `path`, asked for. True if there were any;
+/// `renewed` is set if one was there before.
+pub fn State.look_up_embeds(mut s: State, path: str, mut lay: Layout, mut renewed: bool) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let left = MOST_INSIDE
+    if lay.wanted.is_empty() { return false }
+    for w in move std.mem.replace(mut lay.wanted, []) {
+        left = MOST_INSIDE
+        if s.fill_embed(path, [], mut lay, w, mut left) { renewed = true }
+    }
+    true
+}
+
+/// Builds `w` and puts it on its line. True if it replaced an old one of the same width.
+priv fn State.fill_embed(mut s: State, path: str, steps: Vec<Step>, mut lay: Layout, w: Wanted, mut left: u64) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if w.line >= lay.lines.len() || lay.lines[w.line].away { return false }
+    let chain = steps.clone()
+    chain.push(Step { path: path.clone(), line: w.line + lay.first_shown })
+    let e = s.build_embed(w.target, path, chain, w.width, lay.size, mut left)
+    lay.lines[w.line].ready = false
+    for k in 0..lay.lines[w.line].embeds.len() {
+        let old = lay.lines[w.line].embeds[k].w != w.width || lay.lines[w.line].embeds[k].layout.size != lay.size
+        if lay.lines[w.line].embeds[k].target != w.target || !(old || lay.lines[w.line].embeds[k].stale) { continue }
+        lay.lines[w.line].embeds[k] = move e
+        return !old
+    }
+    // New: what the line showed until now was only a guess.
+    lay.lines[w.line].embeds.push(move e)
+    lay.lines[w.line].rows.clear()
+    false
+}
+
+/// Whether `name` ends like a file of another kind: `.pdf`, `.mp3`.
+priv fn is_file_name(name: str) -> bool {
+    let b: [u8] = name
+    let dot = std.bytes.rfind_byte(b, '.') ?? b.len()
+    if dot == b.len() || b.len() - dot > 7 || std.text.ascii_lower_str(name[dot..].clone()) == ".md" { return false }
+    let letter = false
+    for i in dot + 1..b.len() {
+        let c = b[i] | 32
+        if c >= 'a' && c <= 'z' { letter = true } else if b[i] < '0' || b[i] > '9' { return false }
+    }
+    letter
+}
+
+priv fn State.build_embed(mut s: State, target: str, from: str, chain: Vec<Step>, w: f32, size: f32, mut left: u64) -> Embed needs { ui.WindowHost, std.sys.Fs } {
+    let was = s.source_of(target, from)
+    let e = Embed { target: target.clone(), w, buf: core.buffer.Buffer.from_text(""), layout: Layout { size } }
+    e.origins.push(Origin { target: target.clone(), from: from.clone(), was: was.clone() })
+    let place = core.sections.place(target)
+    let .Some(id) = s.vault.resolve(target, from) else {
+        let cut = target.find("#") catch { std.NotFound {} => target.len() }
+        e.hidden = is_file_name(target[..cut].trim())
+        return s.with_message(move e, target, "There is no note with this name.")
+    }
+    let note = id.to_u64()
+    e.path = s.vault.notes[note].path.clone()
+    let title = s.vault.notes[note].title.clone()
+    // What is typed in a tab counts before it is saved.
+    let text = s.vault.text(id)
+    for d in s.docs { if d.path == e.path { text = d.buf.text() } }
+    let part = match place {
+        .Block => return s.with_message(move e, title, "Showing a single block (#^) is not supported yet.")
+        .Whole => { e.whole = true; core.sections.body(text) }
+        .Heading(h) => {
+            title = "$title › ${h.replace("#", " › ")}"
+            let .Some(found) = core.sections.find(text, h) else { return s.with_message(move e, title, "The note has no heading with this name.") }
+            found
+        }
+    }
+    // Showing a line that is on the way in to here would never end.
+    for c in chain {
+        if c.path == e.path && c.line >= part.line && c.line < part.line + part.lines {
+            return s.with_message(move e, title, "Not repeated here, because it would show itself.")
+        }
+    }
+    if part.lines == 0 { return s.with_message(move e, title, "This note is empty.") }
+    e.line = part.line
+    e.is_note = true
+    let to = part.to
+    if to - part.from > MOST_BYTES {
+        to = std.text.floor_char_boundary(text, part.from + MOST_BYTES)
+        // Whole lines, unless the first alone is longer.
+        let line = to
+        let b: [u8] = text
+        while line > part.from && b[line] != '\n' { line -= 1 }
+        if line > part.from { to = line }
+        e.cut = true
+    }
+    e.buf = core.buffer.Buffer.from_text(text[part.from..to].clone())
+    s.lay_embed(mut e, chain, mut left)
+    s.name_embed(mut e, title)
+    e
+}
+
+/// The title, no wider than the embed.
+priv fn State.name_embed(mut s: State, mut e: Embed, title: str) needs { ui.WindowHost } {
+    let face = s.font.face(ui.FACE_SEMIBOLD)
+    let size = s.font.size(face, e.layout.size * 0.86)
+    let end = title.len().to_u32()
+    let room = std.num.max(20.0, e.w - e.layout.size * INSET * 2.0)
+    e.title = title.clone()
+    if s.ruler.width(title, face, size) <= room || end == 0 { return }
+    let to = fit(title, 0, end, room - size, face, size, mut s.ruler)
+    let head = title[..to.to_u64()].clone()
+    e.title = "$head…"
+}
+
+/// Shows `why` in place of a note.
+priv fn State.with_message(mut s: State, move e: Embed, title: str, why: str) -> Embed needs { ui.WindowHost, std.sys.Fs } {
+    e.is_note = false
+    e.buf = core.buffer.Buffer.from_text(why)
+    let none: u64 = 0
+    s.lay_embed(mut e, [], mut none)
+    for k in 0..e.layout.lines[0].segs.len() { e.layout.lines[0].segs[k].ink = .Muted }
+    s.name_embed(mut e, title)
+    e
+}
+
+/// Lays out what `e` shows, with the embeds and images in it, and cuts it where it gets too long.
+priv fn State.lay_embed(mut s: State, mut e: Embed, chain: Vec<Step>, mut left: u64) needs { ui.WindowHost, std.sys.Fs } {
+    let size = e.layout.size
+    // Those further in are shorter, so that one does not fill the page of another.
+    let most = size * LEADING * MOST_ROWS / std.num.max(1, chain.len()).to_f32()
+    let path = e.path.clone()
+    let lay = layout_inside(e.buf, std.num.max(60.0, e.w - size * INSET * 2.0), size, s.font, s.is_dark())
+    lay.first_shown = e.line
+    let to: u64 = 0
+    // Each pass can bring new lines into reach, until it finds nothing new.
+    for _ in 0..8 {
+        let (_, _, end) = lay.place(e.buf, mut s.ruler, 0.0, most)
+        to = end
+        let again = s.look_up_pictures(path, mut lay)
+        let old = false
+        if s.look_up_tasks(path, mut lay, mut old) { again = true }
+        for w in move std.mem.replace(mut lay.wanted, []) {
+            if chain.len() >= MOST_DEEP || left == 0 { continue }
+            left -= 1
+            let _ = s.fill_embed(path, chain, mut lay, w, mut left)
+            for x in lay.lines[w.line].embeds { for o in x.origins { e.origins.push(o.clone()) } }
+            again = true
+        }
+        if !again { break }
+    }
+    // The last pass may have left some lines to do.
+    let (_, _, end) = lay.place(e.buf, mut s.ruler, 0.0, most)
+    to = end
+    lay.wanted.clear()
+    if to > 0 && lay.tops[to] > most {
+        let n = to - 1
+        let k: u64 = 0
+        while k < lay.lines[n].rows.len() && lay.tops[n] + lay.lines[n].rows[k].y + lay.lines[n].rows[k].h <= most { k += 1 }
+        let plain = lay.lines[n].pics.is_empty() && lay.lines[n].embeds.is_empty() && lay.lines[n].role is .Plain
+        if plain && k > 0 && k < lay.lines[n].rows.len() {
+            // One long paragraph: some of its rows.
+            lay.lines[n].h = lay.lines[n].rows[k].y
+            lay.lines[n].rows.truncate(k)
+            lay.restack()
+            e.cut = true
+        } else if n > 0 && k < lay.lines[n].rows.len() {
+            to = n
+        }
+    }
+    if to < lay.lines.len() { e.cut = true }
+    // Not on blank lines.
+    while to > 1 && lay.lines[to - 1].kind.block is .Blank { to -= 1 }
+    lay.tint(e.buf, mut s.ruler, 0, to)
+    e.shown = to
+    e.h = head_h(size) + lay.tops[to] + (if e.cut { foot_h(size) } else { size * 0.8 })
+    e.layout = move lay
+}
+
+// ---- Staying still
+
+/// The line to keep in place while embeds change height, and where it is from the top of the page:
+/// the caret's if it shows, else the first that starts on the page.
+pub fn Layout.anchor(l: Layout, top: f32, h: f32, caret: Option<u64>) -> (u64, f32) {
+    let n = l.line_at(std.num.max(0.0, top))
+    if caret is .Some(c) && c < l.lines.len() && l.tops[c] >= top && l.tops[c] < top + h { return (c, l.tops[c] - top) }
+    let next = n + 1
+    while next < l.lines.len() && l.lines[next].away { next += 1 }
+    if l.tops[n] < top && next < l.lines.len() && l.tops[next] < top + h { n = next }
+    (n, l.tops[n] - top)
+}
+
+/// The images in the embeds of line `i` are on screen.
+pub fn State.want_embedded(mut s: State, l: Layout, i: u64) {
+    for e in l.lines[i].embeds {
+        for n in 0..e.shown {
+            for q in e.layout.lines[n].pics { s.pics.want(q.id, q.w) }
+            s.want_embedded(e.layout, n)
+        }
+    }
+}
+
+// ---- Drawing
+
+/// The embeds of line `n`: a frame, the name of the note, and its lines as a page draws them.
+priv fn paint_embeds(s: State, p: Palette, lay: Layout, n: u64, x0: f32, y0: f32, mut v: ui.View<Msg>) {
+    for e in lay.lines[n].embeds {
+        if e.y < 0.0 { continue }
+        let size = e.layout.size
+        let pad = size * INSET
+        let x = x0 + lay.lines[n].inset
+        let y = y0 + lay.tops[n] + e.y
+        let at = ui.Rect { x, y, w: e.w, h: e.h }
+        let _ = v.paint_rect(ui.PaintRect { at, fill: p.bg, radius: RADIUS, border_w: 1.0, border_color: p.line })
+        let small = lay.font.size(ui.FACE_REGULAR, size * 0.86)
+        words(mut v, e.title, x + pad, y + size * 0.5, e.w - pad, size * 1.3, small, lay.font.face(ui.FACE_SEMIBOLD), p.muted)
+        let top = y + head_h(size)
+        paint_blocks(p, e.layout, 0, e.shown, true, x + pad, top, mut v)
+        for k in 0..e.shown { paint_back(s, p, e.layout, k, x + pad, top, mut v) }
+        for k in 0..e.shown {
+            paint_line(s, p, e.layout, e.buf, k, x + pad, top, mut v)
+            paint_embeds(s, p, e.layout, k, x + pad, top, mut v)
+        }
+        if e.cut { words(mut v, "Open the rest", x + pad, y + e.h - size * 1.8, e.w - pad, size * 1.3, small, lay.font.face(ui.FACE_MEDIUM), p.link) }
+    }
+}
+
+/// The images and icons in the embeds of line `n`. `key` sets them apart from the others on the page.
+priv fn draw_embedded(s: State, p: Palette, lay: Layout, key: str, n: u64, x0: f32, y0: f32, bottom: f32, mut v: ui.View<Msg>) {
+    let m: u64 = 0
+    for e in lay.lines[n].embeds {
+        m += 1
+        if e.y < 0.0 { continue }
+        let x = x0 + lay.lines[n].inset + e.layout.size * INSET
+        let y = y0 + lay.tops[n] + e.y + head_h(e.layout.size)
+        let inner = "$key$n-$m-"
+        for k in 0..e.shown {
+            draw_pictures(s, e.layout, inner, k, x, y, mut v)
+            draw_callout_icon(s, p, e.layout, inner, k, x, y, mut v)
+            draw_drawing(s, p, e.layout, inner, k, x, y, bottom, mut v)
+            draw_embedded(s, p, e.layout, inner, k, x, y, bottom, mut v)
+        }
+    }
+}
+
+test "a missing file is told from a missing note by how its name ends" {
+    for name in ["a.pdf", "b/c.mp3", "x.canvas"] { assert is_file_name(name) }
+    for name in ["Note", "Note.md", "v1.2", "Mr. Smith", "a.", ""] { assert !is_file_name(name) }
+}

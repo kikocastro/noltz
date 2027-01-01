@@ -1,0 +1,1532 @@
+namespace core.vault
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn on_disk(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "<unreadable>" }
+
+/// A MemFs vault at `/v`.
+priv fn vault_of(files: Vec<(str, str)>) -> Vault needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/v")?
+    for f in files { put_file("/v/${f.0}", f.1)? }
+    Vault.open("/v")?
+}
+
+priv fn paths(v: Vault) -> str { std.text.join([n.path.clone() for n in v.notes], ",") }
+
+/// What is not shown, and why.
+priv fn unseen(v: Vault) -> str { std.text.join(["${k.path}: ${k.why.text()}" for k in v.skipped], ",") }
+
+priv fn titled(v: Vault, id: Option<u32>) -> str {
+    if id is .Some(i) { v.notes[i.to_u64()].path.clone() } else { "none" }
+}
+
+priv fn links_to(v: Vault, path: str) -> str {
+    let .Some(id) = v.find(path) else { return "no such note" }
+    let out: Vec<str> = []
+    for b in v.backlinks(id) { out.push("${v.notes[b.note.to_u64()].path}:${b.line}:${b.text}") }
+    std.text.join(out, " / ")
+}
+
+/// Saves and says how it went.
+priv fn try_save(mut v: Vault, path: str, text: str, seen: Option<Stamp>) -> str needs { std.sys.Fs } {
+    try {
+        let _ = v.save(path, text, seen)?
+        "saved"
+    } catch {
+        SaveError.Conflict => "conflict"
+        SaveError.Io(_) => "io"
+    }
+}
+
+/// Names in `dir`, to show that no temporary file was left behind.
+priv fn names(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+    out.sort()
+    std.text.join(out, ",")
+}
+
+priv fn matched(h: Hit) -> str { h.text[h.start.to_u64()..h.end.to_u64()].clone() }
+
+priv fn keys_in(text: str) -> str {
+    let links: Vec<Link> = []
+    scan_links(text, mut links)
+    std.text.join(["${l.line}:${l.key}" for l in links], ",")
+}
+
+// ---- open ----
+
+test "open lists notes by path and skips hidden folders" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([
+            ("b.md", "two"), ("a/Z.MD", "one"), ("a/pic.png", "x"), (".obsidian/x.md", "x"), (".hidden.md", "x")
+            ("node_modules/p/r.md", "x"), ("a/node_modules/r.md", "x"), ("folder.md/in.md", "x")
+        ])?
+        assert paths(v) == "a/Z.MD,b.md,folder.md/in.md"
+        assert v.notes[0].title == "Z" && v.notes[1].title == "b"
+        assert v.notes[1].size == 3
+        assert v.root == "/v" && v.skipped.is_empty()
+    }
+}
+
+test "open names files that are not UTF-8 and keeps going" {
+    provide { std.sys.MemFs } {
+        put_file("/v/good.md", "ok")?
+        std.sys.Fs.write("/v/bad.md", b"caf\xe9")?
+        let v = Vault.open("/v")?
+        assert paths(v) == "good.md"
+        assert unseen(v) == "bad.md: Not UTF-8 text"
+        assert !(v.refresh()?)
+        put_file("/v/bad.md", "fixed")?
+        assert v.refresh()?
+        assert paths(v) == "bad.md,good.md" && v.skipped.is_empty()
+    }
+}
+
+test "open fails for a missing folder" {
+    provide { std.sys.MemFs } {
+        let r = try Vault.open("/nope")
+        assert r.is_err()
+    }
+}
+
+test "an empty vault answers every query" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([])?
+        assert v.search("a", 5).is_empty() && v.backlinks(0).is_empty()
+        assert v.find("a.md").is_none() && v.resolve("a", "b.md").is_none()
+    }
+}
+
+test "links pair notes once, and leave out what is not a note" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "[[b]] [[B|again]] [[a]] [[ghost]]"), ("b.md", "[[a]] [c](p/c.md)"), ("p/c.md", "![[a#h]]"), ("z.md", "")])?
+        assert v.links() == [(0, 1), (0, 2), (1, 2)]
+        let (_, seen) = v.read("a.md")?
+        let _ = v.save("a.md", "[[z]]", .Some(seen))?
+        assert v.links() == [(0, 1), (0, 2), (0, 3), (1, 2)]
+    }
+}
+
+test "links on disk are not followed" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = "${t.path()}/v"
+        put_file("$root/sub/a.md", "a")?
+        put_file("${t.path()}/out/secret.md", "secret")?
+        std.sys.Fs.symlink("${t.path()}/out", "$root/away")?
+        std.sys.Fs.symlink(root, "$root/sub/loop")?
+        std.sys.Fs.symlink("${t.path()}/out/secret.md", "$root/s.md")?
+        let v = Vault.open(root)?
+        assert paths(v) == "sub/a.md"
+        assert unseen(v) == "away: Link to a folder,s.md: Symbolic link,sub/loop: Link to a folder"
+        assert (try v.read("away/secret.md")).is_err() && (try v.read("s.md")).is_err()
+        assert try_save(mut v, "away/new.md", "x", .None) == "io"
+        assert try_save(mut v, "s.md", "x", .Some(stamp_of("secret"))) == "io"
+        assert !(std.sys.Fs.exists("${t.path()}/out/new.md")?)
+        assert on_disk("${t.path()}/out/secret.md") == "secret"
+    }
+}
+
+test "a vault opened through a link works" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        put_file("${t.path()}/real/a.md", "a")?
+        std.sys.Fs.symlink("${t.path()}/real", "${t.path()}/v")?
+        let v = Vault.open("${t.path()}/v")?
+        let (_, seen) = v.read("a.md")?
+        assert try_save(mut v, "a.md", "b", .Some(seen)) == "saved"
+        assert on_disk("${t.path()}/real/a.md") == "b"
+    }
+}
+
+// ---- read and paths ----
+
+test "read returns the disk, not memory" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "old")])?
+        put_file("/v/a.md", "new")?
+        let (text, seen) = v.read("a.md")?
+        assert text == "new" && seen == stamp_of("new")
+        assert (try v.read("b.md")).is_err()
+    }
+}
+
+test "paths that leave the vault are refused" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "a")])?
+        put_file("/x.md", "outside")?
+        for p in ["../x.md", "/x.md", "a/../../x.md", "a/./x.md", "a//x.md", "", ".", "..", "x\0.md"] {
+            assert (try v.read(p)).is_err()
+            assert try_save(mut v, p, "bad", .None) == "io"
+            assert try_save(mut v, p, "bad", .Some(stamp_of("outside"))) == "io"
+            assert (try v.create(p)).is_err()
+        }
+        assert on_disk("/x.md") == "outside"
+        assert names("/v")? == "a.md"
+    }
+}
+
+test "paths the vault would not show are refused" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([])?
+        for p in ["a.txt", ".md", ".x.md", ".git/a.md", "node_modules/a.md", "a"] {
+            assert try_save(mut v, p, "bad", .None) == "io"
+        }
+        assert names("/v")? == ""
+    }
+}
+
+// ---- save ----
+
+test "save replaces the note and chains stamps" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "one"), ("b.md", "see [[a]]")])?
+        let (_, seen) = v.read("a.md")?
+        let next = v.save("a.md", "two [[b]]", .Some(seen))?
+        assert on_disk("/v/a.md") == "two [[b]]"
+        assert next == stamp_of("two [[b]]")
+        assert names("/v")? == "a.md,b.md"
+        assert v.notes[0].size == 9
+        assert v.search("two", 5).len() == 1 && v.search("one", 5).is_empty()
+        assert links_to(v, "b.md") == "a.md:0:two [[b]]"
+        assert !(v.refresh()?)
+        let _ = v.save("a.md", "three", .Some(next))?
+        assert on_disk("/v/a.md") == "three"
+        assert links_to(v, "b.md") == "" && links_to(v, "a.md") == "b.md:0:see [[a]]"
+    }
+}
+
+test "save refuses a note changed on disk" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "one")])?
+        let (_, seen) = v.read("a.md")?
+        put_file("/v/a.md", "TWO")?     // same size, and MemFs keeps the same time
+        assert try_save(mut v, "a.md", "mine", .Some(seen)) == "conflict"
+        assert on_disk("/v/a.md") == "TWO"
+        assert names("/v")? == "a.md"
+        assert v.search("one", 5).len() == 1
+    }
+}
+
+test "save refuses a note that vanished" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("d/a.md", "one")])?
+        let (_, seen) = v.read("d/a.md")?
+        std.sys.Fs.remove("/v/d/a.md")?
+        assert try_save(mut v, "d/a.md", "mine", .Some(seen)) == "conflict"
+        assert names("/v/d")? == ""
+        std.sys.Fs.remove_tree("/v/d")?
+        assert try_save(mut v, "d/a.md", "mine", .Some(seen)) == "conflict"
+        assert names("/v")? == ""
+        std.sys.Fs.make_dir_all("/v/d/a.md")?
+        assert try_save(mut v, "d/a.md", "mine", .Some(seen)) == "conflict"
+        assert names("/v/d")? == "a.md"
+    }
+}
+
+test "save without a stamp never overwrites" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "one")])?
+        put_file("/v/late.md", "not indexed")?
+        assert try_save(mut v, "a.md", "mine", .None) == "conflict"
+        assert try_save(mut v, "late.md", "mine", .None) == "conflict"
+        assert on_disk("/v/a.md") == "one" && on_disk("/v/late.md") == "not indexed"
+        assert names("/v")? == "a.md,late.md"
+        assert try_save(mut v, "x/new.md", "mine", .None) == "saved"
+        assert on_disk("/v/x/new.md") == "mine" && names("/v/x")? == "new.md"
+        assert v.search("mine", 5).len() == 1
+    }
+}
+
+/// Another program that writes `/v/a.md` while the save is flushing its temporary file.
+priv layer Intruder: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.write("/v/a.md", std.bytes.of_str("theirs"))?
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "save refuses a note changed while it was saving" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "one")])?
+        let (_, seen) = v.read("a.md")?
+        let r = provide { Intruder } { try_save(mut v, "a.md", "mine", .Some(seen)) }
+        assert r == "conflict"
+        assert on_disk("/v/a.md") == "theirs" && names("/v")? == "a.md"
+    }
+}
+
+test "a new note never replaces one that appeared while it was saving" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([])?
+        let r = provide { Intruder } { try_save(mut v, "a.md", "mine", .None) }
+        assert r == "conflict"
+        assert on_disk("/v/a.md") == "theirs" && names("/v")? == "a.md"
+        assert v.notes.is_empty()
+    }
+}
+
+/// A disk that fails at the last step.
+priv layer NoSwap: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EIO, from) }
+    ..
+}
+
+/// A full disk.
+priv layer NoSpace: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSPC, "") }
+    ..
+}
+
+test "a failed write leaves the note and no temporary file" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "one")])?
+        let (_, seen) = v.read("a.md")?
+        assert (provide { NoSwap } { try_save(mut v, "a.md", "mine", .Some(seen)) }) == "io"
+        assert (provide { NoSpace } { try_save(mut v, "a.md", "mine", .Some(seen)) }) == "io"
+        assert (provide { NoSpace } { try_save(mut v, "b.md", "mine", .None) }) == "io"
+        assert on_disk("/v/a.md") == "one" && names("/v")? == "a.md"
+        assert try_save(mut v, "a.md", "mine", .Some(seen)) == "saved"
+    }
+}
+
+/// A disk without hard links, such as exFAT.
+priv layer NoLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    ..
+}
+
+test "new notes work on a disk without hard links" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([])?
+        assert (provide { NoLinks } { try_save(mut v, "a.md", "mine", .None) }) == "saved"
+        assert (provide { NoLinks } { try_save(mut v, "a.md", "again", .None) }) == "conflict"
+        assert on_disk("/v/a.md") == "mine" && names("/v")? == "a.md"
+    }
+}
+
+test "saves on a real disk keep permissions and long names" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let long = "${std.text.join(Vec.filled(50, "nota"), " ")}.md"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${t.path()}/a.md"), .CreateNew, 384)?
+        std.sys.Fs.close(move fd)?
+        let v = Vault.open(t.path())?
+        assert try_save(mut v, "a.md", "private", .Some(stamp_of(""))) == "saved"
+        let st = std.sys.Fs.stat("${t.path()}/a.md")?
+        assert st.mode & 511 == 384
+        assert try_save(mut v, long, "x", .None) == "saved"
+        assert try_save(mut v, long, "y", .Some(stamp_of("x"))) == "saved"
+        assert on_disk("${t.path()}/$long") == "y"
+        assert std.sys.Fs.list(t.path())?.len() == 2
+        assert !(v.refresh()?)
+
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${t.path()}/ro.md"), .CreateNew, 256)?
+        std.sys.Fs.close(move fd)?
+        assert try_save(mut v, "ro.md", "x", .Some(stamp_of(""))) == "io"
+        assert on_disk("${t.path()}/ro.md") == "" && std.sys.Fs.list(t.path())?.len() == 3
+    }
+}
+
+@target(os: "macos")
+test "another spelling of a note's name does not make a second note" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        put_file("${t.path()}/Nota.md", "one")?
+        let v = Vault.open(t.path())?
+        // The default macOS disk ignores case; on one that doesn't, this is simply a new note.
+        if std.sys.Fs.exists("${t.path()}/nota.md")? {
+            assert try_save(mut v, "nota.md", "x", .None) == "conflict"
+            assert try_save(mut v, "nota.md", "two", .Some(stamp_of("one"))) == "saved"
+            assert paths(v) == "Nota.md" && on_disk("${t.path()}/Nota.md") == "two"
+            assert !(v.refresh()?)
+        }
+    }
+}
+
+/// No hard links, and full from the moment one is tried.
+priv layer NoLinksThenFull: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/full")?
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/full")? { fail std.sys.io_of(std.os.ENOSPC, "") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "a new note that cannot be finished leaves nothing" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([])?
+        assert (provide { NoLinksThenFull } { try_save(mut v, "a.md", "mine", .None) }) == "io"
+        assert names("/v")? == "" && v.notes.is_empty()
+    }
+}
+
+// ---- a write at the last moment ----
+
+/// Writes `text` to `/v/a.md` once, by replacing the file as most programs do. `/once` tells it is done.
+priv fn strike(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("/once")? { return }
+    put_file("/once", "")?
+    put_file("/v/.theirs", text)?
+    std.sys.Fs.rename("/v/.theirs", "/v/a.md")?
+}
+
+/// Another program that writes after the last check, right before the files change places.
+priv layer LastMoment: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        strike("theirs")?
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+/// Another program that writes twice: before the files change places, and before they change back.
+priv layer Twice: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let again = std.sys.Fs.exists("/once")?
+        strike("theirs")?
+        if again { put_file("/v/a.md", "theirs again")? }
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+/// A disk that can't swap two files.
+priv layer NoExchange: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, from) }
+    ..
+}
+
+/// The same, with another program that writes right before the note is taken away.
+priv layer NoExchangeLate: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, _to: str) fails { std.sys.IoError } {
+        strike("theirs")?
+        fail std.sys.io_of(std.os.ENOTSUP, from)
+    }
+    ..
+}
+
+/// The same, with another program that makes a new note while the name is free.
+priv layer NoExchangeFree: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, from) }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(from, to)?
+        if from == "/v/a.md" { put_file("/v/a.md", "theirs")? }
+    }
+    ..
+}
+
+/// A network drive that swaps and then says it failed.
+priv layer Liar: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.exchange(from, to)?
+        fail std.sys.io_of(std.os.EIO, from)
+    }
+    ..
+}
+
+test "a write after the last check is not lost, on any kind of disk" {
+    for k in 0..6u64 {
+        provide { std.sys.MemFs } {
+            let v = vault_of([("a.md", "one")])?
+            let (_, seen) = v.read("a.md")?
+            let r = match k {
+                0 => provide { LastMoment } { try_save(mut v, "a.md", "mine", .Some(seen)) }
+                1 => provide { NoExchangeLate } { try_save(mut v, "a.md", "mine", .Some(seen)) }
+                2 => provide { NoExchangeFree } { try_save(mut v, "a.md", "mine", .Some(seen)) }
+                3 => provide { NoLinks, NoExchangeLate } { try_save(mut v, "a.md", "mine", .Some(seen)) }
+                4 => provide { NoLinks, NoExchangeFree } { try_save(mut v, "a.md", "mine", .Some(seen)) }
+                _ => provide { LastMoment, Liar } { try_save(mut v, "a.md", "mine", .Some(seen)) }
+            }
+            assert r == "conflict"
+            assert v.search("one", 5).len() == 1
+            let all = [on_disk("/v/${e.name}") for e in std.sys.Fs.list("/v")?]
+            assert all.contains("theirs")
+            if k == 5 { continue }
+            assert on_disk("/v/a.md") == "theirs"
+            // A note made while the name was free may be about something else, so what was there stays too.
+            let beside = if k == 2 || k == 4 { "a (kept copy).md," } else { "" }
+            assert names("/v")? == "${beside}a.md"
+        }
+    }
+}
+
+test "of two writes during a save, both are kept" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "one")])?
+        let (_, seen) = v.read("a.md")?
+        assert (provide { Twice } { try_save(mut v, "a.md", "mine", .Some(seen)) }) == "conflict"
+        assert names("/v")? == "a (kept copy).md,a.md"
+        assert on_disk("/v/a.md") == "theirs" && on_disk("/v/a (kept copy).md") == "theirs again"
+    }
+}
+
+/// A disk like exFAT, which can't copy with permissions either.
+priv layer NoCopy: std.sys.Fs needs { std.sys.Fs } {
+    fn copy_file_with(from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, from) }
+    ..
+}
+
+test "saves work on disks that cannot swap files" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "one")])?
+        let (_, seen) = v.read("a.md")?
+        assert (provide { NoExchange } { try_save(mut v, "a.md", "two", .Some(seen)) }) == "saved"
+        assert on_disk("/v/a.md") == "two" && names("/v")? == "a.md"
+        assert (provide { NoLinks, NoExchange } { try_save(mut v, "a.md", "three", .Some(stamp_of("two"))) }) == "saved"
+        assert on_disk("/v/a.md") == "three" && names("/v")? == "a.md"
+        assert (provide { NoCopy, NoLinks, NoExchange } { try_save(mut v, "a.md", "one", .Some(stamp_of("three"))) }) == "saved"
+        assert on_disk("/v/a.md") == "one" && names("/v")? == "a.md"
+        assert (provide { NoCopy } { try_save(mut v, "a.md", "three", .Some(stamp_of("one"))) }) == "saved"
+        // A swap that worked but was reported as failed is a save all the same.
+        assert (provide { Liar } { try_save(mut v, "a.md", "four", .Some(stamp_of("three"))) }) == "saved"
+        assert on_disk("/v/a.md") == "four" && names("/v")? == "a.md"
+    }
+}
+
+/// Another program that empties and rewrites the note in place at the last moment, on a real disk.
+priv layer InPlace: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        if !(std.sys.Fs.exists("$to.once")?) {
+            put_file("$to.once", "")?
+            put_file(to, "theirs")?
+        }
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+test "a write at the last moment survives on a real disk" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        put_file("${t.path()}/a.md", "one")?
+        let v = Vault.open(t.path())?
+        assert (provide { InPlace } { try_save(mut v, "a.md", "mine", .Some(stamp_of("one"))) }) == "conflict"
+        assert on_disk("${t.path()}/a.md") == "theirs"
+        assert (provide { InPlace } { try_save(mut v, "a.md", "mine", .Some(stamp_of("theirs"))) }) == "saved"
+        assert on_disk("${t.path()}/a.md") == "mine" && std.sys.Fs.list(t.path())?.len() == 2
+    }
+}
+
+/// Writes that reach the disk before the save goes on, so that a power cut can't be blamed on them.
+priv fn put_synced(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/v"))?
+}
+
+/// Whether some file in the vault, hidden or not, holds `text`.
+priv fn is_somewhere(text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list("/v")? { if on_disk("/v/${e.name}") == text { return true } }
+    false
+}
+
+/// A save cut short at every step. `/v` has one note, and `verify` runs after the power came back.
+/// `in_place`: the note must be there, not only in a file that is listed as unfinished.
+priv layer CutSave(in_place: bool): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/v")?
+        put_synced("/v/a.md", "one")?
+    }
+    fn run() fails { std.sys.IoError } {
+        let v = Vault.open("/v")?
+        let r = try_save(mut v, "a.md", "mine", .Some(stamp_of("one")))
+        if r == "io" { fail std.sys.io_of(std.os.EIO, "") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        // The old text or the new, whole.
+        let now = on_disk("/v/a.md")
+        if now == "one" || now == "mine" { return true }
+        !in_place && !Vault.open("/v")?.skipped.is_empty() && (is_somewhere("one")? || is_somewhere("mine")?)
+    }
+}
+
+/// The same with another program writing at the last moment: from then on its text must be there.
+priv layer CutConflict: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/v")?
+        put_synced("/v/a.md", "one")?
+    }
+    fn run() fails { std.sys.IoError } {
+        let v = Vault.open("/v")?
+        if try_save(mut v, "a.md", "mine", .Some(stamp_of("one"))) == "io" { fail std.sys.io_of(std.os.EIO, "") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        is_somewhere("theirs")? || (is_somewhere("one")? && !(std.sys.Fs.exists("/v/.struck")?))
+    }
+}
+
+/// Replaces the note, safely on disk, right before the swap; then notes that it did.
+priv fn strike_synced() needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("/v/.struck")? { return }
+    put_synced("/v/.theirs", "theirs")?
+    std.sys.Fs.rename("/v/.theirs", "/v/a.md")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/v"))?
+    put_synced("/v/.struck", "")?
+}
+
+priv layer SyncedIntruder: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        strike_synced()?
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+priv layer SyncedIntruderNoSwap: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, _to: str) fails { std.sys.IoError } {
+        strike_synced()?
+        fail std.sys.io_of(std.os.ENOTSUP, from)
+    }
+    ..
+}
+
+test "a power cut at any step of a save loses neither version" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, CutSave(true) } {
+        let r = std.sim.sim_fs_cut_sweep()?
+        assert r.passed && r.edges > 4
+    }
+    provide { std.sim.SimDisk(), std.sys.SimFs, NoExchange, CutSave(false) } {
+        let r = std.sim.sim_fs_cut_sweep()?
+        assert r.passed && r.edges > 4
+    }
+    provide { std.sim.SimDisk(), std.sys.SimFs, SyncedIntruder, CutConflict } {
+        let r = std.sim.sim_fs_cut_sweep()?
+        assert r.passed && r.edges > 4
+    }
+    provide { std.sim.SimDisk(), std.sys.SimFs, SyncedIntruderNoSwap, CutConflict } {
+        let r = std.sim.sim_fs_cut_sweep()?
+        assert r.passed && r.edges > 4
+    }
+}
+
+// ---- what is not shown ----
+
+test "what an interrupted save left is listed and can be made a note" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("d/a.md", "one"), ("d/.noltz-7-9.tmp", "edit"), ("d/Recovered note.md", "older"), (".other.tmp", "x")])?
+        assert unseen(v) == "d/.noltz-7-9.tmp: From an interrupted save"
+        assert v.recover("d/.noltz-7-9.tmp")? == "d/Recovered note 2.md"
+        assert v.refresh()? && v.skipped.is_empty()
+        assert v.read("d/Recovered note 2.md")?.0 == "edit" && on_disk("/v/d/Recovered note.md") == "older"
+        for bad in ["d/a.md", ".other.tmp", "../.noltz-1-1.tmp", ".noltz-1-1.tmp"] { assert (try v.recover(bad)).is_err() }
+        assert names("/v/d")? == "Recovered note 2.md,Recovered note.md,a.md"
+    }
+}
+
+test "every file that is not shown has a reason" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        std.sys.Fs.write("$dir/latin.md", [99, 97, 102, 233])?
+        std.sys.Fs.symlink("$dir/latin.md", "$dir/link.md")?
+        std.sys.Fs.write("$dir/secret.md", [97])?
+        let fd = std.sys.Fs.open("$dir/secret.md", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0)?
+        let v = Vault.open(dir)?
+        assert unseen(v) == "latin.md: Not UTF-8 text,link.md: Symbolic link,secret.md: Cannot be read"
+        assert v.notes.is_empty()
+        std.sys.write_text("$dir/latin.md", "café")?
+        assert v.refresh()? && paths(v) == "latin.md" && v.skipped.len() == 2
+    }
+}
+
+// ---- read-only ----
+
+/// A disk on which any change is a bug.
+priv layer Untouchable: std.sys.Fs needs { std.sys.Fs } {
+    fn write(_path: str, _bytes: Vec<u8>) fails { std.sys.IoError } { assert false; fail std.sys.io_of(std.os.EIO, "write") }
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { assert false; fail std.sys.io_of(std.os.EIO, "write_all") }
+    fn remove(_path: str) fails { std.sys.IoError } { assert false; fail std.sys.io_of(std.os.EIO, "remove") }
+    fn rename(_from: str, _to: str) fails { std.sys.IoError } { assert false; fail std.sys.io_of(std.os.EIO, "rename") }
+    fn exchange(_from: str, _to: str) fails { std.sys.IoError } { assert false; fail std.sys.io_of(std.os.EIO, "exchange") }
+    fn make_dir_all(_path: str) fails { std.sys.IoError } { assert false; fail std.sys.io_of(std.os.EIO, "make_dir_all") }
+    fn copy_file_with(_from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { assert false; fail std.sys.io_of(std.os.EIO, "copy") }
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { assert false; fail std.sys.io_of(std.os.EIO, "link") }
+    ..
+}
+
+test "a read-only vault refuses every change and still reads" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "[[b]]"), ("b.md", "bee"), (".noltz-1-1.tmp", "x")])?
+        let plan = v.plan_move("b.md", "c.md")?
+        v.read_only = true
+        provide { Untouchable } {
+            assert try_save(mut v, "a.md", "mine", .Some(stamp_of("[[b]]"))) == "io"
+            assert try_save(mut v, "new.md", "mine", .None) == "io"
+            assert (try v.create("x/y.md")).is_err()
+            assert (try v.find_or_create("x/y.md", "text")).is_err()
+            assert v.find_or_create("a.md", "text")? == ("a.md", false)
+            assert (try v.plan_move("b.md", "c.md")).is_err()
+            assert (try v.apply_move(plan)).is_err()
+            assert (try v.recover(".noltz-1-1.tmp")).is_err()
+            assert (try v.path_to_change("a.md")).is_err()
+            assert (try v.add_picture("p.png", b"x")).is_err() && (try v.import_picture("/v/a.png")).is_err()
+            assert !(v.refresh()?) && v.read("a.md")?.0 == "[[b]]" && v.search("bee", 5).len() == 1
+        }
+        v.read_only = false
+        assert v.path_to_change("a.md")? == "/v/a.md"
+        assert try_save(mut v, "a.md", "mine", .Some(stamp_of("[[b]]"))) == "saved"
+    }
+}
+
+// ---- a varied vault, byte for byte ----
+
+/// Texts of every kind the editor must hand back untouched: line endings of all sorts and mixtures, a BOM,
+/// odd spaces, control characters, and letters stored in more than one way.
+priv fn varied_texts() -> Vec<str> {
+    let bom = std.text.from_utf8([239, 187, 191]) ?? ""
+    let odd: Vec<str> = [
+        "", " ", "\n", "\r", "\r\n", "\n\n\n", "\r\r\n", "\n\r", "\t", bom.clone(), "$bom\r\n", "\u{0}", "a\u{0}b\n"
+        "\u{85}\u{2028}\u{2029}\u{200b}\u{a0}\u{3000}", "e\u{301} \u{e9} \u{1f469}\u{200d}\u{1f4bb}", "\u{c}\u{b}\u{7f}"
+    ]
+    let parts = [
+        "# Título", "", "  ", "\t- item\t", "- [ ] tarefa  ", "coração e\u{301}", "日本語 👩‍👩‍👧", "| a | b |", "```sh", "---", "a: b", "$bom"
+        "trailing   ", "\u{a0}nbsp", "lone\rcr", "[[Nota|x]]", "nul\u{0}", "> citação"
+    ]
+    let ends = ["\n", "\r\n", "\n\n", "\r\n\r\n", "\r"]
+    let seed: u64 = 0x9E3779B97F4A7C15
+    let next = 0u64
+    for n in 0..300u64 {
+        let text = if n % 7 == 0 { bom.clone() } else { "" }
+        // Two files in three keep to one ending.
+        let own = n % 5
+        for k in 0..n % 23 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            next = seed >> 33
+            text.push(parts[next % parts.len()])
+            if n % 4 == 0 && k + 1 == n % 23 { break }
+            text.push(ends[if n % 3 == 0 { (next >> 8) % ends.len() } else { own }])
+        }
+        odd.push(text)
+    }
+    odd
+}
+
+test "opening and saving every note of a varied vault changes no byte" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let texts = varied_texts()
+        for i in 0..texts.len() { put_file("${t.path()}/${i % 9}/Nota ção $i.md", texts[i])? }
+        let v = Vault.open(t.path())?
+        assert v.notes.len() == texts.len() && v.skipped.is_empty()
+        for i in 0..texts.len() {
+            let path = "${i % 9}/Nota ção $i.md"
+            let (text, seen) = v.read(path)?
+            let b = core.buffer.Buffer.from_text(text)
+            assert b.text() == texts[i]
+            // An edit and its undo leave the text, and the file, as they were.
+            b.move_to(if i % 2 == 0 { .DocEnd } else { .DocStart }, false)
+            let _ = b.insert("x\ny")
+            let _ = b.newline()
+            while b.undo() is .Some(_) {}
+            let next = v.save(path, b.text(), .Some(seen))?
+            assert next == seen
+            assert std.sys.Fs.read("${t.path()}/$path")? == std.bytes.of_str(texts[i])
+        }
+        assert !(v.refresh()?) && v.notes.len() == texts.len() && v.skipped.is_empty()
+    }
+}
+
+// ---- create ----
+
+test "create makes folders, indexes the note and never overwrites" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "[[New]] [[z]]"), ("z.md", "[[a]]")])?
+        assert links_to(v, "z.md") == "a.md:0:[[New]] [[z]]"
+        let id = v.create("p/q/New.md")?
+        assert id == 1 && v.notes[1].path == "p/q/New.md" && v.notes[1].title == "New"
+        assert on_disk("/v/p/q/New.md") == ""
+        assert links_to(v, "p/q/New.md") == "a.md:0:[[New]] [[z]]"
+        assert links_to(v, "z.md") == "a.md:0:[[New]] [[z]]" && links_to(v, "a.md") == "z.md:0:[[a]]"
+        let _ = v.save("p/q/New.md", "text", .Some(stamp_of("")))?
+        assert (try v.create("p/q/New.md")).is_err()
+        assert on_disk("/v/p/q/New.md") == "text"
+    }
+}
+
+// ---- moving ----
+
+/// Moves a note and says what the plan listed, as `path:line:before>after`, or how it failed.
+priv fn move_it(mut v: Vault, from: str, to: str) -> str needs { std.sys.Fs } {
+    try {
+        let plan = v.plan_move(from, to)?
+        let left = v.apply_move(plan)?
+        if !left.is_empty() { return "left ${std.text.join(left, ",")}" }
+        std.text.join(["${e.path}:${e.line}:${e.before}>${e.after}" for e in plan.links], " ")
+    } catch {
+        SaveError.Conflict => "conflict"
+        SaveError.Io(_) => "io"
+    }
+}
+
+test "renaming updates links and keeps how they were written" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([
+            ("p/Old.md", "me: [[Old#top]]"), ("p/x.md", "[t](Old.md#h) [u](<Old.md>) `[[Old]]`")
+            ("b.md", "a\r\n[[old|Alias]] ![[p/Old.md#h]] [[Other]]\r\n[[ Old ]] [v](p/Old) [w](/p/Old.md \"t\")"), ("Other.md", "[[ghost]]")
+        ])?
+        assert move_it(mut v, "p/Old.md", "p/New one.md") != "io"
+        assert on_disk("/v/p/New one.md") == "me: [[New one#top]]"
+        assert on_disk("/v/p/x.md") == "[t](New%20one.md#h) [u](<New one.md>) `[[Old]]`"
+        assert on_disk("/v/b.md") == "a\r\n[[New one|Alias]] ![[p/New one.md#h]] [[Other]]\r\n[[ New one ]] [v](p/New%20one) [w](/p/New%20one.md \"t\")"
+        assert on_disk("/v/Other.md") == "[[ghost]]"
+        assert paths(v) == "Other.md,b.md,p/New one.md,p/x.md" && !(std.sys.Fs.exists("/v/p/Old.md")?)
+        assert v.backlinks(2).len() == 4 && v.search("alias", 5).len() == 1
+        assert std.sys.Fs.list("/v")?.len() == 3 && std.sys.Fs.list("/v/p")?.len() == 2
+    }
+}
+
+test "a plan writes nothing and lists every change" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "x\n[[b]] [[b]]"), ("b.md", "")])?
+        let plan = v.plan_move("b.md", "c.md")?
+        assert plan.links.len() == 2 && plan.links[1].path == "a.md" && plan.links[1].line == 1
+        assert plan.links[0].before == "b" && plan.links[0].after == "c"
+        assert on_disk("/v/a.md") == "x\n[[b]] [[b]]" && std.sys.Fs.list("/v")?.len() == 2 && paths(v) == "a.md,b.md"
+    }
+}
+
+test "moving rewrites only the links that need it" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([
+            ("a/Note.md", "[[Near]] [n](Near.md) [f](../Far.md) ![p](img/p%201.png) ![q](img/gone.png) [w](https://e.com/Near.md)")
+            ("a/Near.md", "[[Note]] [n](Note.md) [[a/Note]] [[./Note]]"), ("Far.md", "[r](a/Note.md)"), ("a/img/p 1.png", "x")
+        ])?
+        assert move_it(mut v, "a/Note.md", "z/y/Note.md") != "io"
+        // A bare name still finds its note. Relative links, and the picture, follow the new folder.
+        assert on_disk("/v/z/y/Note.md") == "[[Near]] [n](../../a/Near.md) [f](../../Far.md) ![p](../../a/img/p%201.png) ![q](img/gone.png) [w](https://e.com/Near.md)"
+        assert on_disk("/v/a/Near.md") == "[[Note]] [n](../z/y/Note.md) [[z/y/Note]] [[../z/y/Note]]"
+        assert on_disk("/v/Far.md") == "[r](z/y/Note.md)"
+        assert paths(v) == "Far.md,a/Near.md,z/y/Note.md" && !(v.refresh()?)
+    }
+}
+
+test "a new name never captures or loses a link" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a/Plan.md", "far"), ("b/Draft.md", "near"), ("b/x.md", "[[Plan]] [[Draft]]"), ("Root.md", ""), ("c/r.md", "[[Root]]"), ("c/Q.md", "")])?
+        // [[Plan]] in b/ would now mean the renamed note, and [[Draft]] must follow it.
+        assert move_it(mut v, "b/Draft.md", "b/Plan.md") == "b/x.md:0:Plan>a/Plan b/x.md:0:Draft>Plan"
+        assert links_to(v, "a/Plan.md") == "b/x.md:0:[[a/Plan]] [[Plan]]"
+        // A note at the root is out of reach of its bare name once its namesake is closer.
+        assert move_it(mut v, "c/Q.md", "c/Root.md") == "c/r.md:0:Root>/Root"
+        assert links_to(v, "Root.md") == "c/r.md:0:[[/Root]]"
+        // A broken link stays as written, even if the new name now answers it.
+        put_file("/v/w.md", "[[Later]]")?
+        assert v.refresh()?
+        assert move_it(mut v, "c/Root.md", "c/Later.md") == ""
+        assert on_disk("/v/w.md") == "[[Later]]"
+    }
+}
+
+test "names that would break a link are escaped or refused" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "[t](b.md)"), ("b.md", ""), ("w.md", "[[k]]"), ("k.md", ""), ("free.md", "")])?
+        assert move_it(mut v, "b.md", "50% (é) #1 [x].md") == "a.md:0:b.md>50%25%20%28é%29%20%231%20%5Bx%5D.md"
+        assert v.backlinks(v.find("50% (é) #1 [x].md") ?? 99).len() == 1
+        assert move_it(mut v, "k.md", "a#b.md") == "io"
+        assert on_disk("/v/w.md") == "[[k]]" && on_disk("/v/k.md") == ""
+        assert move_it(mut v, "free.md", "a#b.md") == ""
+        for bad in ["", "x", "../x.md", ".x.md", "p//x.md", "/x.md", "p/.git/x.md"] { assert move_it(mut v, "k.md", bad) == "io" }
+        assert move_it(mut v, "none.md", "x.md") == "io"
+    }
+}
+
+test "a move never replaces a file or writes over a change" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "[[b]]"), ("b.md", "bee"), ("c.md", "sea"), ("d.md", "[[b]]")])?
+        assert move_it(mut v, "b.md", "c.md") == "conflict"
+        // Even one the index doesn't know yet.
+        put_file("/v/new.md", "theirs")?
+        assert move_it(mut v, "b.md", "new.md") == "conflict"
+        let plan = v.plan_move("b.md", "z.md")?
+        put_file("/v/d.md", "[[b]] edited")?
+        assert (try v.apply_move(plan)).is_err()
+        assert on_disk("/v/a.md") == "[[b]]" && on_disk("/v/d.md") == "[[b]] edited" && on_disk("/v/b.md") == "bee"
+        let plan = v.plan_move("b.md", "z.md")?
+        put_file("/v/z.md", "late")?
+        assert (try v.apply_move(plan)).is_err()
+        assert on_disk("/v/z.md") == "late" && on_disk("/v/c.md") == "sea" && on_disk("/v/new.md") == "theirs"
+    }
+}
+
+test "a note whose links cannot be written is named and kept" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        put_file("${t.path()}/b.md", "bee")?
+        put_file("${t.path()}/c.md", "[[b]]")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${t.path()}/ro.md"), .CreateNew, 256)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "[[b]]")?
+        let v = Vault.open(t.path())?
+        assert move_it(mut v, "b.md", "sub/z.md") == "left ro.md"
+        assert on_disk("${t.path()}/ro.md") == "[[b]]" && on_disk("${t.path()}/c.md") == "[[z]]"
+        assert on_disk("${t.path()}/sub/z.md") == "bee"
+        assert !(v.refresh()?)
+        assert v.disk_path("c.md").ends_with("/c.md")
+    }
+}
+
+@target(os: "macos")
+test "a move can change only the case of a name, and lands in folders as they are spelled" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        put_file("${t.path()}/nota.md", "one")?
+        put_file("${t.path()}/x.md", "[[nota]]")?
+        std.sys.Fs.make_dir_all("${t.path()}/Pasta")?
+        let v = Vault.open(t.path())?
+        // Only on a disk that ignores case, which is the macOS default.
+        if std.sys.Fs.exists("${t.path()}/NOTA.md")? {
+            assert move_it(mut v, "nota.md", "Nota.md") == ""
+            assert names(t.path())?.contains("Nota.md") && paths(v) == "Nota.md,x.md"
+            assert move_it(mut v, "x.md", "nota.md") == "conflict"
+            assert move_it(mut v, "Nota.md", "pasta/Nota.md") == ""
+            assert paths(v) == "Pasta/Nota.md,x.md" && !(v.refresh()?)
+        }
+    }
+}
+
+// ---- refresh ----
+
+test "refresh finds added, changed and removed notes" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "[[c]]"), ("b.md", "bee"), ("d.md", "dee")])?
+        assert !(v.refresh()?)
+        put_file("/v/c.md", "sea")?
+        std.sys.Fs.remove("/v/b.md")?
+        put_file("/v/d.md", "longer [[a]]")?
+        assert v.refresh()?
+        assert paths(v) == "a.md,c.md,d.md"
+        assert links_to(v, "c.md") == "a.md:0:[[c]]" && links_to(v, "a.md") == "d.md:0:longer [[a]]"
+        assert v.search("bee", 5).is_empty() && v.search("sea", 5).len() == 1 && v.search("longer", 5).len() == 1
+        assert !(v.refresh()?)
+        std.sys.Fs.remove("/v/d.md")?
+        assert v.refresh()?
+        assert paths(v) == "a.md,c.md"
+    }
+}
+
+test "refresh recognizes a replacement with unchanged length and modification time" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "one")])?
+        let before = std.sys.Fs.lstat("/v/a.md")?
+        put_file("/v/replacement", "two")?
+        std.sys.Fs.set_times("/v/replacement", .Omit, .At { value: before.modified })?
+        std.sys.Fs.rename("/v/replacement", "/v/a.md")?
+        let after = std.sys.Fs.lstat("/v/a.md")?
+        assert before.modified == after.modified && before.len == after.len && before.file_id() != after.file_id()
+        assert v.refresh()? && v.text(0) == "two"
+        assert !(v.refresh()?)
+        std.sys.Fs.set_times("/v/a.md", std.sys.FileTime.Now, std.sys.FileTime.Now)?
+        assert v.refresh()?
+        assert v.search("two", 5).len() == 1
+    }
+}
+
+test "a refresh that cannot list the vault keeps what it had" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "one")])?
+        std.sys.Fs.remove_tree("/v")?
+        assert (try v.refresh()).is_err()
+        assert paths(v) == "a.md" && v.search("one", 5).len() == 1
+    }
+}
+
+// ---- find and resolve ----
+
+test "find needs the exact path" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", ""), ("b/a.md", ""), ("c.md", "")])?
+        assert v.find("a.md") == .Some(0) && v.find("b/a.md") == .Some(1) && v.find("c.md") == .Some(2)
+        assert v.find("A.md").is_none() && v.find("a").is_none() && v.find("z.md").is_none()
+    }
+}
+
+test "resolve follows Obsidian" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([
+            ("Ação.md", ""), ("deep/er/Note.md", ""), ("x/Note.md", ""), ("yy/Note.md", ""), ("yy/from.md", "")
+            ("a/n.md", ""), ("x/a/n.md", ""), ("x/a/from.md", ""), ("v1.2.md", ""), ("50% off.md", "")
+        ])?
+        let go = "x/other.md"
+        assert titled(v, v.resolve("AÇÃO", go)) == "Ação.md"
+        assert titled(v, v.resolve("ac\u{327}a\u{303}o", go)) == "Ação.md"
+        assert titled(v, v.resolve("ação.md", go)) == "Ação.md"
+        assert titled(v, v.resolve("Ação#Título|apelido", go)) == "Ação.md"
+        assert titled(v, v.resolve(" Ação\\|apelido", go)) == "Ação.md"
+        assert titled(v, v.resolve("v1.2", go)) == "v1.2.md"
+        // Same folder, then the shortest path.
+        assert titled(v, v.resolve("note", "yy/from.md")) == "yy/Note.md"
+        assert titled(v, v.resolve("note", "Ação.md")) == "x/Note.md"
+        assert titled(v, v.resolve("er/note", "yy/from.md")) == "deep/er/Note.md"
+        assert titled(v, v.resolve("eep/er/note", go)) == "none"
+        // A full path beats the same folder; a bare title doesn't.
+        assert titled(v, v.resolve("a/n", "x/a/from.md")) == "a/n.md"
+        assert titled(v, v.resolve("n", "x/a/from.md")) == "x/a/n.md"
+        // Relative and rooted paths.
+        assert titled(v, v.resolve("../Note.md", "x/a/from.md")) == "x/Note.md"
+        assert titled(v, v.resolve("./n.md", "x/a/from.md")) == "x/a/n.md"
+        assert titled(v, v.resolve("/a/n.md", "x/a/from.md")) == "a/n.md"
+        assert titled(v, v.resolve("../../../Note", "x/a/from.md")) == "none"
+        // Percent escapes, tried second.
+        assert titled(v, v.resolve("A%C3%A7%C3%A3o.md", go)) == "Ação.md"
+        assert titled(v, v.resolve("50% off", go)) == "50% off.md"
+        // Only a heading: the note itself.
+        assert titled(v, v.resolve("#Heading", "a/n.md")) == "a/n.md"
+        assert titled(v, v.resolve("", go)) == "none" && titled(v, v.resolve("ghost", go)) == "none"
+        assert titled(v, v.resolve("a/", go)) == "none"
+    }
+}
+
+// ---- links ----
+
+test "links are found outside code" {
+    assert keys_in("[[A]] and [[b/C#h|x]]\n![[D.md]] [t](E%20f.md#h) [u](<g h.md> \"t\")") == "0:a,0:b/c,1:d,1:e f,1:g h"
+    assert keys_in("`[[a]]` ``[[b]] ` [[c]]`` [[d]] ` [[e]]") == "0:d,0:e"
+    assert keys_in("```\n[[a]]\n``\n```\n[[b]]\n~~~ x\n```\n[[c]]\n~~~~\n[[d]]") == "4:b,9:d"
+    assert keys_in("- ```js\n  [[a]]\n  ```\n[[b]]\n1. ~~~\n[[c]]") == "3:b"
+    assert keys_in("> ```\n> [[a]]\n[[b]]") == "2:b"
+    assert keys_in("``` not a `fence\n[[a]]") == "1:a"
+    assert keys_in("\\[[a]] | [[b\\|c]] | [[open\n]] x]]") == "0:b"
+    assert keys_in("[![pic](a.png)](b.md) [x](https://e.com/c.md) [y](d(1).md) no](e.md) [z](f") == "0:a.png,0:b,0:d(1),0:e"
+    assert keys_in("](a.md) [x] (b.md) []() [[]] [[#h]] [[ ]]") == ""
+    assert keys_in("[[a]]\r\n[[b]]\r\n") == "0:a,1:b"
+}
+
+test "hostile lines take linear time" {
+    for piece in ["[", "[[", "]](", "](a ", "[a](", "`", "\\[", "[a]"] {
+        let line = ""
+        for _ in 0..100_000 { line.push(piece) }
+        assert keys_in(line).len() < 2_000_000
+    }
+}
+
+test "backlinks give the line, once, in order" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([
+            ("b.md", "x\r\n- see [[Alvo]] and [[alvo#h]]\r\n[[alvo]]"), ("a.md", "[t](sub/Alvo.md)"), ("sub/Alvo.md", "`[[Alvo]]`")
+            ("z/Alvo.md", ""), ("z/c.md", "[[Alvo]]")
+        ])?
+        assert links_to(v, "sub/Alvo.md") == "a.md:0:[t](sub/Alvo.md)"
+        assert links_to(v, "z/Alvo.md") == "b.md:1:- see [[Alvo]] and [[alvo#h]] / b.md:2:[[alvo]] / z/c.md:0:[[Alvo]]"
+        assert v.backlinks(99).is_empty()
+    }
+}
+
+// ---- search ----
+
+test "search ignores case and accents, however they are stored" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "first\nUma ação BOA\r\n"), ("b.md", "acao")])?
+        for q in ["AÇÃO", "ação", "acao", "ac\u{327}a\u{303}o"] {
+            let hits = v.search(q, 10)
+            assert hits.len() == 2 && matched(hits[1]) == "acao"
+            assert hits[0].note == 0 && hits[0].line == 1 && hits[0].text == "Uma ação BOA"
+            assert matched(hits[0]) == "ação"
+        }
+    }
+}
+
+test "search offsets survive case folding that changes lengths" {
+    provide { std.sys.MemFs } {
+        // K (Kelvin, 3 bytes) folds to k, ẞ (3) to ß (2), Ⱥ (2) to ⱥ (3), and ã may be two characters.
+        let v = vault_of([("a.md", "\u{212A}\u{212A}\n\u{1E9E}\u{23A} Na\u{303}o \u{212A}elvin fim\nlast")])?
+        let q = [("não", "Na\u{303}o"), ("KELVIN", "\u{212A}elvin"), ("fim", "fim"), ("SS", ""), ("ß\u{2C65}", "\u{1E9E}\u{23A}")]
+        for c in q {
+            let hits = v.search(c.0, 5)
+            if c.1.is_empty() {
+                assert hits.is_empty()
+                continue
+            }
+            assert hits.len() == 1 && hits[0].line == 1
+            assert matched(hits[0]) == c.1
+        }
+        assert v.search("last", 5)[0].line == 2
+        let kk = v.search("kk", 5)
+        assert kk.len() == 1 && kk[0].line == 0 && matched(kk[0]) == "\u{212A}\u{212A}"
+    }
+}
+
+test "folding matches the standard library, letter by letter" {
+    for c in 1u32..0x3000 {
+        if c >= 0x300 && c < 0x370 { continue }
+        let s = "abcdefghijklmnopqrstuvwxyz"
+        s.push_char(std.text.Char(c))
+        s.push("Z")
+        let want = "abcdefghijklmnopqrstuvwxyz"
+        want.push_char(std.text.fold_char(std.text.Char(c)))
+        want.push("z")
+        if fold_str(s) != want { assert fold_str(s) == want }
+    }
+    assert fold_str("ÀÉÎÕÜ×÷Þß🎉Ω") == "àéîõü×÷þß🎉ω"
+    assert fold_str("A\u{303}x\u{303}") == "ãx\u{303}"
+}
+
+test "bare text has no case or accents, however they are stored" {
+    assert bare("Ação ÇÉÜ") == "acao ceu"
+    assert bare("Ac\u{327}a\u{303}o") == "acao"
+    assert bare("naïve Łódź 日本 Tiếng") == "naive lodz 日本 tieng"
+    assert bare("a long line of plain text, then ÀÉ\u{303}Î") == "a long line of plain text, then aei"
+}
+
+test "accents before a match do not shift it" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("Pão.md", "é à\nação e reunião às três\nCafe\u{301} e pão")])?
+        let hits = v.search("tres", 5)
+        assert hits.len() == 1 && hits[0].line == 1 && matched(hits[0]) == "três"
+        let cafe = v.search("CAFÉ", 5)
+        assert cafe[0].line == 2 && matched(cafe[0]) == "Cafe\u{301}"
+        assert v.search("pao", 5)[0].in_title
+    }
+}
+
+test "every accent-free match of a line is found where it is" {
+    let line = "Ação, a\u{327}CAO 🎉 acao"
+    let got: Vec<str> = [line[a..z].clone() for (a, z) in find_bare(line, "cao")]
+    assert got == ["ção", "CAO", "cao"]
+    assert find_bare("plain Text text", "text").len() == 2
+    assert find_bare("x", "").is_empty() && find_bare("", "x").is_empty()
+}
+
+test "every word must be in the note" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "red\nblue"), ("b.md", "red"), ("c.md", "blue red green"), ("red.md", "only blue")])?
+        let hits = v.search("  Blue\tred blue ", 10)
+        let seen = std.text.join([v.notes[h.note.to_u64()].path.clone() for h in hits], ",")
+        assert seen == "red.md,a.md,a.md,c.md"
+        assert v.search("red purple", 10).is_empty()
+        assert v.search("", 10).is_empty() && v.search(" \t", 10).is_empty()
+    }
+}
+
+test "title matches come first" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([
+            ("a.md", "plano"), ("b/Plano.md", "x\ny"), ("c/Plano geral.md", "o plano"), ("d/Meu plano.md", ""), ("e.md", "Plano plano")
+        ])?
+        let hits = v.search("PLANO", 10)
+        let seen = std.text.join([v.notes[h.note.to_u64()].path.clone() for h in hits], ",")
+        assert seen == "b/Plano.md,c/Plano geral.md,d/Meu plano.md,a.md,e.md"
+        assert hits[0].in_title && hits[0].text == "x" && matched(hits[0]) == ""
+        assert hits[1].in_title && matched(hits[1]) == "plano"
+        assert hits[2].text == "" && !hits[3].in_title
+    }
+}
+
+test "the limit is respected and shared" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "x one\nx\nx two"), ("b.md", "x"), ("c.md", "x")])?
+        assert v.search("x", 0).is_empty()
+        for n in 1..=5 { assert v.search("x", n).len() <= n }
+        let two = v.search("x", 2)
+        assert two[0].note == 0 && two[1].note == 1
+        assert v.search("x", 100).len() == 5
+        // The line with the most words is the one shown.
+        assert v.search("x two", 1)[0].line == 2
+    }
+}
+
+// ---- pictures ----
+
+priv fn shows(v: Vault, target: str, from: str) -> str { v.picture(target, from) ?? "none" }
+
+test "a picture is found beside the note, from the root, or by name" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([
+            ("a/n.md", ""), ("a/img/x.png", "1"), ("img/x.png", "2"), ("deep/er/Foto Ação.JPG", "3")
+            ("b/y.png", "4"), ("y.png", "5"), ("c/d/z.webp", "6"), ("pdf.pdf", "7"), (".hidden/h.png", "8")
+        ])?
+        assert std.text.join(v.pictures, ",") == "a/img/x.png,b/y.png,c/d/z.webp,deep/er/Foto Ação.JPG,img/x.png,y.png"
+        assert shows(v, "img/x.png", "a/n.md") == "a/img/x.png"
+        assert shows(v, "img/x.png", "n.md") == "img/x.png" && shows(v, "/img/x.png", "a/n.md") == "img/x.png"
+        assert shows(v, "../img/x.png", "a/n.md") == "img/x.png" && shows(v, "./img/x.png", "a/n.md") == "a/img/x.png"
+        assert shows(v, "foto ação.jpg", "a/n.md") == "deep/er/Foto Ação.JPG"
+        assert shows(v, "foto%20a%C3%A7%C3%A3o.jpg", "a/n.md") == "deep/er/Foto Ação.JPG"
+        assert shows(v, "y.png", "b/n.md") == "b/y.png" && shows(v, "y.png", "a/n.md") == "y.png"
+        assert shows(v, "z.webp|300", "n.md") == "c/d/z.webp" && shows(v, "d/z.webp", "n.md") == "c/d/z.webp"
+        assert shows(v, "./z.webp", "n.md") == "none" && shows(v, "h.png", "n.md") == "none"
+        assert shows(v, "pdf.pdf", "n.md") == "none" && shows(v, "", "n.md") == "none" && shows(v, "n", "n.md") == "none"
+    }
+}
+
+test "a picture never comes from the web or from outside the vault" {
+    provide { std.sys.MemFs } {
+        put_file("/secret.png", "x")?
+        let v = vault_of([("a/n.md", ""), ("a/x.png", "in")])?
+        std.sys.Fs.symlink("/secret.png", "/v/link.png")?
+        std.sys.Fs.make_dir_all("/out")?
+        put_file("/out/o.png", "x")?
+        std.sys.Fs.symlink("/out", "/v/dir")?
+        let _ = v.refresh()?
+        assert std.text.join(v.pictures, ",") == "a/x.png"
+        for t in ["../../secret.png", "../secret.png", "/secret.png", "secret.png", "link.png", "dir/o.png", "o.png", "https://e.com/x.png", "file:///v/a/x.png", "%2e%2e/%2e%2e/secret.png"] {
+            assert shows(v, t, "a/n.md") == "none"
+        }
+        assert read_picture("/v", "a/x.png", 100)? == b"in".to_vec() && read_picture("/v", "a/x.png", 1)? == b"i".to_vec()
+        for p in ["../secret.png", "link.png", "dir/o.png", "/secret.png", "a/n.md", "a/gone.png", ""] {
+            assert (try read_picture("/v", p, 100)).is_err()
+        }
+    }
+}
+
+test "refresh notices pictures that come and go" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("n.md", "")])?
+        put_file("/v/p.png", "x")?
+        assert v.refresh()? && shows(v, "p.png", "n.md") == "p.png"
+        assert picture_stamp("/v", "p.png")?.1 == 1
+        assert !(v.refresh()?)
+        std.sys.Fs.remove("/v/p.png")?
+        assert v.refresh()? && shows(v, "p.png", "n.md") == "none"
+    }
+}
+
+test "image files are known by their ending" {
+    for p in ["a.png", "a.JPG", "x/b.jpeg", "a.gif", "a.webp", "a.bmp", "a.b.png"] { assert is_picture(p) }
+    for p in ["a.svg", "png", "a.png.md", "a.heic", "a", "", "é"] { assert !is_picture(p) }
+}
+
+// ---- find_or_create ----
+
+test "a note is found or created, never replaced" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = t.path()
+        put_file("$dir/Daily/one.md", "one")?
+        put_file("$dir/away/x.txt", "")?
+        std.sys.Fs.symlink("$dir/away", "$dir/link")?
+        let v = Vault.open(dir)?
+        assert v.find_or_create("Daily/two.md", "two")? == ("Daily/two.md", true)
+        assert on_disk("$dir/Daily/two.md") == "two" && v.find("Daily/two.md") is .Some(_)
+        assert v.find_or_create("Daily/two.md", "other")? == ("Daily/two.md", false)
+        // Not in the index yet.
+        put_file("$dir/Daily/three.md", "three")?
+        assert v.find_or_create("Daily/three.md", "other")? == ("Daily/three.md", false)
+        assert on_disk("$dir/Daily/two.md") == "two" && on_disk("$dir/Daily/three.md") == "three"
+        // Folders are spelled as on disk, where the disk ignores case.
+        if std.sys.Fs.exists("$dir/daily")? {
+            assert v.find_or_create("daily/ONE.md", "other")? == ("Daily/one.md", false)
+            assert v.find_or_create("daily/four.md", "")? == ("Daily/four.md", true)
+        }
+        for bad in ["../x.md", "/x.md", "link/x.md", "x", ".x.md", ""] { assert (try v.find_or_create(bad, "")).is_err() }
+        assert names("$dir/away")? == "x.txt"
+    }
+}
+
+// ---- adding pictures ----
+
+/// Adds an image and gives its path, or why not.
+priv fn try_add(mut v: Vault, name: str, bytes: [u8]) -> str needs { std.sys.Fs } {
+    try { v.add_picture(name, bytes)? } catch { SaveError.Conflict => "conflict", SaveError.Io(why) => why.clone() }
+}
+
+test "an added picture never replaces a file, and its link leads to it" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("n.md", ""), ("sub/m.md", "")])?
+        assert try_add(mut v, "p.png", b"one") == "attachments/p.png"
+        assert v.embed("attachments/p.png", "n.md") == "![[p.png]]"
+        assert try_add(mut v, "p.png", b"two") == "attachments/p 2.png"
+        assert try_add(mut v, "p.png", b"three") == "attachments/p 3.png"
+        assert on_disk("/v/attachments/p.png") == "one" && on_disk("/v/attachments/p 2.png") == "two"
+        assert names("/v/attachments")? == "p 2.png,p 3.png,p.png"
+        // The index already has them.
+        assert !(v.refresh()?) && shows(v, "p 3.png", "sub/m.md") == "attachments/p 3.png"
+        // A name that means another image nearby needs its folder.
+        put_file("/v/sub/p.png", "near")?
+        let _ = v.refresh()?
+        assert v.embed("attachments/p.png", "sub/m.md") == "![[attachments/p.png]]"
+        put_file("/v/sub/attachments/p.png", "nearer")?
+        let _ = v.refresh()?
+        assert v.embed("attachments/p.png", "sub/m.md") == "![[/attachments/p.png]]"
+        for bad in ["p.svg", "p", ""] { assert try_add(mut v, bad, b"x") == "not an image Noltz can show" }
+        assert try_add(mut v, "p.png", b"") == "the image is empty"
+    }
+}
+
+test "names of added pictures can be linked and are never hidden" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("n.md", "")])?
+        let long = std.text.repeat("é", 200)
+        for (name, want) in [("a|b#c[d].png", "a-b-c-d-.png"), ("../../x.png", "x.png"), (".h.png", "h.png"), (".png", "image.png"), ("Ação 100%.JPG", "Ação 100%.JPG"), ("$long.png", "${long[..200]}.png")] {
+            let path = v.add_picture(name, b"x")?
+            assert path == "attachments/$want"
+            assert v.embed(path, "n.md") == "![[$want]]"
+        }
+        // One that was there with such a name gets a link it can have.
+        put_file("/v/a#b (1).png", "x")?
+        let _ = v.refresh()?
+        let link = v.embed("a#b (1).png", "n.md")
+        assert link == "![](/a%23b%20%281%29.png)" && shows(v, link[4..link.len() - 1].clone(), "n.md") == "a#b (1).png"
+    }
+}
+
+/// Another program that takes the name while the image is flushed.
+priv layer PictureIntruder: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.write("/v/attachments/p.png", std.bytes.of_str("theirs"))?
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "a name taken at the last moment gets a number, on any disk" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([])?
+        assert (provide { PictureIntruder } { try_add(mut v, "p.png", b"mine") }) == "attachments/p 2.png"
+        assert on_disk("/v/attachments/p.png") == "theirs" && on_disk("/v/attachments/p 2.png") == "mine"
+        assert (provide { NoLinks } { try_add(mut v, "p.png", b"more") }) == "attachments/p 3.png"
+        assert names("/v/attachments")? == "p 2.png,p 3.png,p.png"
+        assert (provide { NoSpace } { try_add(mut v, "q.png", b"x") }) != "attachments/q.png"
+        assert names("/v/attachments")? == "p 2.png,p 3.png,p.png" && v.pictures.len() == 2
+    }
+}
+
+test "pictures never go through a link out of the vault" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = t.path()
+        put_file("$dir/v/n.md", "")?
+        put_file("$dir/out/x.txt", "")?
+        std.sys.Fs.symlink("$dir/out", "$dir/v/attachments")?
+        let v = Vault.open("$dir/v")?
+        assert try_add(mut v, "p.png", b"x") == "the attachments folder is a symbolic link"
+        assert names("$dir/out")? == "x.txt" && v.pictures.is_empty()
+        std.sys.Fs.remove("$dir/v/attachments")?
+        // A link in the place of the image is a taken name, wherever it leads.
+        std.sys.Fs.make_dir_all("$dir/v/attachments")?
+        std.sys.Fs.symlink("$dir/out/new.png", "$dir/v/attachments/p.png")?
+        assert try_add(mut v, "p.png", b"x") == "attachments/p 2.png"
+        assert names("$dir/out")? == "x.txt"
+    }
+}
+
+test "a file from elsewhere is copied, one of the vault is not" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = t.path()
+        put_file("$dir/v/img/in.png", "in")?
+        put_file("$dir/Foto Ação.jpg", "out")?
+        std.sys.Fs.make_dir_all("$dir/folder.png")?
+        let v = Vault.open("$dir/v")?
+        assert v.import_picture("$dir/v/img/in.png")? == "img/in.png"
+        assert v.import_picture("$dir/Foto Ação.jpg")? == "attachments/Foto Ação.jpg"
+        assert on_disk("$dir/v/attachments/Foto Ação.jpg") == "out" && on_disk("$dir/Foto Ação.jpg") == "out"
+        for bad in ["$dir/folder.png", "$dir/gone.png", "$dir/v/n.txt"] { assert (try v.import_picture(bad)).is_err() }
+        assert names("$dir/v/attachments")? == "Foto Ação.jpg"
+        // The folder as it is spelled, where the disk ignores case.
+        if std.sys.Fs.exists("$dir/v/ATTACHMENTS")? {
+            std.sys.Fs.rename("$dir/v/attachments", "$dir/v/Attachments")?
+            assert v.add_picture("p.png", b"x")? == "Attachments/p.png"
+        }
+    }
+}
+
+test "a note's text is what was last read, and a saved edit counts" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "ação\r\n")])?
+        assert v.text(0) == "ação\r\n" && v.text(9) == ""
+        let (_, seen) = v.read("a.md")?
+        let _ = v.save("a.md", "new", .Some(seen))?
+        assert v.text(0) == "new"
+    }
+}
+
+priv fn link_for(v: Vault, path: str) -> str { v.link_to(v.find(path) ?? 0, "") }
+
+test "a link to a note means it from anywhere" {
+    provide { std.sys.MemFs } {
+        let odd = ["Plan.md", "a/Plan.md", "a/b/Plan.md", "Ação.md", "c/Só aqui.md", "c/C# [x].md", "c/50% (a b).md", "d/x|y.md"]
+        let v = vault_of([(p.clone(), "") for p in odd])?
+        assert link_for(v, "Plan.md") == "[[/Plan]]" && link_for(v, "a/Plan.md") == "[[a/Plan]]" && link_for(v, "a/b/Plan.md") == "[[a/b/Plan]]"
+        assert link_for(v, "Ação.md") == "[[Ação]]" && link_for(v, "c/Só aqui.md") == "[[Só aqui]]"
+        assert v.link_to(v.find("Ação.md") ?? 0, "#Um dia") == "[[Ação#Um dia]]"
+        // Each is read back as a link to that note, wherever it is written.
+        for p in odd {
+            let links: Vec<Link> = []
+            let text = link_for(v, p)
+            scan_links(text, mut links)
+            assert links.len() == 1
+            for from in ["Plan.md", "a/Plan.md", "a/b/Plan.md", "c/z.md"] {
+                assert titled(v, v.resolve(text[links[0].start.to_u64()..links[0].end.to_u64()], from)) == p
+            }
+        }
+        assert v.link_to(99, "") == ""
+    }
+}
+
+/// Everything in the vault but folders.
+priv fn all_of(v: Vault) -> str needs { std.sys.Fs } { std.text.join(["${n.path}=${on_disk(v.disk_path(n.path))}" for n in v.notes], "|") }
+
+/// Undoes `done`: "ok", "conflict" or "io".
+priv fn go_back(mut v: Vault, done: MovePlan) -> str needs { std.sys.Fs } {
+    try {
+        let plan = v.plan_back(done)?
+        if v.apply_move(plan)?.is_empty() { "ok" } else { "left" }
+    } catch { SaveError.Conflict => "conflict", SaveError.Io(_) => "io" }
+}
+
+test "undoing a move gives every note its bytes back" {
+    provide { std.sys.MemFs } {
+        for (from, to) in [("p/Old.md", "p/New one.md"), ("p/Old.md", "Old.md"), ("p/Old.md", "ção/x (1).md"), ("p/Old.md", "Other two.md")] {
+            let v = vault_of([
+                ("p/Old.md", "me: [[old#top]] [o](Other.md) [f](../f.md)\r\n"), ("p/x.md", "[t](Old.md#h) [u](<Old.md>) `[[Old]]` [v](./old)")
+                ("b.md", "a\r\n[[OLD|Alias]] ![[P/old.md#h]] [[Other]]\r\n[[ Old ]] [v](p/Old) [w](/p/Old.md \"t\")\nação"), ("f.md", "[[p/old]]"), ("p/Other.md", "[[ghost]]")
+            ])?
+            let was = all_of(v)
+            let plan = v.plan_move(from, to)?
+            assert v.apply_move(plan)?.is_empty() && all_of(v) != was
+            assert go_back(mut v, plan) == "ok"
+            if all_of(v) != was { assert all_of(v) == "$to: $was" }
+            for n in ["p/Old.md", "b.md", "p/x.md", "f.md", "p/Other.md"] { std.sys.Fs.remove("/v/$n")? }
+        }
+    }
+}
+
+test "undoing a move keeps what was written since and never replaces a file" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "[[OLD]]"), ("b.md", "[[OLD]]"), ("old.md", "text")])?
+        let plan = v.plan_move("old.md", "new.md")?
+        assert v.apply_move(plan)?.is_empty()
+        put_file("/v/a.md", "[[new]] and more")?
+        put_file("/v/new.md", "text, longer")?
+        let _ = v.refresh()?
+        let back = v.plan_back(plan)?
+        // Shown before anything is written, as it will be.
+        assert back.links.len() == 2 && back.links[0].after == "old" && back.links[1].path == "b.md" && back.links[1].before == "new" && back.links[1].after == "OLD"
+        assert on_disk("/v/b.md") == "[[new]]"
+        put_file("/v/old.md", "theirs")?
+        assert go_back(mut v, plan) == "conflict" && on_disk("/v/old.md") == "theirs" && on_disk("/v/new.md") == "text, longer"
+        std.sys.Fs.remove("/v/old.md")?
+        assert go_back(mut v, plan) == "ok"
+        assert all_of(v) == "a.md=[[old]] and more|b.md=[[OLD]]|old.md=text, longer"
+        // The note is not there any more.
+        assert go_back(mut v, plan) == "io"
+        assert v.apply_move(v.plan_move("old.md", "new.md")?)?.is_empty()
+        v.read_only = true
+        assert go_back(mut v, plan) == "io" && on_disk("/v/new.md") == "text, longer"
+    }
+}
+
+test "undoing a move does not bring back a link that now leads elsewhere" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("a.md", "[[n]]"), ("p/n.md", "one")])?
+        let plan = v.plan_move("p/n.md", "p/m.md")?
+        assert v.apply_move(plan)?.is_empty()
+        // Now `[[n]]` is this one.
+        put_file("/v/n.md", "two")?
+        let _ = v.refresh()?
+        assert go_back(mut v, plan) == "ok"
+        assert on_disk("/v/a.md") == "[[p/n]]" && on_disk("/v/n.md") == "two" && on_disk("/v/p/n.md") == "one"
+    }
+}
+
+/// Brings `m` back from `at`: "ok", "conflict" or "io". Without `linked`, on a disk that has no hard links.
+priv fn bring(v: Vault, m: Mark, at: str, linked: bool) -> str needs { std.sys.Fs } {
+    let got = if linked { try v.bring_back(m, at) } else { provide { NoLinks } { try v.bring_back(m, at) } }
+    match got { .Ok(_) => "ok", .Err(e) => match e { .Conflict => "conflict", .Io(_) => "io" } }
+}
+
+test "only the very file that was taken away is brought back" {
+    for linked in [false, true] {
+        provide { std.sys.SystemFs } {
+            let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let (dir, bin) = ("${t.path()}/v", "${t.path()}/bin.md")
+            put_file("$dir/sub/Ação.md", "corpo\r\n")?
+            let v = Vault.open(dir)?
+            let m = v.mark("sub/Ação.md")?
+            assert bring(v, m, bin, linked) == "io" && !m.is_at(bin)
+            std.sys.Fs.rename("$dir/sub/Ação.md", bin)?
+            assert m.is_at(bin)
+            // Something else has the name.
+            put_file("$dir/sub/Ação.md", "theirs")?
+            assert bring(v, m, bin, linked) == "conflict" && on_disk("$dir/sub/Ação.md") == "theirs" && on_disk(bin) == "corpo\r\n"
+            std.sys.Fs.remove("$dir/sub/Ação.md")?
+            v.read_only = true
+            assert bring(v, m, bin, linked) == "io" && m.is_at(bin)
+            v.read_only = false
+            assert bring(v, m, bin, linked) == "ok"
+            assert m.is_at("$dir/sub/Ação.md") && on_disk("$dir/sub/Ação.md") == "corpo\r\n" && !(std.sys.Fs.exists(bin)?)
+            // The same bytes in another file, and the same file with other bytes.
+            std.sys.Fs.rename("$dir/sub/Ação.md", "${t.path()}/kept.md")?
+            put_file(bin, "corpo\r\n")?
+            assert bring(v, m, bin, linked) == "io" && on_disk(bin) == "corpo\r\n"
+            std.sys.Fs.remove(bin)?
+            std.sys.Fs.rename("${t.path()}/kept.md", bin)?
+            put_file(bin, "changed")?
+            assert bring(v, m, bin, linked) == "io" && on_disk(bin) == "changed" && !(std.sys.Fs.exists("$dir/sub/Ação.md")?)
+        }
+    }
+}
+
+test "folders that a move made go when it is undone, and no others" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        put_file("$dir/a.md", "corpo\r\n")?
+        std.sys.Fs.make_dir_all("$dir/Old")?
+        let v = Vault.open(dir)?
+        for (to, left) in [("Ação/in/a.md", "Ação"), ("Old/new/a.md", "Old/new")] {
+            for with in ["", "kept.txt", ".hidden", "another folder"] {
+                let plan = v.plan_move("a.md", to)?
+                assert v.apply_move(plan)?.is_empty() && v.made.len() == if to.starts_with("Old") { 1 } else { 2 }
+                let made = v.made.clone()
+                // Not while the note is there.
+                v.remove_made(made)
+                assert on_disk("$dir/$to") == "corpo\r\n"
+                assert go_back(mut v, plan) == "ok" && v.made.is_empty()
+                let inner = to[..to.len() - 5].clone()
+                if with == "another folder" { std.sys.Fs.rename("$dir/$left", "$dir/aside")?; std.sys.Fs.make_dir_all("$dir/$left")? }
+                else if !with.is_empty() { put_file("$dir/$left/$with", "x")? }
+                v.read_only = true
+                v.remove_made(made)
+                assert std.sys.Fs.exists("$dir/$left")?
+                v.read_only = false
+                v.remove_made(made)
+                assert std.sys.Fs.exists("$dir/$left")? == !with.is_empty() && std.sys.Fs.exists("$dir/Old")? && on_disk("$dir/a.md") == "corpo\r\n"
+                if inner != left { assert !(std.sys.Fs.exists("$dir/$inner")?) }
+                for x in [left.clone(), "aside"] { if std.sys.Fs.exists("$dir/$x")? { std.sys.Fs.remove_tree("$dir/$x")? } }
+            }
+        }
+    }
+}
+
+test "exact file events preserve ids and fall back atomically on membership changes" {
+    provide { std.sys.MemFs } {
+        let v = vault_of([("One.md", "old"), ("Two.md", "two")])?
+        let generation = v.generation
+        put_file("/v/One.md", "new")?
+        assert v.refresh_paths(["/v/One.md"])? && v.text(0) == "new" && v.generation == generation
+        put_file("/v/One.md", "[[Two]] [[Two]]")?
+        put_file("/v/A.md", "new file")?
+        assert v.refresh_paths(["/v/One.md","/v/A.md"])?
+        assert v.generation > generation && v.text(0) == "new file"
+        assert v.outgoing(1, 5) == [2u32]
+    }
+}

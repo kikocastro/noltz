@@ -1,0 +1,157 @@
+package com.kikocastro.noltz
+
+import android.content.ContentResolver
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
+import java.util.UUID
+
+// A persisted tree grant is the only access to shared storage. ExternalStorageProvider
+// assigns path-based IDs. Never apply its ID or append semantics to a cloud provider.
+internal class AndroidNotes(
+    private val resolver: ContentResolver,
+    private val tree: Uri,
+) : NoteTree {
+    override val editInPlace = false
+    private val root: String
+    private val ids = HashMap<String, String>()
+
+    init {
+        if (tree.scheme != ContentResolver.SCHEME_CONTENT ||
+            tree.authority != "com.android.externalstorage.documents" ||
+            !DocumentsContract.isTreeUri(tree)) {
+            throw VaultError("Choose a local folder on this device.")
+        }
+        root = DocumentsContract.getTreeDocumentId(tree)
+        ids[""] = root
+    }
+
+    private fun document(id: String): Uri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
+    private fun child(parent: String, name: String) = (if (parent.endsWith(':')) parent else "$parent/") + name
+
+    private fun displayName(uri: Uri): String {
+        resolver.query(uri, arrayOf(Document.COLUMN_DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) return it.getString(0)
+        }
+        unavailable()
+    }
+
+    override val name: String get() = displayName(document(root))
+
+    // Offsets and numeric positions in a list never identify a file. On restart or after
+    // switching workspaces resolve each folder again through the selected tree.
+    private fun resolve(path: String): String {
+        ids[path]?.let { return it }
+        val parent = path.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
+        children(parent, MAX_ENTRIES)
+        return ids[path] ?: invalidPath()
+    }
+
+    override fun children(folder: String, limit: Int): List<Entry> {
+        val path = folder.removeSuffix("/")
+        val parent = resolve(path)
+        val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent)
+        val fields = arrayOf(
+            Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
+            Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED,
+        )
+        val list = ArrayList<Entry>()
+        resolver.query(uri, fields, null, null, null)?.use { cursor ->
+            while (list.size < limit && cursor.moveToNext()) {
+                val id = cursor.getString(0)
+                val leaf = cursor.getString(1)
+                if (leaf == "." || leaf == ".." || '/' in leaf || id != child(parent, leaf)) invalidPath()
+                val isDirectory = cursor.getString(2) == Document.MIME_TYPE_DIR
+                list.add(Entry(leaf, isDirectory, cursor.getLong(3), cursor.getLong(4)))
+                ids[folder + leaf] = id
+            }
+            if (cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING)) unavailable()
+        } ?: unavailable()
+        return list
+    }
+
+    override fun read(path: String): Note {
+        val id = resolve(path)
+        val uri = document(id)
+        if (displayName(uri) != path.substringAfterLast('/')) conflict()
+        return resolver.openInputStream(uri)?.use { it.note(id) } ?: unavailable()
+    }
+
+    // SAF does not provide compare-and-swap or exclusive rename. Create a fresh file
+    // only. Never open an existing note in truncate mode, even after rechecking it.
+    override fun save(path: String, bytes: ByteArray, version: String?): Note {
+        if (version != null) throw VaultError("Use Save a copy to keep the original note.")
+        val parent = path.substringBeforeLast('/', "")
+        val name = path.substringAfterLast('/')
+        val siblings = children(if (parent.isEmpty()) "" else "$parent/", MAX_ENTRIES + 1)
+        if (siblings.size > MAX_ENTRIES || siblings.any { key(it.name) == key(name) }) conflict()
+
+        val folder = resolve(parent)
+        val uri = DocumentsContract.createDocument(resolver, document(folder), "text/markdown", name)
+            ?: unavailable()
+        val id = DocumentsContract.getDocumentId(uri)
+        if (uri.authority != tree.authority || id != child(folder, name) || displayName(uri) != name) conflict()
+        val file = resolver.openFileDescriptor(uri, "wa") ?: unavailable()
+        ParcelFileDescriptor.AutoCloseOutputStream(file).use { stream ->
+            if (stream.channel.size() != 0L) conflict()
+            stream.write(bytes)
+            stream.fd.sync()
+        }
+        ids.remove(path)
+        val result = read(path)
+        if (result.version != fingerprint(id, bytes)) conflict()
+        return result
+    }
+
+    private fun trash(): List<String> {
+        if (children("", MAX_ENTRIES).none { it.name == TRASH }) {
+            val uri = DocumentsContract.createDocument(resolver, document(root), Document.MIME_TYPE_DIR, TRASH)
+                ?: unavailable()
+            if (DocumentsContract.getDocumentId(uri) != child(root, TRASH)) conflict()
+            ids[TRASH] = child(root, TRASH)
+        }
+        return children("$TRASH/", MAX_ENTRIES).map { it.name }
+    }
+
+    // The provider has no conditional delete. Copy the bytes aside first, then check again.
+    override fun delete(path: String, version: String) {
+        ids.clear()
+        ids[""] = root
+        val note = read(path)
+        if (note.version != version) conflict()
+        val bytes = encoded(note.text)
+        save("$TRASH/${trashName(path.substringAfterLast('/'), trash())}", bytes, null)
+        if (read(path).version != version) conflict()
+        if (!DocumentsContract.deleteDocument(resolver, document(resolve(path)))) unavailable()
+        ids.remove(path)
+    }
+
+    private fun renameDocument(id: String, name: String): String {
+        val uri = DocumentsContract.renameDocument(resolver, document(id), name) ?: unavailable()
+        return DocumentsContract.getDocumentId(uri)
+    }
+
+    // The bytes are never rewritten. The provider picks another name rather than replace a file.
+    override fun rename(path: String, version: String, to: String): Note {
+        ids.clear()
+        ids[""] = root
+        if (read(path).version != version) conflict()
+        val parent = path.substringBeforeLast('/', "")
+        val old = path.substringAfterLast('/')
+        val name = to.substringAfterLast('/')
+        val siblings = children(if (parent.isEmpty()) "" else "$parent/", MAX_ENTRIES + 1)
+        if (siblings.size > MAX_ENTRIES || siblings.any { it.name != old && key(it.name) == key(name) }) conflict()
+
+        val folder = resolve(parent)
+        var id = resolve(path)
+        if (key(old) == key(name)) id = renameDocument(id, "noltz-rename-${UUID.randomUUID()}.md")
+        id = renameDocument(id, name)
+        ids.remove(path)
+        if (id != child(folder, name)) {
+            renameDocument(id, old)
+            conflict()
+        }
+        return read(to)
+    }
+}

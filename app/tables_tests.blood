@@ -1,0 +1,547 @@
+/// Tables, driven with real keys and clicks.
+namespace app
+
+const NONE: ui.Mods = ui.Mods {}
+const SHIFT: ui.Mods = ui.Mods { shift: true }
+
+/// A table whose bytes are not tidy: other widths, a short row, a long one, an escaped `|` and CRLF.
+const LOOSE: str = "antes\r\n\r\n|Nome|  valor |x|\r\n|---|:-:|--:|\r\n| ação   |`a|b`| [[Two\\|dois]] |\r\n| curta |\r\n|1|2|3| a mais |\r\n\r\ndepois\r\n"
+
+/// The caret as `line:column of the table`, and the text of its cell with `^` at the caret.
+fn Rig.where(r: Rig) -> str {
+    let Some(q) = r.a.s.cell_spot() else { return "out ${r.head().line}:${r.head().col}" }
+    let line = r.a.s.docs[r.a.s.cur].buf.line(q.to.0)
+    let all = core.table.cells(line, q.t.width())
+    if q.gone { return "${q.to.0}/${q.to.1} gone" }
+    let c = all[q.to.1]
+    let col = r.head().col
+    "${q.to.0}/${q.to.1} ${line[c.start..std.num.clamp(col, c.start, c.end)]}^${line[std.num.clamp(col, c.start, c.end)..c.end]}"
+}
+
+/// Puts the caret in a cell with a click on its text, `x` points from its left edge.
+fn Rig.click_cell(mut r: Rig, n: u64, c: u64, x: f32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let (px, py) = r.cell_at(n, c)
+    r.click(px + x, py)
+}
+
+/// A point just inside the left edge of a cell, in its first row.
+fn Rig.cell_at(r: Rig, n: u64, c: u64) -> (f32, f32) {
+    let d = r.a.s.cur
+    let page = r.page()
+    let lay = r.a.s.docs[d].layout
+    (page.x + r.a.s.text_x(r.a.s.focus) + lay.lines[n].cells[c].x + 2.0, page.y + PAGE_TOP - r.a.s.docs[d].scroll + lay.tops[n] + lay.lines[n].rows[0].y + 4.0)
+}
+
+/// Every line of the table is drawn as cells.
+fn Rig.is_grid(r: Rig, from: u64, to: u64) -> bool {
+    for n in from..to { if r.line(n).source || (r.line(n).cells.is_empty() && !r.a.s.docs[r.a.s.cur].layout.is_rule_row(n)) { return false } }
+    true
+}
+
+test "moving through a table changes no bytes and never shows its source" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(LOOSE)?
+        let rev = r.a.s.docs[r.a.s.cur].buf.rev
+        r.caret(2, 0)
+        let seen = ""
+        for _ in 0..14u64 { seen.push("${r.where()};"); r.key(.Tab, NONE); assert r.is_grid(2, 7); if r.where().starts_with("6/3") { break } }
+        assert seen == "2/0 ^Nome;2/1 valor^;2/2 x^;4/0 ação^;4/1 `a|b`^;4/2 [[Two\\|dois]]^;5/0 curta^;5/1 gone;5/2 gone;6/0 1^;6/1 2^;6/2 3^;"
+        assert r.where() == "6/3 a mais^"
+        for _ in 0..30u64 { r.key(.Tab, SHIFT) }
+        assert r.where() == "2/0 Nome^"
+        for k in [ui.KeyIn.Right, .Down, .Left, .Up, .End, .Home] { for _ in 0..40u64 { r.key(k, NONE); assert r.is_grid(2, 7) || r.head().line < 2 || r.head().line > 6 } }
+        for n in 2..7u64 { if n != 3 { r.click_cell(n, 0, 20.0); r.click_cell(n, 2, 10.0) } }
+        assert r.a.s.docs[r.a.s.cur].buf.rev == rev && r.text() == LOOSE
+        r.sh.close()
+    }
+}
+
+test "arrow keys go from cell to cell at the edges of their text" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("top\n| ab | c\\|d |\n|---|---|\n| e |  |\nend")?
+        r.caret(0, 3)
+        let seen = ""
+        for _ in 0..13u64 { r.key(.Right, NONE); seen.push("${r.where()};") }
+        assert seen == "1/0 ^ab;1/0 a^b;1/0 ab^;1/1 ^c\\|d;1/1 c^\\|d;1/1 c\\|^d;1/1 c\\|d^;3/0 ^e;3/0 e^;3/1 ^;out 4:0;out 4:1;out 4:2;"
+        let back = ""
+        r.key(.Home, NONE)
+        for _ in 0..11u64 { r.key(.Left, NONE); back.push("${r.where()};") }
+        assert back == "3/1 ^;3/0 e^;3/0 ^e;1/1 c\\|d^;1/1 c\\|^d;1/1 c^\\|d;1/1 ^c\\|d;1/0 ab^;1/0 a^b;1/0 ^ab;out 0:3;"
+        // Up and down keep the column.
+        r.caret(4, 0)
+        r.key(.Up, NONE)
+        assert r.where() == "3/0 ^e"
+        r.key(.Tab, NONE)
+        r.key(.Up, NONE)
+        assert r.where().starts_with("1/1 ")
+        r.key(.Down, NONE)
+        assert r.where() == "3/1 ^"
+        r.key(.Down, NONE)
+        assert r.where().starts_with("out 4:")
+        r.sh.close()
+    }
+}
+
+test "typing changes one cell and is one step to undo" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(LOOSE)?
+        r.click_cell(4, 0, 20.0)
+        r.key(.End, NONE)
+        for ch in ["é", " ", "ü"] { r.type(ch) }
+        assert r.text() == LOOSE.replace("| ação   |", "| açãoé ü   |") && r.is_grid(2, 7)
+        r.cmd('z')
+        while r.text() != LOOSE { r.cmd('z') }
+        // A `|` is saved with a `\`, which is not shown.
+        r.click_cell(4, 0, 20.0)
+        r.key(.End, NONE)
+        r.type("|")
+        assert r.text() == LOOSE.replace("| ação   |", "| ação\\|   |") && r.where() == "4/0 ação\\|^"
+        r.key(.Backspace, NONE)
+        assert r.text() == LOOSE
+        // A cell that the row does not have yet.
+        r.click_cell(5, 2, 10.0)
+        assert r.where() == "5/2 gone" && r.text() == LOOSE
+        r.type("x")
+        assert r.text() == LOOSE.replace("| curta |", "| curta |  | x |") && r.where() == "5/2 x^"
+        r.cmd('z')
+        assert r.text() == LOOSE
+        r.sh.close()
+    }
+}
+
+test "deleting stops at the edges of a cell, and never joins a table to the text around it" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "top\n\n| ab | cd |\n|---|---|\n| e |  |\n\nend"
+        r.open_text(text)?
+        r.caret(2, 7)
+        for _ in 0..3u64 { r.key(.Backspace, NONE) }
+        r.key(.Backspace, ui.Mods { opt: true })
+        r.key(.Backspace, ui.Mods { cmd: true })
+        assert r.where() == "2/1 ^cd" && r.text() == text
+        r.key(.Delete, ui.Mods { cmd: true })
+        for _ in 0..3u64 { r.key(.Delete, NONE) }
+        assert r.text() == text.replace("| cd |", "|  |")
+        r.cmd('z')
+        assert r.text() == text
+        // An empty line beside the table goes, text stays where it is.
+        r.caret(5, 0)
+        r.key(.Backspace, NONE)
+        assert r.text() == text.replace("|  |\n\n", "|  |\n") && r.where() == "4/1 ^"
+        r.caret(5, 0)
+        let was = r.text()
+        r.key(.Backspace, NONE)
+        assert r.text() == was && r.where() == "4/1 ^"
+        r.caret(1, 0)
+        r.key(.Delete, NONE)
+        assert r.text().starts_with("top\n| ab") && r.where() == "1/0 ^ab"
+        r.caret(0, 3)
+        r.key(.Delete, NONE)
+        assert r.text().starts_with("top\n| ab")
+        r.sh.close()
+    }
+}
+
+test "tab in the last cell adds a row, and enter goes down and out" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("| a | b |\r\n|---|---|\r\n| c | d |")?
+        r.caret(2, 7)
+        r.key(.Tab, NONE)
+        assert r.text() == "| a | b |\r\n|---|---|\r\n| c | d |\r\n|  |  |" && r.where() == "3/0 ^"
+        r.cmd('z')
+        assert r.text() == "| a | b |\r\n|---|---|\r\n| c | d |"
+        r.caret(0, 7)
+        r.key(.Enter, NONE)
+        assert r.where() == "2/1 d^"
+        r.key(.Enter, NONE)
+        assert r.text().ends_with("| c | d |\r\n") && r.head() == core.buffer.Pos { line: 3, col: 0 }
+        r.caret(2, 7)
+        r.key(.Enter, NONE)
+        assert r.head().line == 3 && r.a.s.docs[r.a.s.cur].buf.line_count() == 4
+        r.sh.close()
+    }
+}
+
+test "a table typed by hand is text until the caret leaves each line" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("")?
+        for ch in ["|", " ", "a", " ", "|", "b", "|"] { r.type(ch) }
+        r.key(.Enter, NONE)
+        for ch in ["|", "-", "|", "-", "|"] { r.type(ch); assert r.line(1).source }
+        r.key(.Enter, NONE)
+        assert r.text() == "| a |b|\n|-|-|\n" && r.is_grid(0, 2)
+        for ch in ["|", "c", "|", "d"] { r.type(ch); assert r.line(2).source }
+        assert r.text() == "| a |b|\n|-|-|\n|c|d"
+        r.key(.Up, NONE)
+        assert r.is_grid(0, 3) && r.where().starts_with("0/")
+        // One that can't be understood stays text.
+        r.open_text("x")?
+        r.sh.close()
+    }
+}
+
+test "a table that can't be understood shows as it is" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("top\n\n| a | b |\n|---|\n| c | d |\n")?
+        assert r.line(2).source && r.line(3).source && r.line(4).source && r.a.s.cell_spot() is .None
+        r.caret(3, 5)
+        r.type("-|")
+        assert r.line(3).source
+        r.key(.Up, NONE)
+        assert r.is_grid(2, 5)
+        r.sh.close()
+    }
+}
+
+test "several cells are cleared, marked and copied, and rows move with the keys for lines" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "| a | b | c |\n|---|:-:|---|\n| d | e | f |\n|g|h|\n\nend"
+        r.open_text(text)?
+        r.caret(2, 3)
+        r.key(.Right, SHIFT)
+        r.key(.Down, SHIFT)
+        let q = r.a.s.cell_spot()
+        assert q is .Some(w) && w.range() == (core.table.Range { r0: 2, r1: 3, c0: 0, c1: 1 })
+        assert r.a.s.docs[r.a.s.cur].sel_rects.len() == 2 && r.a.s.has_bar()
+        r.cmd('c')
+        assert r.clip() == "| d | e |\n| --- | :-: |\n| g | h |\n"
+        r.cmd('b')
+        assert r.text() == text.replace("| d | e |", "| **d** | **e** |").replace("|g|h|", "|**g**|**h**|")
+        r.cmd('b')
+        assert r.text() == text
+        r.key(.Backspace, NONE)
+        assert r.text() == text.replace("| d | e |", "|  |  |").replace("|g|h|", "|||")
+        r.cmd('z')
+        assert r.text() == text
+        // Dragging does the same, and typing replaces.
+        let (x, y) = r.cell_at(2, 1)
+        let (x2, y2) = r.cell_at(3, 2)
+        r.send(.Down { x: x + 12.0, y })
+        r.send(.Move { x: x2 + 12.0, y: y2 })
+        r.send(.Up { x: x2 + 12.0, y: y2 })
+        assert r.a.s.cell_spot() is .Some(w) && w.range() == (core.table.Range { r0: 2, r1: 3, c0: 1, c1: 2 })
+        r.type("z")
+        assert r.text() == text.replace("| e | f |", "| z |  |").replace("|g|h|", "|g||")
+        r.cmd('z')
+        assert r.text() == text
+        r.caret(3, 1)
+        r.key(.Up, ui.Mods { opt: true })
+        assert r.text() == "| a | b | c |\n|---|:-:|---|\n|g|h|\n| d | e | f |\n\nend" && r.head().line == 2
+        r.key(.Up, ui.Mods { opt: true })
+        assert r.head().line == 2
+        r.sh.close()
+    }
+}
+
+test "a selection from outside takes whole rows" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "top\n\n| a | b |\n|---|---|\n| c | d |\n\nend"
+        r.open_text(text)?
+        r.caret(4, 7)
+        r.key(.Down, SHIFT)
+        r.cmd('c')
+        assert r.clip() == "| c | d |\n"
+        r.key(.Backspace, NONE)
+        assert r.text() == "top\n\n| a | b |\n|---|---|\n\nend"
+        r.cmd('z')
+        r.cmd('a')
+        r.cmd('c')
+        assert r.clip() == text
+        r.key(.Backspace, NONE)
+        assert r.text() == ""
+        r.sh.close()
+    }
+}
+
+test "read-only, a table can be read and copied but not changed" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(LOOSE)?
+        r.a.s.set_read_only(true)
+        r.click_cell(6, 2, 10.0)
+        r.key(.Tab, NONE)
+        r.key(.Tab, NONE)
+        r.key(.Enter, NONE)
+        r.click_cell(5, 1, 10.0)
+        r.type("x")
+        r.click_cell(4, 0, 20.0)
+        r.type("x|")
+        r.key(.Backspace, NONE)
+        r.key(.Right, SHIFT)
+        r.key(.Right, SHIFT)
+        r.key(.Backspace, NONE)
+        r.cmd('b')
+        r.key(.Up, ui.Mods { opt: true })
+        assert r.text() == LOOSE && r.is_grid(2, 7)
+        r.sh.close()
+    }
+}
+
+test "blocks are not made inside a table" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(LOOSE)?
+        r.click_cell(4, 0, 20.0)
+        for c in [Cmd.Heading(1), .ToggleTask, .ToggleBullet, .ToggleOrdered, .ToggleQuote, .CodeBlock, .Indent, .Outdent, .InsertTemplate] {
+            r.a.s.toast = ""
+            r.apply(.Run(c))
+            assert r.text() == LOOSE && r.a.s.toast == NOT_IN_TABLE && r.a.s.panel is .None
+        }
+        r.sh.close()
+    }
+}
+
+test "the handles select a row or a column and open its menu" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "top\r\n\r\n| n | x |\r\n|---|---|\r\n| 10 | b |\r\n| 9 |\r\n|  | c |\r\n"
+        r.open_text(text)?
+        // Only near the mouse or the caret.
+        assert r.a.s.handles(r.a.s.cur).is_empty()
+        r.grip(5, 0, true)
+        assert r.menu() == "Insert row above, Insert row below, Move up, Move down, Duplicate row, Clear row, Delete row"
+        assert r.a.s.docs[r.a.s.cur].sel_rects.len() == 1 && r.text() == text
+        r.choose("Move up")
+        assert r.text() == text.replace("| 10 | b |\r\n| 9 |", "| 9 |\r\n| 10 | b |") && r.a.s.context is .None
+        r.cmd('z')
+        assert r.text() == text
+        r.grip(2, 0, true)
+        assert r.menu().starts_with("(Insert row above), Insert row below, (Move up), (Move down), (Duplicate row), Clear row, (Delete row)")
+        r.key(.Escape, NONE)
+        r.grip(4, 0, false)
+        assert r.menu().contains("(Move left), Move right")
+        r.choose("Sort ascending")
+        assert r.text() == text.replace("| 10 | b |\r\n| 9 |", "| 9 |\r\n| 10 | b |")
+        r.grip(4, 0, false)
+        r.choose("Sort descending")
+        assert r.text() == text
+        r.grip(4, 1, false)
+        r.choose("Align right")
+        assert r.text() == text.replace("|---|---|", "|---|---:|")
+        r.cmd('z')
+        r.grip(4, 1, false)
+        r.choose("Delete column")
+        assert r.text() == "top\r\n\r\n| n |\r\n|---|\r\n| 10 |\r\n| 9 |\r\n|  |\r\n"
+        r.cmd('z')
+        assert r.text() == text
+        // Typing hides them, and so does a read-only vault.
+        r.click_cell(4, 1, 8.0)
+        assert r.a.s.handles(r.a.s.cur).len() == 3
+        r.type("z")
+        assert r.a.s.handles(r.a.s.cur).is_empty()
+        r.cmd('z')
+        r.a.s.set_read_only(true)
+        let (x, y) = r.cell_at(4, 1)
+        r.send(.Move { x, y })
+        assert r.a.s.handles(r.a.s.cur).is_empty()
+        r.right(x + 8.0, y)
+        assert r.menu().contains("(Insert row above)") && r.menu().contains("(Delete table)")
+        r.sh.close()
+    }
+}
+
+/// Clicks the handle of the row or the column of a cell, with the mouse coming from the cell.
+fn Rig.grip(mut r: Rig, n: u64, c: u64, row: bool) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let (x, y) = r.cell_at(n, c)
+    r.send(.Move { x: x + 4.0, y })
+    let page = r.page()
+    let d = r.a.s.cur
+    for h in r.a.s.handles(d) {
+        if h.on is .Block(_) || row != (h.on is .Row(_)) { continue }
+        r.click(page.x + r.a.s.text_x(r.a.s.focus) + h.at.x + h.at.w / 2.0, page.y + PAGE_TOP - r.a.s.docs[d].scroll + h.at.y + h.at.h / 2.0)
+        return
+    }
+    r.a.s.toast = "no handle"
+}
+
+test "the right button and the command palette change tables too" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(LOOSE)?
+        let (x, y) = r.cell_at(5, 1)
+        r.right(x + 8.0, y)
+        assert r.menu().starts_with("Paste, Paste as plain text, Select all, Insert row above") && r.where() == "5/1 gone"
+        r.choose("Insert row below")
+        assert r.text() == LOOSE.replace("| curta |\r\n", "| curta |\r\n|  |  |  |\r\n") && r.where().starts_with("6/")
+        r.cmd('z')
+        assert r.text() == LOOSE
+        r.cmd('p')
+        r.type("delete table")
+        r.key(.Enter, NONE)
+        assert r.text() == "antes\r\n\r\n\r\ndepois\r\n"
+        r.apply(.Run(.Table(.RowBelow)))
+        assert r.text() == "antes\r\n\r\n\r\ndepois\r\n" && r.a.s.toast == "Put the caret in a table first"
+        r.cmd('z')
+        assert r.text() == LOOSE
+        r.sh.close()
+    }
+}
+
+test "cells from a spreadsheet fill cells, or make a table outside one" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "oi\r\n\r\n| a | b |\r\n|---|---|\r\n| c | d |"
+        r.open_text(text)?
+        r.click_cell(4, 1, 8.0)
+        r.a.s.held_text = .Some("1\té|\r\n2\t\"x\ny\"\r\n")
+        r.cmd('v')
+        assert r.text() == "oi\r\n\r\n| a | b |  |\r\n|---|---| --- |\r\n| c | 1 | é\\| |\r\n|  | 2 | x y |" && r.is_grid(2, 6)
+        r.cmd('z')
+        assert r.text() == text
+        // Lines go one below the other, a single one in the text.
+        r.click_cell(2, 0, 8.0)
+        r.a.s.held_text = .Some("1\n2\n3\n")
+        r.cmd('v')
+        assert r.text() == "oi\r\n\r\n| 1 | b |\r\n|---|---|\r\n| 2 | d |\r\n| 3 |  |"
+        r.cmd('z')
+        r.a.s.held_text = .Some("\"um\"|dois\n")
+        r.caret(4, 3)
+        r.cmd('v')
+        assert r.text() == text.replace("| c |", "| c\"um\"\\|dois |")
+        r.cmd('z')
+        r.a.s.held_text = .Some("1\t2\n3\t4")
+        r.caret(4, 3)
+        r.paste_plain()
+        assert r.text() == text.replace("| c |", "| c1 2 3 4 |")
+        r.cmd('z')
+        // An address over a word links it.
+        r.a.s.held_text = .Some("https://a.b/c|d")
+        r.select(4, 2, 3)
+        r.cmd('v')
+        assert r.text() == text.replace("| c |", "| [c](https://a.b/c%7Cd) |")
+        r.cmd('z')
+        // Outside.
+        r.a.s.held_text = .Some("1\t2\n3\t4\n")
+        r.caret(0, 2)
+        r.cmd('v')
+        assert r.text() == text.replace("oi\r\n", "oi\r\n\r\n| 1 | 2 |\r\n| --- | --- |\r\n| 3 | 4 |\r\n") && r.where() == "4/1 4^"
+        r.cmd('z')
+        assert r.text() == text
+        r.a.s.held_text = .Some("1\t2")
+        r.caret(0, 2)
+        r.cmd('v')
+        assert r.text().starts_with("oi1\t2\r\n")
+        r.sh.close()
+    }
+}
+
+test "copied cells come back as they were" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "| a | x\\|y |\n|---|:-:|\n| **c** |  |\n\n"
+        r.open_text(text)?
+        r.click_cell(0, 0, 8.0)
+        r.key(.Right, SHIFT)
+        r.key(.Right, SHIFT)
+        r.key(.Down, SHIFT)
+        r.cmd('c')
+        assert r.clip() == "| a | x\\|y |\n| --- | :-: |\n| **c** |  |\n"
+        r.cmd('x')
+        assert r.text() == "|  |  |\n|---|:-:|\n|  |  |\n\n"
+        r.cmd('v')
+        assert r.text() == text
+        // The text of one cell is copied as it reads.
+        r.caret(0, 6)
+        r.key(.End, SHIFT)
+        r.cmd('c')
+        assert r.clip() == "x|y"
+        r.sh.close()
+    }
+}
+
+test "random keys and edits in a table never lose its shape, and undo brings back every byte" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(LOOSE)?
+        r.click_cell(4, 1, 10.0)
+        let seed: u64 = 0x2545F4914F6CDD1D
+        let bits = ["a", "|", "\\", "`", "ç", " ", "[[", "**", "👩‍👩‍👧", "/"]
+        let keys: [ui.KeyIn; 10] = [.Tab, .Left, .Right, .Up, .Down, .Backspace, .Delete, .Home, .End, .Enter]
+        for step in 0..1200u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let dice = seed >> 24
+            let n = (dice >> 8) % 1000
+            match dice % 8 {
+                0 | 1 | 2 => r.type(bits[n % bits.len()])
+                3 | 4 | 5 => r.key(keys[n % keys.len()], ui.Mods { shift: dice % 3 == 0, opt: dice % 7 == 0 })
+                6 => { let c = COMMANDS[n % COMMANDS.len()].cmd; if c is .Table(op) && !(op is .Delete) { r.apply(.Run(c)) } }
+                _ => { r.a.s.held_text = .Some("1\t|\n\\\t`"); if n % 3 == 0 { r.cmd('v') } }
+            }
+            if r.a.s.context is .Some(_) || r.a.s.complete is .Some(_) { r.key(.Escape, NONE) }
+            assert r.text().starts_with("antes\r\n") && r.text().ends_with("\r\ndepois\r\n")
+            if step % 40 == 0 || r.a.s.cell_spot() is .None { r.caret(2, 0) }
+            assert r.a.s.cell_spot() is .Some(_)
+        }
+        for _ in 0..1500 { r.apply(.Run(.Undo)) }
+        assert r.text() == LOOSE
+        r.sh.close()
+    }
+}
+
+test "a long, wide table fits a narrow pane, and all rows share its columns" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "|${" coluna |".repeat(12)}\n|${"---|".repeat(12)}"
+        for i in 0..900u64 { text.push("\n| $i |${" b |".repeat(11)}") }
+        r.open_text(text)?
+        let _ = r.a.s.split(false)
+        r.a.s.open_note("One.md", .None)
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        for n in [0u64, 850] {
+            r.caret(n, 5)
+            r.a.s.reveal(true)
+            r.frames(2)
+            let last = r.line(n).cells[11]
+            assert last.x + last.w <= r.a.s.docs[r.a.s.cur].layout.width + 0.5 && r.line(n).cells.len() == 12
+        }
+        assert r.line(850).cells[5].x == r.line(851).cells[5].x
+        // One edit far down changes that line only.
+        r.key(.End, NONE)
+        r.type("x")
+        assert r.text() == text.replace("\n| 848 |", "\n| 848x |")
+        r.sh.close()
+    }
+}

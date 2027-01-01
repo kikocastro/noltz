@@ -1,0 +1,177 @@
+namespace app
+
+// ---- Notes and tabs
+
+pub fn State.open_note(mut s: State, path: str, line: Option<u64>) needs { ui.WindowHost, std.sys.Fs } {
+    // A differently cased path on APFS may be an existing, dirty editor tab.
+    if s.vault.spelling(path) is .Some(real) && real != path { return s.open_note(real, line) }
+    s.panel = .None
+    s.complete = .None
+    if s.has_doc() { s.save_doc(s.cur, false) }
+    for i in 0..s.docs.len() {
+        if s.docs[i].path == path {
+            s.show(i)
+            if line is .Some(n) { s.jump(n) }
+            s.after_switch()
+            return
+        }
+    }
+    let got = (try s.vault.read(path)).ok()
+    let .Some(pair) = move got else { s.say("Could not open $path", true); return }
+    let (text, stamp) = move pair
+    s.append_tab(path, text, stamp)
+    s.show(s.docs.len() - 1)
+    if line is .Some(n) { s.jump(n) }
+    s.after_switch()
+}
+
+/// Append an already checked note without committing or switching the current tab.
+fn State.append_tab(mut s: State, path: str, text: str, stamp: core.vault.Stamp) needs { ui.WindowHost } {
+    let title = s.title_of(path)
+    let buf = core.buffer.Buffer.from_text(text)
+    let doc = Doc { id: s.fresh_id(), pane: s.focus, path: path.clone(), title, saved_rev: buf.rev, buf: move buf, seen: .Some(stamp) }
+    let _ = doc.layout.resize(s.text_w(s.focus), s.zoom)
+    let _ = doc.layout.set_font(s.font)
+    doc.layout.rebuild(doc.buf)
+    let kept = s.take_folds(path)
+    doc.props = kept.props
+    doc.layout.fold(!(kept.props ?? s.show_props))
+    doc.layout.chosen = kept.tables.clone()
+    doc.layout.restore_folds(doc.buf, kept.folds)
+    // Start in the text, below the properties.
+    let top = doc.layout.front_end
+    if top < doc.layout.lines.len() { doc.buf.set_caret(core.buffer.Pos { line: top, col: 0 }, false) }
+    s.docs.push(move doc)
+}
+
+fn State.title_of(s: State, path: str) -> str {
+    match s.vault.find(path) {
+        .Some(id) => s.vault.notes[id.to_u64()].title.clone()
+        .None => path.clone()
+    }
+}
+
+pub fn State.after_switch(mut s: State) {
+    s.home = false
+    s.drawer = false
+    s.complete = .None
+    s.slash = .None
+    s.drop_link()
+    s.composing = ""
+    s.field = .None
+    s.dragging = false
+    s.picked = .None
+    if s.panel is .Find { s.find_all() } else { s.found.clear() }
+    s.goal_x = .None
+    s.beside = .None
+    s.want_page = true
+    s.follow_note()
+    s.refresh_links()
+}
+
+/// Goes to the note in front in the tree, if it is not the one that was there.
+priv fn State.follow_note(mut s: State) {
+    let now = if s.has_doc() { "${s.docs[s.cur].id} ${s.docs[s.cur].path}" } else { "" }
+    if now == s.followed { return }
+    s.followed = move now
+    if s.follow && s.has_doc() { let path = s.docs[s.cur].path.clone(); s.show_path(path) }
+}
+
+/// Unfolds the folders above a note and scrolls the tree to it, unless it is outside the folder that the tree
+/// shows.
+pub fn State.show_path(mut s: State, path: str) {
+    if !path.starts_with(s.top) { return }
+    let bytes: [u8] = path
+    let grew = false
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' && i >= s.top.len() && s.open_folders.insert(path[..i + 1].clone()) { grew = true }
+    }
+    if grew { s.plant() }
+    let room = s.tree_room()
+    for i in 0..s.tree.len() {
+        if s.tree[i].path != path { continue }
+        let y = i.to_f32() * TREE_ROW_H
+        if y < s.tree_scroll || y + TREE_ROW_H > s.tree_scroll + room { s.tree_scroll = std.num.max(0.0, y - room / 2.0) }
+        break
+    }
+}
+
+/// How much of the tree is in sight, between the title bar and the buttons below.
+fn State.tree_room(s: State) -> f32 { std.num.max(TREE_ROW_H, s.win_h - 54.0 - s.tree_top()) - (if s.vault.skipped.is_empty() { 0.0 } else { TREE_ROW_H }) }
+
+pub fn State.scroll_tree(mut s: State, by: f32) {
+    s.tree_scroll = std.num.clamp(s.tree_scroll + by, 0.0, std.num.max(0.0, s.tree.len().to_f32() * TREE_ROW_H - s.tree_room()))
+}
+
+pub fn State.refresh_links(mut s: State) {
+    s.links.clear()
+    s.links_no += 1
+    if !s.has_doc() { return }
+    if s.vault.find(s.docs[s.cur].path) is .Some(id) { s.links = s.vault.backlinks(id) }
+    // Surface recently visited sources first, preserving line order within each source.
+    let recent = s.recent_sources()
+    if !recent.is_empty() {
+        s.links.sort_by { a, b =>
+            let x = source_rank(recent, a.note)
+            let y = source_rank(recent, b.note)
+            if x != y { x.cmp(y) } else if a.note == b.note { a.line.cmp(b.line) } else { a.note.cmp(b.note) }
+        }
+    }
+}
+
+fn State.recent_sources(s: State) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for r in s.places.recent {
+        if r.path != s.here() && s.vault.find(r.path) is .Some(id) { ids.push(id) }
+        if ids.len() == 3 { break }
+    }
+    ids
+}
+
+priv fn source_rank(recent: Vec<u32>, note: u32) -> u64 {
+    for k in 0..recent.len() { if recent[k] == note { return k } }
+    recent.len()
+}
+
+fn State.jump(mut s: State, line: u64) needs { ui.WindowHost } {
+    s.unfold_for(line)
+    s.docs[s.cur].buf.set_caret(core.buffer.Pos { line, col: 0 }, false)
+    s.reveal(true)
+}
+
+/// Shows the properties for now if `line` is one of them.
+fn State.unfold_for(mut s: State, line: u64) {
+    if line < s.docs[s.cur].layout.first_line() { s.docs[s.cur].peek = true }
+}
+
+/// Follows a link or picks a result: remembers where we were so Go back returns here.
+pub fn State.visit(mut s: State, path: str, line: Option<u64>) needs { ui.WindowHost, std.sys.Fs } {
+    if s.has_doc() {
+        let here = s.current_place()
+        if s.back.len() >= HISTORY_LIMIT { let _ = (try s.back.remove(0)).ok() }
+        s.back.push(move here)
+        s.forward.clear()
+    }
+    s.open_note(path, line)
+}
+
+fn State.travel(mut s: State, forward: bool) needs { ui.WindowHost, std.sys.Fs } {
+    let popped = if forward { try s.forward.pop() } else { try s.back.pop() }
+    while popped is .Ok(place) && place.research.is_none() && s.vault.find(place.path).is_none() {
+        popped = if forward { try s.forward.pop() } else { try s.back.pop() }
+    }
+    let .Ok(to) = move popped else { return s.say(if forward { "There is no note to go forward to" } else { "There is no note to go back to" }, false) }
+    if s.panel is .Search {
+        let here = Visit { path: "", line: 0, research: .Some(s.research()) }
+        if forward { s.back.push(move here) } else { s.forward.push(move here) }
+    } else if s.has_doc() {
+        let here = s.current_place()
+        if forward { s.back.push(move here) } else { s.forward.push(move here) }
+    }
+    if to.research is .Some(r) { return s.restore_research(r) }
+    s.open_note(to.path, .Some(to.line))
+    if s.has_doc() && s.docs[s.cur].path == to.path && to.anchor.is_some() {
+        s.docs[s.cur].back_at = to.anchor
+        s.docs[s.cur].aim = .None
+    }
+}

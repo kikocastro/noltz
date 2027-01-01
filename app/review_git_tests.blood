@@ -1,0 +1,281 @@
+namespace app
+
+priv fn review_fixture(program: str, root: str, path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(root)?
+    git(program, root, ["init", "-q", "-b", "main"])?
+    std.sys.write_text("$root/$path", "original\n")?
+    git(program, root, ["add", "--", path.clone()])?
+    git(program, root, ["commit", "-qm", "Opening"])?
+}
+
+test "Git review keeps HEAD, index, disk and unsaved origins separate and never runs clean filters or diff helpers" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let root = std.sys.Fs.resolve(t.path())?
+        let path = "-Notes\nAção\t [x].md"
+        review_fixture(at, root, path)?
+        std.sys.write_text("$root/$path", "staged\r\n")?
+        git(at, root, ["add", "--", path.clone()])?
+        std.sys.write_text("$root/$path", "working\n")?
+        std.sys.write_text("$root/.gitattributes", "*.md filter=sentinel diff=sentinel\n")?
+        for config in ["filter.sentinel.clean", "diff.sentinel.textconv", "diff.external", "core.fsmonitor"] {
+            git(at, root, ["config", config.clone(), "touch PROHIBITED; cat"])?
+        }
+        let store = "$root/.git"
+        let snapshot = review_stamp("$store/index")
+        let config = review_stamp("$store/config")
+        let note = review_stamp("$root/$path")
+        let assert .Some(g) = review_status(at, root, true)
+        assert g.files.len() == 2
+        for scope in ["working", "staged", "unstaged", "disk"] {
+            let list = review_list(.Some(at.clone()), ReviewQuery { root: root.clone(), path: "$root/$path", scope: scope.clone() })
+            assert list.notes.is_empty() && list.rows.len() == 1
+            let row = list.rows[0]
+            assert row.path == path && row.branch == "main" && review_current(row)
+            let pair = review_pair(.Some(at.clone()), row)
+            assert pair.error.is_empty()
+            let left = if scope == "unstaged" { "staged\r\n" } else if scope == "disk" { "" } else { "original\n" }
+            let right = if scope == "staged" { "staged\r\n" } else { "working\n" }
+            assert pair.before == left && pair.after == right
+        }
+        assert !(std.sys.Fs.exists("$root/PROHIBITED") ?? true)
+        assert snapshot == review_stamp("$store/index") && config == review_stamp("$store/config") && note == review_stamp("$root/$path")
+    }
+}
+
+test "Git review checks both worktrees, compares tips separately from forks, invalidates rewritten or removed sources" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let root = "$dir/Home"
+        let wt = "$dir/New work"
+        review_fixture(at, root, "Plan.md")?
+        git(at, root, ["worktree", "add", "-qb", "agent/plan", wt.clone()])?
+        std.sys.write_text("$root/Plan.md", "main\n")?
+        git(at, root, ["commit", "-qam", "Edited on main"])?
+        std.sys.write_text("$wt/Plan.md", "draft\n")?
+        git(at, wt, ["commit", "-qam", "Proposal"])?
+        std.sys.write_text("$wt/Plan.md", "unfinished\n")?
+        for scope in ["tips", "branch", "commit", "checkout", "worktrees"] {
+            let q = ReviewQuery {
+                root: if scope == "worktrees" { root.clone() } else { wt.clone() }, scope: scope.clone()
+                path: if scope == "checkout" { "$wt/Plan.md" } else { "" }
+                base: if scope == "checkout" { root.clone() } else { "main" }
+            }
+            let list = review_list(.Some(at.clone()), q)
+            assert list.notes.is_empty() && list.rows.len() == 1
+            let row = list.rows[0]
+            assert row.root == wt && row.path == "Plan.md"
+            let pair = review_pair(.Some(at.clone()), row)
+            let left = if scope == "tips" || scope == "checkout" { "main\n" } else { "original\n" }
+            let right = if scope == "checkout" || scope == "worktrees" { "unfinished\n" } else { "draft\n" }
+            assert pair.error.is_empty() && pair.before == left && pair.after == right
+        }
+        let q = ReviewQuery { root: wt.clone() }
+        let prev = review_list(.Some(at.clone()), q)
+        assert prev.rows.len() == 1 && review_current(prev.rows[0])
+        std.sys.write_text("$wt/Plan.md", "reconsider\n")?
+        assert !review_current(prev.rows[0]) && !review_pair(.Some(at.clone()), prev.rows[0]).error.is_empty()
+        let next = review_list(.Some(at.clone()), q)
+        assert next.rows[0].id == prev.rows[0].id && next.rows[0].version != prev.rows[0].version
+        git(at, wt, ["commit", "--amend", "-qam", "Updated"])?
+        assert !review_current(next.rows[0])
+        let latest = review_list(.Some(at.clone()), ReviewQuery { root: wt.clone(), scope: "commit" })
+        assert latest.rows.len() == 1
+        git(at, root, ["worktree", "remove", wt.clone()])?
+        assert !review_current(latest.rows[0])
+    }
+}
+
+test "Git review distinguishes repositories, unborn and detached branches, missing bases, renamed and deleted notes" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let root = std.sys.Fs.resolve(t.path())?
+        let nested = "$root/Child"
+        review_fixture(at, root, "Plan.md")?
+        std.sys.write_text("$root/Plan.md", "changed\n")?
+        git(at, root, ["init", "-q", "-b", "main", nested.clone()])?
+        std.sys.write_text("$nested/Plan.md", "changed\n")?
+        let list = review_list(.Some(at.clone()), ReviewQuery { root: root.clone(), dirs: ["Child"] })
+        assert list.notes.is_empty() && list.rows.len() == 2
+        assert list.rows[0].id != list.rows[1].id && list.rows[1].kind == "Untracked"
+        assert review_pair(.Some(at.clone()), list.rows[1]).after == "changed\n"
+        git(at, nested, ["add", "."])?
+        git(at, nested, ["commit", "-qm", "New"])?
+        git(at, nested, ["mv", "Plan.md", "Decision.md"])?
+        git(at, nested, ["commit", "-qm", "Move"])?
+        git(at, nested, ["rm", "-q", "Decision.md"])?
+        git(at, nested, ["commit", "-qm", "Remove"])?
+        git(at, nested, ["checkout", "--detach", "-q"])?
+        let q = ReviewQuery { root: root.clone(), path: "$nested/Decision.md", scope: "history" }
+        let log = review_list(.Some(at.clone()), q)
+        assert log.notes.is_empty() && log.rows.len() == 3 && log.rows[0].branch.len() == 8
+        assert log.rows[1].old == "Plan.md" && log.rows[1].path == "Decision.md" && log.rows[1].kind == "Renamed"
+        assert log.rows[2].path == "Plan.md" && log.rows[2].parent.is_empty()
+        let gone = review_pair(.Some(at.clone()), log.rows[0])
+        assert gone.before == "changed\n" && gone.after == ""
+        for base in ["missing", "--help", ":path", "evil\0"] {
+            let result = review_list(.Some(at.clone()), ReviewQuery { root: root.clone(), base: base.clone(), scope: "tips" })
+            assert result.rows.is_empty() && !result.notes.is_empty()
+        }
+        std.sys.write_text("$root/Binary.md", "null\0byte")?
+        let binary = review_list(.Some(at.clone()), ReviewQuery { root: root.clone(), path: "$root/Binary.md" })
+        assert binary.rows.len() == 1 && !review_pair(.Some(at.clone()), binary.rows[0]).error.is_empty()
+    }
+}
+
+test "Git review preserves the original and refuses to pretend a conflict has a single index version" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let root = std.sys.Fs.resolve(t.path())?
+        review_fixture(at, root, "Plan.md")?
+        let q = ReviewQuery { root: root.clone(), path: "$root/Plan.md" }
+        assert review_list(.Some(at.clone()), q).rows[0].kind == "Unchanged"
+        git(at, root, ["checkout", "-qb", "proposal"])?
+        std.sys.write_text(q.path, "left\n")?
+        git(at, root, ["commit", "-qam", "Proposed"])?
+        git(at, root, ["checkout", "-q", "main"])?
+        std.sys.write_text(q.path, "right\n")?
+        git(at, root, ["commit", "-qam", "Counterproposal"])?
+        let merged: Option<()> = try git(at, root, ["merge", "--no-edit", "proposal"])
+        assert merged.is_none()
+        for scope in ["working", "staged", "unstaged"] {
+            let list = review_list(.Some(at.clone()), ReviewQuery { scope: scope.clone(), ..q.clone() })
+            assert list.rows.len() == 1 && list.rows[0].kind == "Conflict"
+            let pair = review_pair(.Some(at.clone()), list.rows[0])
+            if scope == "working" { assert pair.before == "right\n" && pair.after.contains("<<<<<<<") }
+            else { assert !pair.error.is_empty() }
+        }
+    }
+}
+
+test "Git review separates same-path overlap inside a project from a nested namesake and reports local ancestry" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let root = "$dir/Home"
+        let wt = "$dir/Agent"
+        review_fixture(at, root, "Plan.md")?
+        review_fixture(at, "$root/Nested", "Plan.md")?
+        git(at, root, ["worktree", "add", "-qb", "agent", wt.clone()])?
+        for base in [root.clone(), wt.clone(), "$root/Nested"] { std.sys.write_text("$base/Plan.md", "Now\n")? }
+        let q = ReviewQuery { root: root.clone(), scope: "worktrees", dirs: ["Nested"] }
+        let list = review_list(.Some(at.clone()), q)
+        assert list.rows.len() == 3 && list.notes.len() == 1 && list.notes[0].contains("already in local main")
+        assert list.rows[0].subject.contains("2 checkouts") && list.rows[1].subject.contains("2 checkouts")
+        assert list.rows[2].subject.is_empty()
+        let synced = review_list(.Some(at.clone()), ReviewQuery { root: wt.clone(), scope: "branch", base: "main" })
+        assert synced.rows.is_empty() && synced.notes[0].contains("already in local main")
+    }
+}
+
+test "Git review refuses symlink escapes, oversized notes and non-UTF8 input" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let root = "$dir/Home"
+        review_fixture(at, root, "Plan.md")?
+        std.sys.write_text("$dir/Secret.md", "Never shown")?
+        std.sys.Fs.symlink("$dir/Secret.md", "$root/Link.md")?
+        std.sys.Fs.symlink(dir, "$root/Exit")?
+        std.sys.write_text("$root/Huge.md", std.text.repeat("a\n", 1_048_577))?
+        std.sys.Fs.write("$root/Invalid.md", [0xffu8, 0x62u8])?
+        for path in ["Link.md", "Huge.md", "Invalid.md"] {
+            let list = review_list(.Some(at.clone()), ReviewQuery { root: root.clone(), path: "$root/$path" })
+            assert list.rows.len() == 1
+            let pair = review_pair(.Some(at.clone()), list.rows[0])
+            assert !pair.error.is_empty() && pair.after.is_empty()
+        }
+        let escape = review_list(.Some(at.clone()), ReviewQuery { root: root.clone(), path: "$root/Exit/Secret.md", scope: "disk" })
+        assert escape.rows.is_empty()
+    }
+}
+
+test "Git review from a checkpoint includes new commits and dirty disk and refuses missing or rewritten ancestry" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let root = std.sys.Fs.resolve(t.path())?
+        review_fixture(at, root, "Plan.md")?
+        let head = review_list(.Some(at.clone()), ReviewQuery { root: root.clone(), scope: "commit" }).rows[0].head.clone()
+        let q = ReviewQuery { root: root.clone(), scope: "since", base: head.clone() }
+        assert review_list(.Some(at.clone()), q).rows.is_empty()
+        std.sys.write_text("$root/Plan.md", "revised\n")?
+        git(at, root, ["commit", "-qam", "Edit"])?
+        std.sys.write_text("$root/New.md", "new\n")?
+        let list = review_list(.Some(at.clone()), q)
+        assert list.notes.is_empty() && list.rows.len() == 2 && list.rows[0].kind == "Untracked"
+        let pair = review_pair(.Some(at.clone()), list.rows[1])
+        assert pair.before == "original\n" && pair.after == "revised\n" && list.rows[1].parent == head
+        let now = list.rows[1].head.clone()
+        git(at, root, ["commit", "--amend", "-qm", "Rewrite"])?
+        for base in [now, "0123456789012345678901234567890123456789", "HEAD"] {
+            let stale = review_list(.Some(at.clone()), ReviewQuery { base: base.clone(), ..q.clone() })
+            assert stale.rows.is_empty() && !stale.notes.is_empty() && stale.notes[0].contains("two revisions")
+        }
+    }
+}
+
+test "Git review reads an editor file without Git and compares subfolder vaults in linked checkouts" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let root = "$dir/Home"
+        let wt = "$dir/Agent"
+        std.sys.Fs.make_dir_all("$root/Notes")?
+        std.sys.write_text("$root/Notes/Plan.md", "plain\n")?
+        let q = ReviewQuery { root: "$root/Notes", path: "$root/Notes/Plan.md", scope: "disk" }
+        let plain = review_list(.None, q)
+        assert plain.rows.len() == 1 && review_pair(.None, plain.rows[0]).after == "plain\n"
+        assert review_current(plain.rows[0])
+        let assert .Some(at) = find_git()
+        review_fixture(at, root, "Notes/Plan.md")?
+        assert !review_current(plain.rows[0])
+        let tracked = review_list(.None, q)
+        assert tracked.rows.len() == 1 && review_pair(.None, tracked.rows[0]).after == "original\n"
+        git(at, root, ["worktree", "add", "-qb", "agent", wt.clone()])?
+        std.sys.write_text("$wt/Notes/Plan.md", "draft\n")?
+        let draft = ReviewQuery { root: "$wt/Notes", path: "$wt/Notes/Plan.md", scope: "checkout", base: "$root/Notes" }
+        let list = review_list(.Some(at.clone()), draft)
+        assert list.notes.is_empty() && list.rows.len() == 1
+        let pair = review_pair(.Some(at.clone()), list.rows[0])
+        assert pair.before == "original\n" && pair.after == "draft\n" && pair.error.is_empty()
+        std.sys.Fs.make_dir_all("$root/Other")?
+        let wrong = review_list(.Some(at.clone()), ReviewQuery { base: "$root/Other", ..draft.clone() })
+        assert wrong.rows.is_empty() && !wrong.notes.is_empty()
+    }
+}
+
+test "an unchanged symlink is not counted as a change, and a retargeted one is" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let root = std.sys.Fs.resolve(t.path())?
+        review_fixture(at, root, "Plan.md")?
+        std.sys.Fs.symlink("Plan.md", "$root/Link.md")?
+        std.sys.Fs.symlink("Nowhere", "$root/Dangling")?
+        git(at, root, ["add", "--", "Link.md", "Dangling"])?
+        git(at, root, ["commit", "-qm", "Links"])?
+        let assert .Some(clean) = review_status(at, root, true)
+        assert clean.files.is_empty()
+        std.sys.Fs.remove("$root/Link.md")?
+        std.sys.Fs.symlink("Other.md", "$root/Link.md")?
+        let assert .Some(moved) = review_status(at, root, true)
+        assert moved.files.len() == 1
+    }
+}

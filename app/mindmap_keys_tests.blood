@@ -1,0 +1,356 @@
+/// Mind maps, drawings and moving lines with keys alone, through real key events.
+namespace app
+
+priv const FLOW2: str = "top\n\n```mermaid\nflowchart LR\n  A[Olá] --> B[Ação]\n```\n\nend\n"
+
+/// The map in the whole window, opened by its shortcut with the caret in the block.
+fn Rig.widen(mut r: Rig) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.caret(3, 0)
+    r.key(.Enter, ui.Mods { cmd: true, shift: true })
+    r.frames(4)
+    assert r.a.s.panel is .Drawing && r.where_keys() == "viewer"
+}
+
+/// What has the mark, as part and name.
+fn Rig.mark(r: Rig) -> str {
+    let v = r.a.s.maps[0]
+    if r.w.focused() == r.a.s.name_id(v.id, 1) { return if v.keys.seek { "search" } else { "name" } }
+    if r.where_keys() != "viewer" { return "lost" }
+    if !v.keys.on { return "none" }
+    match v.keys.part {
+        .Cards => if v.graph.find(v.chosen) is .Some(i) { "card ${v.graph.nodes[i].title}" } else { "cards" }
+        .Panel => {
+            let items = v.rail_items(r.a.s.vault.read_only)
+            if v.lit_item(items) is .Some(k) && items[k].what is .Do { text, .. } { "panel $text" } else { "panel" }
+        }
+        .Links => {
+            let .Some(i) = v.graph.find(v.chosen) else { return "links" }
+            let rows = link_rows(v, i)
+            let .Some(k) = v.lit_link(rows) else { return "links" }
+            if k == 0 { "links open" } else if k == 1 { "links focus" } else { "links ${rows[k - 2].text}" }
+        }
+    }
+}
+
+/// Presses `key` and says what has the mark then.
+fn Rig.go_key(mut r: Rig, key: ui.KeyIn) -> str needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } { r.plain(key); r.frames(1); r.mark() }
+
+/// Presses ↓ in the panel until `text` is marked.
+fn Rig.down_to(mut r: Rig, text: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    for _ in 0..60u64 { if r.mark() == "panel $text" { return }; r.plain(.Down) }
+    assert r.mark() == "panel $text"
+}
+
+/// Whether the chosen card is wholly in sight, clear of the panel.
+priv fn Rig.card_shows(r: Rig) -> bool {
+    let v = r.a.s.maps[0]
+    let .Some(i) = v.graph.find(v.chosen) else { return false }
+    let (c, q) = (v.cams[1], v.placed.spots[i])
+    let (x, y) = (c.x + q.x.to_f32() * c.k, c.y + q.y.to_f32() * c.k)
+    x >= v.rail_w(1) && y >= 0.0 && x + q.w.to_f32() * c.k <= c.w && y + q.h.to_f32() * c.k <= c.h
+}
+
+test "arrows go from card to card, Enter opens one and Escape goes back a step at a time" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        r.widen()
+        assert r.mark() == "none"
+        assert r.go_key(.Down) == "card Grow"
+        assert r.go_key(.Down) == "card Rest" && r.go_key(.Down) == "card Grow" && r.go_key(.Up) == "card Rest"
+        // To a card it is linked to, then along that column.
+        assert r.go_key(.Right) == "card Sleep"
+        assert r.go_key(.Home) == "card Água" && r.go_key(.End) == "card Sleep" && r.go_key(.PageUp) == "card Água"
+        assert r.go_key(.Right) == "card Água" && r.go_key(.Left) == "card Grow"
+        // Space closes the branch, and → opens it before it goes in.
+        assert r.go_key(.Space) == "card Grow" && r.cards() == "Grow Rest Sleep"
+        assert r.go_key(.Right) == "card Grow" && r.cards() == "Grow Rest Água Run Sleep"
+        assert r.go_key(.Right) == "card Água" && r.card_shows()
+        // One step: the card. The arrows go on from there.
+        r.plain(.Escape)
+        assert r.a.s.panel is .Drawing && r.chosen() == "" && r.go_key(.Down) == "card Água"
+        r.plain(.Escape)
+        r.plain(.Escape)
+        assert r.a.s.panel is .None && r.where_keys() == "page" && r.head() == core.buffer.Pos { line: 3, col: 0 } && r.text() == PLAN
+        r.key(.Enter, ui.Mods { cmd: true, shift: true })
+        r.frames(3)
+        r.plain(.Down)
+        r.plain(.Enter)
+        r.frames(2)
+        assert r.a.s.panel is .None && r.a.s.docs[r.a.s.cur].path == "plan/goals/Grow.md" && r.where_keys() == "page"
+        r.sh.close()
+    }
+}
+
+test "typing searches the cards, and Enter goes to the first one found" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        r.widen()
+        // Hides the panel.
+        r.cmd('\\')
+        assert !r.a.s.maps[0].has_rail(1)
+        r.type("r")
+        r.frames(2)
+        // The panel was closed. It opens for the search and takes the rest of the word.
+        assert r.mark() == "search" && r.a.s.maps[0].has_rail(1)
+        r.type("un")
+        assert r.a.s.maps[0].find == "run"
+        assert r.go_key(.Enter) == "card Run"
+        // Only what was found.
+        assert r.go_key(.Down) == "card Run"
+        r.plain(.Escape)
+        assert r.mark() == "cards" && r.a.s.maps[0].find == "run"
+        r.plain(.Escape)
+        assert r.a.s.maps[0].find == "" && !r.a.s.maps[0].has_rail(1) && r.a.s.panel is .Drawing
+        r.type("zz")
+        r.frames(2)
+        r.plain(.Enter)
+        assert r.a.s.toast.contains("No card has") && r.mark() == "search"
+        assert r.go_key(.Escape) == "search" && r.a.s.maps[0].find == ""
+        assert r.go_key(.Escape) == "cards" && !r.a.s.maps[0].has_rail(1)
+        r.plain(.Escape)
+        assert r.a.s.panel is .None && r.text() == PLAN
+        r.sh.close()
+    }
+}
+
+test "the panel and its filters work with keys, and Escape gives the map back" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        r.widen()
+        r.cmd('\\')
+        assert !r.a.s.maps[0].has_rail(1)
+        r.plain(.Down)
+        r.plain(.Tab)
+        r.frames(2)
+        assert r.mark().starts_with("panel ") && r.a.s.maps[0].has_rail(1)
+        r.down_to("home")
+        assert r.go_key(.Enter) == "panel home" && r.a.s.maps[0].picks.len() == 1
+        assert r.go_key(.Right) == "panel sport" && r.go_key(.Left) == "panel home"
+        assert r.go_key(.Space) == "panel home" && r.a.s.maps[0].picks.is_empty()
+        // ↑ from the top goes to the search, and ↓ comes back.
+        assert r.go_key(.Home).starts_with("panel ") && r.go_key(.Up) == "search"
+        assert r.go_key(.Down).starts_with("panel ")
+        assert r.go_key(.Escape) == "card Grow" && !r.a.s.maps[0].has_rail(1)
+        // ⌘\\ keeps it open.
+        r.cmd('\\')
+        r.frames(2)
+        assert r.mark().starts_with("panel ") && r.go_key(.Escape) == "card Grow" && r.a.s.maps[0].has_rail(1)
+        r.cmd('\\')
+        assert !r.a.s.maps[0].has_rail(1) && r.mark() == "card Grow" && r.text() == PLAN
+        r.sh.close()
+    }
+}
+
+test "the links of a card work with keys" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        r.widen()
+        r.plain(.Down)
+        r.key(.Tab, SHIFT)
+        assert r.mark() == "links open"
+        assert r.go_key(.Down) == "links focus" && r.go_key(.Enter) == "links focus" && r.a.s.maps[0].focus == "plan/goals/Grow.md"
+        assert r.go_key(.Enter) == "links focus" && r.a.s.maps[0].focus == ""
+        // Headings are passed over.
+        assert r.go_key(.Down).starts_with("links ")
+        for _ in 0..12u64 { if r.mark().contains("Run") { break }; r.plain(.Down) }
+        assert r.mark().contains("Run") && r.go_key(.Enter) == "card Run"
+        assert r.go_key(.Tab).starts_with("panel ") && r.go_key(.Tab) == "links open" && r.go_key(.Tab) == "card Run"
+        r.key(.Tab, SHIFT)
+        assert r.go_key(.Escape) == "card Run"
+        r.key(.Tab, SHIFT)
+        r.plain(.Enter)
+        r.frames(2)
+        assert r.a.s.panel is .None && r.a.s.docs[r.a.s.cur].path == "plan/tasks/Run.md"
+        r.sh.close()
+    }
+}
+
+test "a view of the map is named and saved with keys" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        r.widen()
+        r.plain(.Tab)
+        r.frames(2)
+        r.down_to("home")
+        r.plain(.Enter)
+        for _ in 0..60u64 { if r.mark().lower().contains("save") { break }; r.plain(.Down) }
+        assert r.mark().lower().contains("save")
+        r.plain(.Enter)
+        r.frames(2)
+        assert r.mark() == "name"
+        r.type("Casa")
+        assert r.a.s.maps[0].naming is .Some(_)
+        // Escape only drops the name.
+        assert r.go_key(.Escape).starts_with("panel") && r.a.s.maps[0].naming is .None && r.a.s.panel is .Drawing && r.text() == PLAN
+        for _ in 0..60u64 { if r.mark().lower().contains("save") { break }; r.plain(.Down) }
+        r.plain(.Enter)
+        r.frames(2)
+        r.type("Casa")
+        r.plain(.Enter)
+        r.frames(2)
+        assert r.text().contains("Casa") && r.where_keys() == "viewer" && r.a.s.panel is .Drawing
+        r.sh.close()
+    }
+}
+
+test "zoom, the whole map and the menu have keys" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        r.widen()
+        r.plain(.Down)
+        let k = r.a.s.maps[0].cams[1].k
+        r.cmd('=')
+        assert r.a.s.maps[0].cams[1].k > k && r.card_shows()
+        r.cmd('-')
+        r.cmd('-')
+        assert r.a.s.maps[0].cams[1].k < k
+        r.cmd('0')
+        r.frames(2)
+        assert (r.a.s.maps[0].cams[1].k - k).abs() < 0.001
+        r.key(.Enter, ui.Mods { cmd: true, opt: true })
+        r.frames(1)
+        assert r.menu().starts_with("Open, Open in split, Focus") && r.where_keys() == "menu"
+        r.plain(.Escape)
+        assert r.mark() == "card Grow"
+        r.plain(.Escape)
+        r.key(.Enter, ui.Mods { cmd: true, opt: true })
+        r.frames(1)
+        assert r.menu() == "Fit, Reset, Copy as image, Edit source"
+        r.plain(.Escape)
+        assert r.a.s.panel is .Drawing && r.where_keys() == "viewer"
+        r.sh.close()
+    }
+}
+
+test "a chart and a board work with the same keys, and the mouse takes the marks away" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.timed(t.path())?
+        r.caret(3, 0)
+        r.key(.Enter, ui.Mods { cmd: true, shift: true })
+        r.frames(4)
+        r.apply(.Map { id: r.a.s.maps[0].id, cam: 1, act: .Mode(.Gantt) })
+        r.frames(2)
+        assert r.cards() == "Rest Sleep Grow Água Run"
+        assert r.go_key(.Down) == "card Rest" && r.go_key(.Down) == "card Sleep"
+        // ← goes to the parent, then closes it; → opens it, then goes in.
+        assert r.go_key(.Left) == "card Rest" && r.go_key(.Left) == "card Rest" && r.cards() == "Rest Grow Água Run"
+        assert r.go_key(.Right) == "card Rest" && r.cards() == "Rest Sleep Grow Água Run" && r.go_key(.Right) == "card Sleep"
+        r.apply(.Map { id: r.a.s.maps[0].id, cam: 1, act: .Mode(.Kanban) })
+        r.frames(2)
+        assert r.mark() == "none"
+        r.plain(.Home)
+        let first = r.mark()
+        assert first.starts_with("card ") && r.go_key(.Right) != first && r.mark().starts_with("card ") && r.go_key(.Left).starts_with("card ")
+        r.sh.close()
+    }
+}
+
+test "the larger view of a diagram copies, and goes to the source, with keys" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(FLOW2)?
+        let before = all_files(r.dir)?
+        for at in [2u64, 4] {
+            // Also with the caret in its source, where the fence is not.
+            r.caret(at, 0)
+            r.key(.Enter, ui.Mods { cmd: true, shift: true })
+            r.frames(2)
+            assert r.a.s.panel is .Drawing && r.where_keys() == "viewer"
+            r.a.s.held_text = .Some("")
+            r.key(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true })
+            assert r.a.s.toast == "Copied as SVG"
+            assert r.clip().starts_with("<svg") && r.clip().contains("Ação") && r.a.s.panel is .Drawing
+            r.a.s.held_text = .Some("")
+            r.plain(.Tab)
+            r.plain(.Tab)
+            assert r.a.s.viewer is .Some(v) && v.mark == .Some(1)
+            r.plain(.Enter)
+            assert r.clip().starts_with("<svg") && r.a.s.panel is .Drawing
+            r.key(.Tab, SHIFT)
+            r.key(.Tab, SHIFT)
+            assert r.a.s.viewer is .Some(w) && w.mark == .Some(3)
+            r.plain(.Space)
+            assert r.a.s.panel is .None && r.where_keys() == "page" && r.head().line == at
+        }
+        r.key(.Enter, ui.Mods { cmd: true, shift: true })
+        r.frames(2)
+        r.plain(.Enter)
+        assert r.a.s.panel is .None && r.head().line == 3 && r.where_keys() == "page"
+        assert r.text() == FLOW2 && all_files(r.dir)? == before
+        r.sh.close()
+    }
+}
+
+test "the source button of a diagram has a name, and keys that do the same" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(FLOW2)?
+        r.caret(0, 0)
+        r.frames(2)
+        let b = r.w.rect_of(r.a.s.page_id().child("pen").index(2).child("b")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert b.w > 0.0
+        r.rest(b.x + b.w / 2.0, b.y + b.h / 2.0)
+        assert r.a.s.tip is .Some(q) && q.name == "Edit source"
+        r.click(b.x + b.w / 2.0, b.y + b.h / 2.0)
+        assert r.head().line == 3 && r.block(2).starts_with("sss")
+        // ↓ goes in from the line above.
+        r.caret(1, 0)
+        assert r.block(2).starts_with("D")
+        r.plain(.Down)
+        assert r.block(2).starts_with("sss") && r.head().line >= 2 && r.head().line < 6
+        r.sh.close()
+    }
+}
+
+test "lines and table rows slide when they move" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("um\ndois\ntrês\n\n\n| a |\n|---|\n| 1 |\n| 2 |\n")?
+        r.w.prefer(.Full)
+        let i = r.a.s.cur
+        let y = r.layout().tops[3]
+        r.caret(1, 0)
+        r.key(.Down, ui.Mods { opt: true })
+        assert r.text().starts_with("um\ntrês\ndois\n") && r.a.s.slide is .Some(q) && q.strips.len() == 4
+        r.frames(60)
+        r.key(.Up, ui.Mods { opt: true })
+        assert r.text().starts_with("um\ndois\ntrês\n") && r.a.s.slide is .Some(_) && r.layout().tops[3] == y
+        r.frames(60)
+        assert r.a.s.slide is .None
+        r.caret(7, 2)
+        r.key(.Down, ui.Mods { opt: true })
+        assert r.text().ends_with("|---|\n| 2 |\n| 1 |\n") && r.a.s.slide is .Some(_)
+        r.frames(60)
+        // Reduce Motion.
+        r.a.s.still = true
+        r.caret(1, 0)
+        r.key(.Down, ui.Mods { opt: true })
+        assert r.text().starts_with("um\ntrês\n") && r.a.s.slide is .None
+        // Nothing to pass.
+        r.a.s.still = false
+        r.caret(0, 0)
+        r.key(.Up, ui.Mods { opt: true })
+        assert r.a.s.slide is .None && r.a.s.cur == i
+        r.sh.close()
+    }
+}

@@ -1,0 +1,112 @@
+namespace app
+
+test "recovery keeps unsaved notes and capture outside the vault until resolved" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = "${t.path()}/private"
+        let r = Rig.open("${t.path()}/notes")?
+        let before = Recovery { dir: dir.clone() }
+        before.activate(mut r.a.s)
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.type("mine ")
+        r.apply(.Capture(.Open))
+        r.apply(.Capture(.Text("a thought\nwith \"quotes\"")))
+        before.record(mut r.a.s)
+        assert before.exists && std.sys.Fs.lstat(before.file)?.mode & 0o777 == 0o600
+        assert r.file("Two.md") == "Second note\n"
+        std.sys.Fs.rename("${r.dir}/Two.md", "${r.dir}/Moved.md")?
+        let after = Recovery { dir: dir.clone() }
+        r.a.s = State.new(core.vault.Vault.open(r.dir)?)
+        after.activate(mut r.a.s)
+        assert r.a.s.docs.len() == 1 && r.a.s.docs[0].dirty() && r.a.s.docs[0].conflict
+        assert r.text() == "mine Second note\n"
+        assert r.a.s.capture is .Some(c) && c.text == "a thought\nwith \"quotes\""
+        r.a.s.save_doc(0, false)
+        assert !(std.sys.Fs.exists("${r.dir}/Two.md")?)
+        r.a.s.keep_both()
+        assert r.file("Two (my copy).md") == "mine Second note\n"
+        after.record(mut r.a.s)
+        assert std.sys.Fs.exists(before.file)?
+        r.apply(.Capture(.Close))
+        assert r.a.s.capture is .Some(_)
+        r.apply(.Capture(.Close))
+        after.record(mut r.a.s)
+        assert !(std.sys.Fs.exists(before.file)?) && r.file("Moved.md") == "Second note\n"
+        r.sh.close()
+    }
+}
+
+test "recovery handles the interval between a successful save and clearing the checkpoint" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = "${t.path()}/private"
+        let r = Rig.open("${t.path()}/notes")?
+        let before = Recovery { dir: dir.clone() }
+        before.activate(mut r.a.s)
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.type("mine ")
+        before.record(mut r.a.s)
+        r.a.s.save_doc(0, false)
+        assert std.sys.Fs.exists(before.file)?
+        let after = Recovery { dir: dir.clone() }
+        r.a.s = State.new(core.vault.Vault.open(r.dir)?)
+        after.activate(mut r.a.s)
+        assert r.a.s.docs.is_empty() && !(std.sys.Fs.exists(before.file)?)
+        assert r.file("Two.md") == "mine Second note\n"
+        r.sh.close()
+    }
+}
+
+test "recovery preserves an unknown record without opening an injected path" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = "${t.path()}/private"
+        let r = Rig.open("${t.path()}/notes")?
+        let before = Recovery { dir: dir.clone() }
+        before.activate(mut r.a.s)
+        private_dir(dir)?
+        let fields: Vec<str> = ["noltz/1", r.dir.clone(), "", "One.md", "valid", "../outside.md", "malformed"]
+        let damaged = std.json.encode(fields)
+        write_private(before.file, damaged)?
+        let after = Recovery { dir: dir.clone() }
+        after.activate(mut r.a.s)
+        assert after.blocked && r.a.s.docs.is_empty()
+        r.apply(.Capture(.Open))
+        r.apply(.Capture(.Text("still here")))
+        after.record(mut r.a.s)
+        assert std.sys.Fs.read_text(after.file)? == damaged
+        r.sh.close()
+    }
+}
+
+test "recovery captures a property draft without editing a read-only vault" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = "${t.path()}/private"
+        let r = Rig.open("${t.path()}/notes")?
+        let before = Recovery { dir: dir.clone() }
+        before.activate(mut r.a.s)
+        r.props("---\ndue: 2026-12-31\n---\nx\n")?
+        r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, opt: true })
+        r.cmd('a')
+        r.type("soon")
+        before.record(mut r.a.s)
+        assert before.exists && r.at_field() == "due/0" && r.file("P.md").contains("2026-12-31")
+        let after = Recovery { dir: dir.clone() }
+        r.a.s = State.new(core.vault.Vault.open(r.dir)?)
+        r.a.s.set_read_only(true)
+        after.activate(mut r.a.s)
+        assert r.text().contains("due: soon") && r.a.s.docs[0].conflict
+        r.a.s.keep_both()
+        assert r.a.s.docs[0].dirty() && !(std.sys.Fs.exists("${r.dir}/P (my copy).md")?)
+        after.record(mut r.a.s)
+        assert std.sys.Fs.exists(before.file)? && r.file("P.md").contains("2026-12-31")
+        r.sh.close()
+    }
+}

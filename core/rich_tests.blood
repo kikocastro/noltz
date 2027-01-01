@@ -1,0 +1,292 @@
+namespace core.rich
+
+/// The text part of a line on its own.
+priv fn rich(line: str) -> Area {
+    let carry: core.md.Carry = .Body
+    let k = core.md.scan_line(line, mut carry)
+    area(line, k)
+}
+
+priv fn put_as(marked: str, want: u8) -> str {
+    let (line, col) = at(marked)
+    let i = read(line, rich(line)).index(col)
+    with(replace(line, rich(line), i, i, col, "x", .Some(want)))
+}
+
+priv fn cut(line: str, i: u64) -> str { "${left_of(line, rich(line), i)}|${right_of(line, rich(line), i)}" }
+
+/// `marked` without the first `|`, and where that was.
+priv fn at(marked: str) -> (str, u64) {
+    let col = marked.find("|") ?? marked.len()
+    ("${marked[..col]}${if col < marked.len() { marked[col + 1..] } else { "" }}", col)
+}
+
+priv fn with(o: Out) -> str { "${o.line[..o.col]}|${o.line[o.col..]}" }
+
+/// Types `text` where `|` is; then the same with `|` there again.
+priv fn typed(marked: str, text: str) -> str {
+    let (line, col) = at(marked)
+    let a = rich(line)
+    let i = read(line, a).index(col)
+    with(replace(line, a, i, i, col, text, .None))
+}
+
+/// Deletes `n` characters before `|`.
+priv fn erased(marked: str, n: u64) -> str {
+    let (line, col) = at(marked)
+    let a = rich(line)
+    let i = read(line, a).index(col)
+    with(replace(line, a, i - n, i, col, "", .None))
+}
+
+/// `line` with the part that shows as `part` in the style of `mark`, or without it.
+priv fn painted(line: str, part: str, mark: str, on: bool) -> str {
+    let a = rich(line)
+    let f = read(line, a)
+    let from = f.seen.find(part) ?? 0
+    paint(line, a, f.index_seen(from), f.index_seen(from + part.len()), style_of(mark), on)
+}
+
+test "what shows, and where the caret rests" {
+    let line = "# a **b** [[c]]"
+    let f = read(line, rich(line))
+    assert f.seen == "a b c" && f.stops.len() == 6
+    assert f.stops[0].rest == 2 && f.stops[2] == (Stop { lo: 4, hi: 6, rest: 4, at: 2 }) && f.stops[3] == (Stop { lo: 7, hi: 9, rest: 7, at: 3 })
+    // Outside the link that ends the line.
+    assert f.stops[5] == (Stop { lo: 13, hi: 15, rest: 15, at: 5 })
+    assert f.look(7) == BOLD && f.look(9) == 0
+    // At the start of a line, the style of what comes next.
+    let g = read("***a***", rich("x***a***"))
+    assert g.seen.len() > 0
+    let h = read("**a**", rich("**a**"))
+    assert h.stops[0].rest == 2 && h.look(2) == BOLD
+    assert !h.holds("**a**", 1) && h.holds("**a**", 0) && h.holds("**a**", 5)
+    let code = read("**a**", Area { how: .Plain, from: 0, to: 5 })
+    assert code.seen == "**a**" && code.stops.len() == 6
+    assert read("", rich("")).stops.len() == 1
+    let image = read("a ![x](y.png) b", rich("a ![x](y.png) b"))
+    assert image.seen == "a \u{FFFC} b" && image.stops.len() == 6
+    let cell = r"| `a\|b` | c |"
+    let c = read(cell, Area { how: .Cell, from: 2, to: 8 })
+    assert c.seen == "a|b" && c.stops.len() == 4
+}
+
+test "typing goes on in the style before the caret" {
+    assert typed("a **b|** c", "x") == "a **bx|** c" && typed("a **b**| c", "x") == "a **b**x| c"
+    assert typed("**b|**", " ") == "**b** |" && typed("[[a]]|", "x") == "[[a]]x|"
+    assert typed("a| b", "é") == "aé| b" && typed("|", "x") == "x|"
+    // Marks go in as they are.
+    assert typed("**bold*|", "*") == "**bold**|" && typed("a|", "*") == "a*|" && typed("|", "#") == "#|"
+    assert typed("> [!note]|", "x") == "> [!note] x|"
+}
+
+test "a blank at the end of bold text does not lose the style" {
+    let (line, col) = at("**b|**")
+    let a = rich(line)
+    let o = replace(line, a, 1, 1, col, " ", .None)
+    assert o == (Out { line: "**b** ", col: 6, look: .Some(BOLD) })
+    let p = replace(o.line, rich(o.line), 2, 2, o.col, "c", o.look)
+    assert with(p) == "**b c|**" && p.look is .None
+}
+
+test "a style that is switched on or off is for what is typed next" {
+    assert put_as("a |", BOLD) == "a **x|**" && put_as("a|b", BOLD) == "a**x|**b" && put_as("a |", BOLD | ITALIC) == "a ***x|***"
+    assert put_as("**a|b**", 0) == "**a**x|**b**" && put_as("**a|**", 0) == "**a**x|"
+    assert put_as("a|", CODE) == "a`x|`" && put_as("**a|**", BOLD | ITALIC) == "**a*x|***"
+}
+
+test "deleting" {
+    assert erased("a **b|** c", 1) == "a | c" && erased("a **bc|** d", 1) == "a **b|** d"
+    assert erased("**a** b|", 2) == "**a|**" && erased("a ***b|***", 1) == "a |"
+    assert erased("**a b|**", 1) == "**a** |" && erased("[x|](u)", 1) == "|"
+    // Two pieces that now touch are one.
+    assert erased("**a** |**b**", 1) == "**a|b**"
+    assert erased(r"a\*|b", 1) == "a|b" && erased("a ![x](y)|", 1) == "a |"
+}
+
+test "styles for a part of a line" {
+    assert painted("a b c", "b", "**", true) == "a **b** c" && painted("a **b** c", "b", "**", false) == "a b c"
+    assert painted("**a b c**", "b", "**", false) == "**a** b **c**"
+    assert painted("a *b* c", "a b c", "**", true) == "**a *b* c**"
+    assert painted("a **b c** d", "a b", "**", true) == "**a b c** d"
+    assert painted("a [b](u) c", "a b c", "==", true) == "==a [b](u) c==" && painted("a [bc](u)", "c", "**", true) == "a [b**c**](u)"
+    assert painted("a b ", "b ", "**", true) == "a **b** " && painted("a b", "b", "`", true) == "a `b`"
+    assert painted("`a*b*`", "a*b*", "`", false) == r"a\*b\*"
+}
+
+test "splitting, joining and copying keep both marks" {
+    let line = "a **bc** [de](u)"
+    let a = rich(line)
+    assert cut(line, 3) == "a **b**|**c** [de](u)" && cut(line, 2) == "a |**bc** [de](u)" && cut(line, 4) == "a **bc**| [de](u)"
+    assert cut("# a", 0) == "# |a" && cut("a", 1) == "a|"
+    assert copy(line, a, 3, 6) == "**c** [d](u)" && copy(line, a, 0, 7) == line && copy("[[abc]]", rich("[[abc]]"), 1, 2) == "b"
+    let o = join("# **a**", rich("# **a**"), 1, "", "- **b** c", rich("- **b** c"), 0)
+    assert with(o) == "# **a|b** c"
+}
+
+test "a box that is typed is a task" {
+    assert boxed("[] ", 3) == .Some(("- [ ] ", 6)) && boxed("[x] a", 4) == .Some(("- [x] a", 6))
+    assert boxed("- [] a", 5) == .Some(("- [ ] a", 6)) && boxed("  [] ", 5) == .Some(("  - [ ] ", 8))
+    assert boxed("a [] ", 5) is .None && boxed("[a] ", 4) is .None && boxed("# [] ", 5) is .None
+}
+
+/// `s` without what can be a mark.
+priv fn letters(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    [c for c in b if !is_mark(c)]
+}
+
+/// Marks of two styles that end next to a letter. Markdown does not read the outer ones there.
+priv fn touches(line: str) -> bool {
+    for m in ["****", "*=", "=*", "*~", "~*", "*`", "`*", "=~", "~=", "=`", "`=", "~`", "`~", ")*", "*[", ")=", "=[", "]*", "]="] { if line.contains(m) { return true } }
+    false
+}
+
+const PARTS: [str; 30] = [
+    "a", "b ", " ", "c", "de", "\u{E9}", "e\u{301}", "\u{1F44D}\u{1F3FD}", "*", "**", "***", "_", "__", "~~", "==", "`", "``", "$",
+    "[", "]", "(u)", "[[N]]", "[[N|m]]", "[a](b)", "![x](y)", "\\", "#t", "**b**", "*i*", "\u{301}",
+]
+
+priv fn random_line(mut t: std.Tape) -> str {
+    let out = ""
+    let heads: [str; 6] = ["", "", "- ", "# ", "> ", "- [ ] "]
+    out.push(heads[t.pick(6)])
+    for _ in 0..t.pick(9) { out.push(PARTS[t.pick(30)]) }
+    out
+}
+
+test "every place is one that can be seen, once" (seed: u64, mut t: std.Tape) {
+    for _ in 0..60 {
+        let line = random_line(mut t)
+        let a = rich(line)
+        if !(a.how is .Rich) { continue }
+        let f = read(line, a)
+        // What `core.md` shows is what is seen.
+        let spans: Vec<core.md.Span> = []
+        core.md.spans(line, a.from.to_u32(), mut spans)
+        let seen = ""
+        let image = false
+        for s in spans { if s.kind is .Image { image = true }; if !(s.kind is .Syntax) { seen.push(line[s.start.to_u64()..s.end.to_u64()]) } }
+        if !image { assert "$line ~ ${f.seen}" == "$line ~ $seen" }
+        let last: u64 = 0
+        for i in 0..f.stops.len() {
+            let s = f.stops[i]
+            assert s.lo >= last && s.hi >= s.lo && s.rest >= s.lo && s.rest <= s.hi && line.is_char_boundary(s.rest)
+            assert i == 0 || (s.at > f.stops[i - 1].at && s.lo > f.stops[i - 1].hi)
+            assert f.holds(line, s.rest) && f.index(s.rest) == i && f.index_seen(s.at) == i
+            last = s.hi
+        }
+        assert f.stops[f.last()].at == f.seen.len()
+    }
+}
+
+test "random typing and deleting change what shows as asked and nothing else" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let line = random_line(mut t)
+        let a = rich(line)
+        if !(a.how is .Rich) { continue }
+        let f = read(line, a)
+        let i = t.pick(f.stops.len())
+        let j = std.num.min(i + t.pick(4), f.last())
+        let text = ["", "x", "\u{E9}y"][t.pick(3)].clone()
+        if i == j && text.is_empty() { continue }
+        let o = replace(line, a, i, j, f.stops[i].rest, text, .None)
+        assert o.col <= o.line.len() && o.line.is_char_boundary(o.col)
+        // The marker of the line stays as it is.
+        assert o.line.starts_with(line[..a.from])
+        let b = rich(o.line)
+        if b.from != a.from { continue }
+        let g = read(o.line, b)
+        let want = "${f.seen[..f.stops[i].at]}$text${f.seen[f.stops[j].at..]}"
+        // Or what was no mark is one now, or the other way round: a style can't start or end everywhere.
+        if letters(g.seen) == letters(want) { continue }
+        assert "${line} ~ ${i} ~ ${j} ~ ${text} ~ ${o.line} ~ ${g.seen}" == "${line} ~ ${i} ~ ${j} ~ ${text} ~ ${o.line} ~ ${want}"
+        assert g.stops[g.index(o.col)].at <= f.stops[i].at + text.len()
+    }
+}
+
+/// Styled text the way people write it: with blanks around it.
+priv fn tidy_line(mut t: std.Tape) -> str {
+    let words: [str; 12] = ["one", "**two**", "*thr\u{E9}e*", "**a *b* c**", "~~four~~", "==five six==", "`co de`", "[li nk](u)", "***seven***", "\u{1F44D}", "[[N]]", "**`x`**"]
+    let out = ["", "- ", "# ", "> "][t.pick(4)].clone()
+    for n in 0..1 + t.pick(5) { if n > 0 { out.push(" ") }; out.push(words[t.pick(12)]) }
+    out
+}
+
+test "in tidy lines no mark ever comes into sight" (seed: u64, mut t: std.Tape) {
+    for _ in 0..20 {
+        let line = tidy_line(mut t)
+        let col = line.len()
+        let look: Option<u8> = .None
+        for _ in 0..12 {
+            let carry: core.md.Carry = .Body
+            let k = core.md.scan_line(line, mut carry)
+            let a = area_at(line, k, col)
+            let f = read(line, a)
+            if t.pick(3) == 0 && a == rich(line) { col = f.stops[t.pick(f.stops.len())].rest; look = .None }
+            let i = f.index(col)
+            let j = std.num.min(i + t.pick(4), f.last())
+            let text = ["", "x", " ", "\u{E9}y z"][t.pick(4)].clone()
+            if i == j && text.is_empty() { continue }
+            if t.pick(6) == 0 { look = .Some([BOLD, ITALIC, BOLD | HIGH, 0][t.pick(4)]) }
+            let o = replace(line, a, i, j, if i == j { col } else { f.stops[i].rest }, text, look)
+            if o.line == line { continue }
+            if text == " " && i == 0 { text = "" }
+            let g = read(o.line, Area { how: .Rich, from: a.from, to: o.line.len() })
+            let want = "${f.seen[..f.stops[i].at]}$text${f.seen[f.stops[j].at..]}"
+            // Blanks at the end of an empty line belong to its marker.
+            if want.trim().is_empty() { break }
+            if g.seen != want && touches(o.line) && marks_went(want, g.seen) { break }
+            assert "$line [$i..$j]$col '$text' ${look ?? 99} -> ${o.line} ~ ${g.seen}" == "$line [$i..$j]$col '$text' ${look ?? 99} -> ${o.line} ~ $want"
+            assert g.stops[g.index(o.col)].at == f.stops[i].at + text.len()
+            if look is .Some(l) && text == "x" && l != BOLD | HIGH && !touches(o.line) { assert "${o.line} ${o.look ?? g.look(o.col)}" == "${o.line} $l" }
+            line = o.line.clone()
+            col = o.col
+            look = o.look
+        }
+    }
+}
+
+test "random styles change no text" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let line = random_line(mut t)
+        let a = rich(line)
+        if !(a.how is .Rich) { continue }
+        let f = read(line, a)
+        let i = t.pick(f.stops.len())
+        let j = std.num.min(i + 1 + t.pick(5), f.last())
+        let kind = STYLES[t.pick(5)]
+        let on = t.bool()
+        let new = paint(line, a, i, j, kind, on)
+        let g = read(new, rich(new))
+        assert "${line} ~ ${i} ~ ${j} ~ ${kind} ~ ${on} ~ ${new} ~ ${g.seen}" == "${line} ~ ${i} ~ ${j} ~ ${kind} ~ ${on} ~ ${new} ~ ${f.seen}"
+    }
+}
+
+test "random splits come together again" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let line = random_line(mut t)
+        let a = rich(line)
+        if !(a.how is .Rich) { continue }
+        let f = read(line, a)
+        let i = f.uncut(t.pick(f.stops.len()))
+        let l = left_of(line, a, i)
+        let r = right_of(line, a, i)
+        let s = read(l, Area { how: .Rich, from: a.from, to: l.len() })
+        let u = read(r, Area { how: .Rich, from: 0, to: r.len() })
+        if letters("${s.seen}${u.seen}") == letters(f.seen) { continue }
+        assert "${line} ~ ${i} ~ ${l} ~ ${r} ~ ${s.seen}${u.seen}" == "${line} ~ ${i} ~ ${l} ~ ${r} ~ ${f.seen}"
+    }
+}
+
+test "a bar in a cell" {
+    let line = r"| ação   |`a|b`|"
+    let a = Area { how: .Cell, from: 2, to: 8 }
+    let f = read(line, a)
+    assert f.seen == "ação"
+    assert with(replace(line, a, f.last(), f.last(), 8, r"\|", .None)) == r"| ação\||   |`a|b`|"
+    let b = Area { how: .Cell, from: 2, to: 10 }
+    let g = read(r"| ação\|   |", b)
+    assert g.seen == "ação|"
+    assert with(replace(r"| ação\|   |", b, g.last() - 1, g.last(), 10, "", .None)) == r"| ação|   |"
+}

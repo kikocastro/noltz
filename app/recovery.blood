@@ -1,0 +1,150 @@
+/// One private, replace-only checkpoint per vault. Files stay outside the
+/// workspace. Restore into conflicted buffers so autosave cannot publish a draft.
+/// The app runner owns this service. Tests and exports never touch real state.
+namespace app
+
+pub struct Recovery {
+    pub dir: str
+    pub root: str = ""
+    pub file: str = ""
+    pub recorded: Pending = Pending {}
+    pub exists: bool = false
+    pub blocked: bool = false
+    pub next: u64 = 0
+}
+
+priv const MAX_RECORD: u64 = 64 * 1024 * 1024
+
+priv fn recovery_name(dir: str, root: str) -> str {
+    let path = "$dir/recovery"
+    let hash = std.hash.blake3(root)
+    for n in 0..16u64 { path.push("-${hash[n]}") }
+    "$path.json"
+}
+
+/// Called on first launch and after a successful workspace switch. The switch
+/// already saved or explicitly resolved every dirty buffer of the old vault.
+pub fn Recovery.activate(mut r: Recovery, mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+    if r.root == s.vault.root { return }
+    if r.exists && !r.blocked { r.clear(mut s) }
+    r = Recovery { dir: r.dir.clone(), root: s.vault.root.clone(), file: recovery_name(r.dir, s.vault.root) }
+    match (try std.sys.Fs.lstat(r.file)) {
+        .Err(e) => if e.kind is .NotFound { return }
+        .Ok(st) => if st.kind is .File && st.len <= MAX_RECORD {
+            let got: Option<str> = try std.sys.Fs.read_text(r.file)
+            if got is .Some(text) && r.restore(mut s, text) {
+                r.exists = true
+                r.recorded = s.pending()
+                if r.recorded.notes.is_empty() && r.recorded.capture.is_empty() { r.clear(mut s) }
+                else { s.say("Recovered unsaved work. Compare your edits before saving.", false) }
+                return
+            }
+        }
+    }
+    // Preserve a damaged or unknown version for manual recovery.
+    r.blocked = true
+    s.say("Could not read the recovery file. It has been left in place.", true)
+}
+
+/// Validate the entire record before opening any recovered tab. A path is
+/// relative to this root and is never handed to a shell or external opener.
+priv fn Recovery.restore(r: Recovery, mut s: State, text: str) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let .Ok(fields) = try std.json.decode<Vec<str>>(text) else { return false }
+    if fields.len() < 3 || fields.len() % 2 == 0 || fields[0] != "noltz/1" || fields[1] != r.root { return false }
+    let i: u64 = 3
+    let paths: Set<str> = Set.new()
+    while i < fields.len() {
+        let path = fields[i]
+        if !core.vault.is_note_path(path) || paths.contains(path) { return false }
+        let _ = paths.insert(path.clone())
+        i += 2
+    }
+    i = 3
+    while i < fields.len() {
+        s.restore_note(fields[i], fields[i + 1])
+        i += 2
+    }
+    if !fields[2].is_empty() {
+        s.capture_msg(.Open)
+        s.capture_msg(.Text(fields[2].clone()))
+    }
+    true
+}
+
+priv fn State.restore_note(mut s: State, path: str, text: str) needs { std.sys.Fs, ui.WindowHost } {
+    let disk: Option<core.vault.Stamp> = .None
+    if (try s.vault.read(path)) is .Ok((body, stamp)) {
+        // The last save made it to disk before the checkpoint could be cleared.
+        if body == text { return }
+        disk = .Some(stamp)
+    }
+    let buf = core.buffer.Buffer.from_text(text)
+    let i = s.tab_with(path) ?? s.docs.len()
+    if i == s.docs.len() {
+        let doc = Doc { id: s.fresh_id(), pane: s.focus, path: path.clone(), title: path.clone(), buf: move buf }
+        let _ = doc.layout.resize(s.text_w(s.focus), s.zoom)
+        let _ = doc.layout.set_font(s.font)
+        s.docs.push(move doc)
+    } else { s.docs[i].buf = move buf }
+    s.docs[i].conflict = true
+    s.docs[i].saved_rev = std.u64.MAX
+    s.docs[i].seen = disk
+    let b = s.docs[i].buf.clone()
+    s.docs[i].layout.rebuild(b)
+    s.show(i)
+    s.after_switch()
+}
+
+/// A property still being edited belongs in the checkpoint too. Apply it to a
+/// copy so recording is invisible to the editor and its undo stack.
+priv fn State.recovery_text(s: State, i: u64) -> str {
+    if i != s.cur { return s.docs[i].buf.text() }
+    let .Some(f) = s.field else { return s.docs[i].buf.text() }
+    if f.text == f.was || f.prop >= s.docs[i].layout.props.len() { return s.docs[i].buf.text() }
+    let b = s.docs[i].buf.clone()
+    let p = s.docs[i].layout.props[f.prop]
+    let edit = if f.item < p.items.len() { core.props.set(b, p, f.item, f.text.trim()) } else { core.props.add(b, p, f.text.trim()) }
+    if edit is .Some(e) {
+        b.locked = false
+        let _ = b.splice(e.from, e.to, e.text)
+    }
+    b.text()
+}
+
+priv fn Recovery.clear(mut r: Recovery, mut s: State) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove(r.file)) is .Err(e) && !(e.kind is .NotFound) {
+        s.say("Could not clear the local recovery file", true)
+        return
+    }
+    r.exists = false
+    r.next = 0
+    r.recorded = Pending {}
+}
+
+/// Checkpoint at most four times a second, only when a revision or draft changed.
+/// Clearing after an explicit discard or successful save bypasses that delay.
+pub fn Recovery.record(mut r: Recovery, mut s: State) needs { std.sys.Fs } {
+    if r.blocked || r.root != s.vault.root { return }
+    let now = if s.safety.discard { Pending {} } else { s.pending() }
+    if now.notes.is_empty() && now.capture.is_empty() {
+        if r.exists { r.clear(mut s) }
+        return
+    }
+    let resolved = now.notes.len() < r.recorded.notes.len() || (now.capture.is_empty() && !r.recorded.capture.is_empty())
+    if now == r.recorded || (!resolved && s.now_ns < r.next) { return }
+    r.next = s.now_ns + 250_000_000
+    let fields: Vec<str> = ["noltz/1", r.root.clone(), now.capture.clone()]
+    for i in 0..s.docs.len() {
+        if !s.docs[i].dirty() && !(s.cur == i && !now.field.is_empty()) { continue }
+        fields.push(s.docs[i].path.clone())
+        fields.push(s.recovery_text(i))
+    }
+    let bytes = std.json.encode(fields)
+    if bytes.len() > MAX_RECORD || (try private_dir(r.dir)) is .Err(_) || (try write_private(r.file, bytes)) is .Err(_) {
+        r.next = s.now_ns + 5_000_000_000
+        s.say("Could not update local recovery. Keep the app open until saved.", true)
+        return
+    }
+    r.exists = true
+    r.recorded = move now
+}

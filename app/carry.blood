@@ -1,0 +1,446 @@
+/// The handle of a block: a click selects the block and opens its menu, and a drag moves it.
+namespace app
+
+/// The blocks of a note, read again after an edit when the mouse is over it.
+pub struct Known { pub doc: u64, pub rev: u64, pub all: core.blocks.Blocks }
+
+/// `x` and `y` are in the window. With `extend` the blocks up to there join the selection.
+@derive(Copy)
+pub enum GrabMsg { Down { pane: u64, line: u64, x: f32, y: f32, extend: bool }, Move { pane: u64, line: u64, x: f32, y: f32 }, Up, Cancel }
+
+/// The handle of the block on line `line` of the note `doc`, held since `x`, `y` in the window. The mouse
+/// is at `to_x`, `to_y` now. Nothing below is known until it `moved`.
+pub struct Carry {
+    pub doc: u64, pub rev: u64
+    pub line: u64
+    pub x: f32, pub y: f32, pub to_x: f32, pub to_y: f32
+    pub extend: bool = false
+    pub moved: bool = false
+    /// What is dragged, how deep its first item was, and how far down the page it was.
+    pub run: core.blocks.Run = core.blocks.Run { first: 0, end: 0 }
+    priv cols: u32 = 0
+    priv top: f32 = 0.0
+    /// The lines in sight that it can go before.
+    priv places: Vec<u64> = []
+    pub spot: Option<Landing> = .None
+    /// The room that others make, where it would land and, still closing, where it would have.
+    priv rooms: Vec<Room> = []
+    priv ticked: u64 = 0
+}
+
+/// Before line `at` at `level`. `good` if that changes the note, and it can.
+pub struct Landing { pub at: u64, pub level: core.blocks.Level, pub good: bool }
+
+/// `open` goes from 0 to 1.
+@derive(Copy)
+priv struct Room { at: u64, open: f32 }
+
+/// How much of the width of dragged blocks shows, so that they do not cover the page.
+priv const CARD_W: f32 = 400.0
+/// How far the mouse goes before a press on a handle is a drag.
+priv const LIFT: f32 = 4.0
+/// How close to the edges of the page a drag scrolls it, and how far in a second at most.
+priv const NEAR_EDGE: f32 = 48.0
+priv const EDGE_SPEED: f32 = 1100.0
+/// How fast others make room: the time to go two thirds of the way.
+priv const ROOM_S: f32 = 0.055
+
+// ---- The block under the mouse
+
+/// Runs once a turn, after the pages are laid out.
+pub fn State.settle_grab(mut s: State) {
+    if s.carry is .Some(c) {
+        let good = s.has_doc() && s.docs[s.cur].id == c.doc && s.docs[s.cur].buf.rev == c.rev && !s.handles_off(s.cur)
+        if !good { s.carry = .None } else if c.moved { s.find_spot() }
+    }
+    if s.typing || s.vault.read_only { return }
+    let i = if s.pointer is .Some((pane, _)) && s.front(pane) is .Some(k) { k } else { s.cur }
+    if i >= s.docs.len() { return }
+    if s.known is .Some(k) && k.doc == s.docs[i].id && k.rev == s.docs[i].buf.rev { return }
+    s.known = .Some(Known { doc: s.docs[i].id, rev: s.docs[i].buf.rev, all: s.blocks_of(i) })
+}
+
+/// The line under the mouse on the page of tab `i`, also where a mind map is.
+priv fn State.line_near(s: State, i: u64) -> Option<u64> {
+    // What the mouse is on, even if the handle sticks out of the block.
+    if s.over is .Some((pane, n)) && pane == s.docs[i].pane && s.pointer is .Some(_) { return .Some(n) }
+    if s.pointed(i) is .Some(n) { return .Some(n) }
+    if s.pointer is .Some(_) { return .None }
+    for m in 0..s.maps.len() {
+        if s.maps[m].doc != s.docs[i].id || !(s.maps[m].mouse is .Some((0, _, _))) { continue }
+        for f in s.docs[i].layout.framed {
+            let on = s.docs[i].layout.lines[f.from].drawing
+            if !on.is_empty() && on[0].map == s.maps[m].id { return .Some(f.from) }
+        }
+    }
+    .None
+}
+
+/// The handle of the block that is held, or under the mouse, or else selected.
+pub fn State.block_handle(s: State, i: u64) -> Option<Handle> {
+    let .Some(k) = s.known else { return .None }
+    if k.doc != s.docs[i].id || k.rev != s.docs[i].buf.rev { return .None }
+    let line: Option<u64> = if s.carry is .Some(c) { if c.doc == k.doc { .Some(c.line) } else { .None } } else { s.line_near(i) }
+    if line is .None && i == s.cur && s.picked_run() is .Some(r) { line = .Some(r.first) }
+    let .Some(n) = line else { return .None }
+    if n < k.all.body || n >= s.docs[i].layout.lines.len() { return .None }
+    let on = k.all.at(n)
+    if on == core.blocks.NONE {
+        // In the space below a block, so that the handle does not blink on the way down.
+        let next = k.all.from_line(n)
+        if next == 0 { return .None }
+        on = k.all.at(k.all.all[next - 1].end - 1)
+    }
+    let b = k.all.all[on]
+    let first = s.docs[i].layout.in_sight(b.first)
+    if s.docs[i].layout.lines[first].h <= 0.0 { return .None }
+    .Some(Handle { on: .Block(first), at: s.docs[i].layout.block_place(first, b.end, s.text_x(s.docs[i].pane), s.docs[i].scroll - PAGE_TOP) })
+}
+
+// ---- Clicks
+
+/// Selects the block on line `line`, unless it is selected already with others.
+pub fn State.take_block(mut s: State, line: u64) {
+    let o = s.blocks_of(s.cur)
+    let k = o.at(line)
+    // One nested in them is a block of its own.
+    if s.picked_run() is .Some(r) && o.tops(r).contains(k) { return }
+    if k != core.blocks.NONE { s.pick(o, o.run_of(k)) }
+}
+
+pub fn State.block_thing(s: State, line: u64) -> Thing {
+    let first = if s.picked_run() is .Some(r) { r.first } else { line }
+    .Block(HeadSpot { doc: s.docs[s.cur].id, line: first })
+}
+
+pub fn State.can_on_block(s: State, h: HeadSpot, a: Action) -> bool {
+    let .Some(r) = s.picked_run() else { return false }
+    if !s.has_doc() || s.docs[s.cur].id != h.doc { return false }
+    let o = s.blocks_of(s.cur)
+    match a {
+        .Turn(to) => o.can_turn(r, to)
+        .Double => o.is_loose(r)
+        .CopyLink => s.docs[s.cur].layout.lines[r.first].kind.block is .Heading(_)
+        _ => true
+    }
+}
+
+/// From a point of the window to one of the page of `pane`.
+priv fn State.on_page(s: State, pane: u64, x: f32, y: f32) -> (f32, f32) {
+    let b = s.pane_box(pane)
+    (x - s.side_w() - b.x, y - b.y - TOPBAR_H)
+}
+
+pub fn State.grab_msg(mut s: State, m: GrabMsg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    match m {
+        .Down { pane, line, x, y, extend } => {
+            let _ = s.leave_field()
+            if pane != s.focus { s.focus_pane(pane) }
+            if !s.has_doc() || line >= s.docs[s.cur].buf.line_count() { return }
+            s.carry = .Some(Carry { doc: s.docs[s.cur].id, rev: s.docs[s.cur].buf.rev, line, x, y, to_x: x, to_y: y, extend })
+            s.want_page = true
+        }
+        .Move { pane, line, x, y } => {
+            s.over = .Some((pane, line))
+            let (px, py) = s.on_page(pane, x, y)
+            s.pointer = .Some((pane, py))
+            s.pointer_x = px
+            let lift = if s.carry is .Some(c) { !c.moved && ((x - c.x).abs() > LIFT || (y - c.y).abs() > LIFT) } else { false }
+            if std.mem.replace(mut s.carry, .None) is .Some(c) { c.to_x = x; c.to_y = y; s.carry = .Some(move c) }
+            if lift { s.lift() }
+        }
+        .Up => {
+            let .Some(c) = s.carry else { return }
+            if !s.has_doc() || s.docs[s.cur].id != c.doc { s.carry = .None; return }
+            if c.moved { return s.drop_blocks() }
+            let (line, x, y, extend) = (c.line, c.x, c.y, c.extend)
+            s.carry = .None
+            if extend && s.picked is .Some(_) { return s.pick_to(line) }
+            // Below the handle, so that the block stays in sight.
+            s.open_context(.Block { pane: s.docs[s.cur].pane, line }, x, y + 14.0)
+            cmds.focus(context_id())
+        }
+        .Cancel => s.put_back()
+    }
+}
+
+// ---- Dragging
+
+/// The press on the handle has become a drag.
+priv fn State.lift(mut s: State) {
+    let .Some(c) = s.carry else { return }
+    s.take_block(c.line)
+    let i = s.cur
+    let o = s.blocks_of(i)
+    let r = s.picked_run() ?? core.blocks.Run { first: 0, end: 0 }
+    if r.end == r.first || !o.is_loose(r) {
+        s.carry = .None
+        if r.end > r.first { s.say("Code without an end can't move", false) }
+        return
+    }
+    let places = [n for n in o.places(r) if n == o.lines || !s.docs[i].layout.lines[n].away]
+    let first = o.all[o.tops(r)[0]]
+    let top = PAGE_TOP + s.docs[i].layout.tops[r.first] - s.docs[i].scroll
+    let now = s.now_ns
+    s.slide = .None
+    s.docs[i].aim = .None
+    if std.mem.replace(mut s.carry, .None) is .Some(c) {
+        c.moved = true
+        c.run = r
+        c.cols = if first.kind == .Item { first.indent } else { 0 }
+        c.top = top
+        c.places = places
+        c.ticked = now
+        s.carry = .Some(move c)
+    }
+    s.find_spot()
+}
+
+/// The space above line `at`, or at the end: from the text above it to its own.
+priv fn Layout.gap(l: Layout, at: u64) -> (f32, f32) {
+    let p = at
+    while p > 0 && (l.lines[p - 1].away || l.lines[p - 1].kind.block is .Blank) { p -= 1 }
+    if at >= l.lines.len() { return (l.tops[p], l.tops[p] + l.size * 0.6) }
+    (l.tops[p], l.tops[at] + (if l.lines[at].kind.block is .Heading(_) && !l.lines[at].rows.is_empty() { l.lines[at].rows[0].y } else { 0.0 }))
+}
+
+priv fn Layout.gap_mid(l: Layout, at: u64) -> f32 { let (a, b) = l.gap(at); (a + b) / 2.0 }
+
+/// Where the blocks would land: at the place nearest to the mouse, and at the level that it has moved
+/// sideways to from the one they were at.
+priv fn State.find_spot(mut s: State) {
+    let .Some(c) = s.carry else { return }
+    let .Some(k) = s.known else { return }
+    let i = s.cur
+    if c.places.is_empty() || k.doc != s.docs[i].id || k.rev != s.docs[i].buf.rev { return }
+    let lay = s.docs[i].layout
+    let (_, py) = s.on_page(s.docs[i].pane, c.to_x, c.to_y)
+    let y = py + s.docs[i].scroll - PAGE_TOP
+    // The places are in order. `lo` is the first one at or below the mouse.
+    let lo: u64 = 0
+    let hi = c.places.len()
+    while lo < hi { let m = (lo + hi) / 2; if lay.gap_mid(c.places[m]) < y { lo = m + 1 } else { hi = m } }
+    let at = c.places[std.num.min(lo, c.places.len() - 1)]
+    if lo > 0 && y - lay.gap_mid(c.places[lo - 1]) < (lay.gap_mid(at) - y).abs() { at = c.places[lo - 1] }
+    // Where they are is one place, with a space above and one below.
+    let own = for q in c.places { if q >= c.run.end { break q } } else { core.blocks.NONE }
+    if own != core.blocks.NONE {
+        let (a, b) = (lay.gap_mid(c.run.first), lay.gap_mid(own))
+        if y >= a && y <= b || std.num.min((y - a).abs(), (y - b).abs()) <= (lay.gap_mid(at) - y).abs() { at = own }
+    }
+    let levels = k.all.levels(s.docs[i].buf, c.run, at)
+    // Nothing goes into an item that is folded.
+    let above = at
+    while above > 0 && (lay.lines[above - 1].away || lay.lines[above - 1].kind.block is .Blank || (above > c.run.first && above <= c.run.end)) { above -= 1 }
+    if above > 0 && lay.lines[above - 1].fold_to > 0 && k.all.at(above - 1) != core.blocks.NONE {
+        let b = k.all.all[k.all.at(above - 1)]
+        let fit = [l.clone() for l in levels if l.cols <= b.indent]
+        if b.kind == .Item && !fit.is_empty() { levels = move fit }
+    }
+    // Two columns of indentation are one step of the layout.
+    let want = c.cols.to_f32() + (c.to_x - c.x) / (lay.size * LIST_STEP) * 2.0
+    let level = core.blocks.nearest(levels, std.num.max(0.0, want).round().to_u32())
+    if c.spot is .Some(q) && q.at == at && q.level == level { return }
+    let good = k.all.move_to(s.docs[i].buf, c.run, at, level) is .Some(_)
+    if std.mem.replace(mut s.carry, .None) is .Some(c) { c.spot = .Some(Landing { at, level, good }); s.carry = .Some(move c) }
+}
+
+/// Scrolls near the edges of the page and opens and closes the rooms.
+pub fn State.carry_tick(mut s: State) {
+    let .Some(c) = s.carry else { return }
+    if !c.moved || !s.has_doc() || s.docs[s.cur].id != c.doc { return }
+    let i = s.cur
+    let dt = std.num.min((s.now_ns - std.num.min(c.ticked, s.now_ns)).to_f32() / 1.0e9, 0.05)
+    let (_, y) = s.on_page(s.docs[i].pane, c.to_x, c.to_y)
+    let low = y - (s.page_h(s.docs[i].pane) - NEAR_EDGE)
+    let by = if y < NEAR_EDGE { std.num.max(-1.0, (y - NEAR_EDGE) / NEAR_EDGE) } else if low > 0.0 { std.num.min(1.0, low / NEAR_EDGE) } else { 0.0 }
+    if by != 0.0 { s.docs[i].scroll = s.docs[i].scroll + by * EDGE_SPEED * dt; s.clamp_scroll(i) }
+    let still = s.still
+    let now = s.now_ns
+    if std.mem.replace(mut s.carry, .None) is .Some(c) {
+        c.ticked = now
+        let on = if c.spot is .Some(q) && q.good { q.at } else { core.blocks.NONE }
+        let part: f32 = if still { 1.0 } else { 1.0 - (0.0 - dt / ROOM_S).exp() }
+        let rooms: Vec<Room> = []
+        let found = false
+        for r in c.rooms {
+            let to: f32 = if r.at == on { 1.0 } else { 0.0 }
+            if r.at == on { found = true }
+            let open = r.open + (to - r.open) * part
+            if to > 0.0 || open > 0.01 { rooms.push(Room { at: r.at, open: if open > 0.995 { 1.0 } else { open } }) }
+        }
+        if !found && on != core.blocks.NONE { rooms.push(Room { at: on, open: part }) }
+        rooms.sort_by({ x, y => x.at.cmp(y.at) })
+        c.rooms = move rooms
+        s.carry = .Some(move c)
+    }
+}
+
+/// How far down line `n` has moved to make room.
+priv fn Carry.room_above(c: Carry, n: u64, size: f32) -> f32 {
+    let out: f32 = 0.0
+    for r in c.rooms { if r.at <= n { out += r.open * size } }
+    out
+}
+
+/// Where everything shows now, with the dragged blocks under the mouse, for the movement that follows.
+priv fn State.lifted(mut s: State) -> Option<Shown> {
+    let .Some(shown) = s.shown_now() else { return .None }
+    let .Some(c) = s.carry else { return .Some(move shown) }
+    let lay = s.docs[s.cur].layout
+    for n in 0..shown.tops.len() {
+        if n >= c.run.first && n < c.run.end {
+            shown.tops[n] = c.top + lay.tops[n] - lay.tops[c.run.first] + c.to_y - c.y
+            shown.sides[n] += c.to_x - c.x
+        } else { shown.tops[n] += c.room_above(n, lay.size) }
+    }
+    .Some(move shown)
+}
+
+/// The mouse let go.
+priv fn State.drop_blocks(mut s: State) {
+    s.find_spot()
+    let .Some(c) = s.carry else { return }
+    let .Some(q) = c.spot else { return s.put_back() }
+    if !q.good { return s.put_back() }
+    let i = s.cur
+    let (r, at, level) = (c.run, q.at, q.level.clone())
+    let shown = s.lifted()
+    s.carry = .None
+    // What is on screen stays there if the blocks came from above it.
+    let above = s.docs[i].layout.tops[r.end] <= s.docs[i].scroll - PAGE_TOP
+    let was = s.docs[i].layout.tops[at]
+    let o = s.blocks_of(i)
+    let .Some(plan) = o.move_to(s.docs[i].buf, r, at, level) else { return }
+    if !s.put_plan_from(plan, move shown) || !above { return }
+    if s.picked_run() is .Some(now) { s.docs[i].scroll = s.docs[i].scroll + s.docs[i].layout.tops[now.end] - was; s.clamp_scroll(i) }
+}
+
+/// Ends the drag, if there is one, with everything where it was.
+pub fn State.put_back(mut s: State) {
+    let moved = if s.carry is .Some(c) { c.moved } else { false }
+    if moved { s.shown = s.lifted() }
+    s.carry = .None
+}
+
+/// Lines `from..to` of the page, moved apart where there is room.
+pub fn State.room_strips(s: State, d: u64, to: u64) -> Option<Vec<Strip>> {
+    let .Some(c) = s.carry else { return .None }
+    if !c.moved || c.doc != s.docs[d].id { return .None }
+    let lay = s.docs[d].layout
+    let from = lay.line_at(std.num.max(0.0, s.docs[d].scroll - PAGE_TOP - c.rooms.len().to_f32() * lay.size))
+    let out: Vec<Strip> = []
+    for r in c.rooms {
+        if r.at <= from || r.at >= to { continue }
+        out.push(Strip { from, to: r.at, start: c.room_above(from, lay.size) })
+        from = r.at
+    }
+    if from < to { out.push(Strip { from, to, start: c.room_above(from, lay.size) }) }
+    .Some(out)
+}
+
+/// The line where the blocks would land, and the blocks under the mouse.
+pub fn draw_carry(s: State, p: Palette, d: u64, x0: f32, y0: f32, mut v: ui.View<Msg>) {
+    let .Some(c) = s.carry else { return }
+    if !c.moved || c.doc != s.docs[d].id || c.run.end > s.docs[d].layout.lines.len() { return }
+    let lay = s.docs[d].layout
+    let h = s.page_h(s.docs[d].pane)
+    let size = lay.size
+    // The ones that are dragged look faint where they were.
+    let top = std.num.max(0.0, y0 + lay.tops[c.run.first] + c.room_above(c.run.first, size) - 1.0)
+    let end = std.num.min(h, y0 + lay.tops[c.run.end] + c.room_above(c.run.first, size) + 1.0)
+    if end > top {
+        let hold = v.style(ui.Style { pad: ui.Insets { left: std.num.max(0.0, x0 - 8.0), top, right: 0.0, bottom: 0.0, specified: true } })
+        v.col("was", ui.Box { w: .Fill, h: .Hug, style: hold }) { mut v =>
+            let veil = v.style(ui.Style { bg: .Some(p.bg), opacity: 0.62 })
+            v.stack("veil", ui.Box { w: .Fixed { pt: lay.width + 16.0 }, h: .Fixed { pt: end - top }, style: veil }) { mut _v => }
+        }
+    }
+    // As much as is needed to know them by, and as reaches the mouse.
+    let y = c.top + c.to_y - c.y
+    let (_, hand) = s.on_page(s.docs[d].pane, c.to_x, c.to_y)
+    let from = c.run.first
+    let to = from
+    let most = std.num.max(260.0, hand - y + size * 2.0)
+    while to < c.run.end && lay.tops[to] - lay.tops[from] < most && y + lay.tops[to] - lay.tops[from] < h { to += 1 }
+    let x = x0 + c.to_x - c.x - 8.0
+    let left = std.num.max(0.0, x)
+    let up = std.num.max(0.0, y - 4.0)
+    let tall = std.num.min(most, lay.tops[c.run.end] - lay.tops[from]) + 8.0 - (up - y + 4.0)
+    let wide = std.num.min(CARD_W, lay.width + 16.0) - (left - x)
+    if tall >= 1.0 && wide >= 1.0 && to > from {
+        let hold = v.style(ui.Style { pad: ui.Insets { left, top: up, right: 0.0, bottom: 0.0, specified: true } })
+        v.col("carried", ui.Box { w: .Fill, h: .Hug, style: hold }) { mut v =>
+            let card = v.style(ui.Style { bg: .Some(p.raised), border_w: 1.0, border: .Some(p.line), radius: 8.0, clip_children: true, opacity: 0.94, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.28 })
+            v.stack("card", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: tall }, style: card }) { mut v =>
+                draw_lines(s, p, lay, s.docs[d].buf, Fade { from, to, leaves: false, start: 0.0, end: 0.0, alpha: 1.0, after: 0 }, x + 8.0 - left, y - lay.tops[from] - up, tall, mut v)
+            }
+        }
+    }
+    // Over them, to be in sight at all times.
+    if c.spot is .Some(q) && q.good {
+        let (a, b) = lay.gap(q.at)
+        let y = y0 + (a + b + c.room_above(q.at, size) + (if q.at > 0 { c.room_above(q.at - 1, size) } else { 0.0 })) / 2.0
+        let item = lay.lines[c.run.first].kind.block is .Bullet | .Ordered | .Task(_)
+        let x = if item { size * (LIST_INSET - 1.0 + q.level.cols.to_f32() / 2.0 * LIST_STEP) } else { 0.0 }
+        if y > 0.0 && y < h {
+            let hold = v.style(ui.Style { pad: ui.Insets { left: x0 + x, top: std.num.max(0.0, y - 4.0), right: 0.0, bottom: 0.0, specified: true } })
+            v.col("land", ui.Box { w: .Fill, h: .Hug, style: hold }) { mut v =>
+                let wide = std.num.max(40.0, lay.width - x)
+                v.stack("line", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 8.0 } }) { mut v =>
+                    mark(mut v, 0.0, 0.0, 8.0, 8.0, p.accent, 4.0)
+                    mark(mut v, 2.0, 2.0, 4.0, 4.0, p.bg, 2.0)
+                    mark(mut v, 8.0, 3.0, wide - 8.0, 2.0, p.accent, 1.0)
+                }
+            }
+        }
+    }
+}
+
+/// A node of its own over the page, so that it can be reached beside a drawing that takes the mouse itself.
+pub fn draw_block_handle(s: State, p: Palette, d: u64, x0: f32, y0: f32, mut v: ui.View<Msg>) {
+    let pane = s.docs[d].pane
+    for h in s.handles(d) {
+        let .Block(line) = h.on else { continue }
+        let lifted = if s.carry is .Some(c) { c.moved } else { false }
+        let at = ui.Rect { x: std.num.max(0.0, x0 + h.at.x), y: std.num.max(0.0, y0 + h.at.y), w: h.at.w, h: h.at.h }
+        // It has to stay for as long as it has the mouse.
+        if lifted { at.y = std.num.min(at.y, s.page_h(pane) - at.h) }
+        let hot = s.carry is .Some(_) || (s.pointer is .Some((q, y)) && q == pane && holds(at, s.pointer_x, y))
+        let hold = v.style(ui.Style { pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0, specified: true } })
+        v.col_at("grip", line, ui.Box { w: .Hug, h: .Hug, style: hold }) { mut v =>
+            let look = v.style(ui.Style { bg: .Some(if hot { p.active } else { p.bg }), radius: 4.0, fade_enter: true, fade_exit: true, opacity: if lifted { 0.0 } else { 1.0 } })
+            v.stack("b", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, style: look }) { mut v =>
+                let columns: u64 = if at.w < 10.0 { 1 } else { 2 }
+                for a in 0..3u64 {
+                    for b in 0..columns {
+                        let x = at.w / 2.0 + (b.to_f32() - (columns - 1).to_f32() / 2.0) * 4.0
+                        mark(mut v, x - 1.0, at.h / 2.0 + (a.to_f32() - 1.0) * 4.5 - 1.0, 2.0, 2.0, if hot { p.text } else { p.faint }, 1.0)
+                    }
+                }
+            }
+            v.describe_label("Block")
+            let name = "Drag to move, click for the menu"
+            let mine = s.has_tip(name, "")
+            let still = s.carry is .None
+            v.on_input_masked(tip_mask().with(.Down).with(.Up).with(.Cancel)) { move e =>
+                if e.kind is .Leave || (still && !mine && e.kind is .Move) { tip_input(mine, name, "", e) } else { grip_input(pane, line, move e) }
+            }
+        }
+    }
+}
+
+priv fn grip_input(pane: u64, line: u64, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let x = e.rect.x + e.x
+    let y = e.rect.y + e.y
+    match e.kind {
+        .Down { button, .. } => {
+            if button is .Right || (button is .Left && e.mods.ctrl) { context_press(.Block { pane, line }, e) }
+            else if button is .Left { .Send(.Grab(.Down { pane, line, x, y, extend: e.mods.shift })) } else { .Take }
+        }
+        .Move => .Send(.Grab(.Move { pane, line, x, y }))
+        .Up { .. } => .Send(.Grab(.Up))
+        .Cancel => .Send(.Grab(.Cancel))
+        _ => .Pass
+    }
+}

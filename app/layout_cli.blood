@@ -1,0 +1,132 @@
+/// A layout handoff carries only paths. Never accept a serialized session, editor
+/// contents or commands from another process.
+namespace app
+
+const LAYOUT_PACKET: str = "noltz-layout-v1\0"
+
+pub struct LayoutRequest { pub root: str, pub paths: Vec<str> }
+
+fn layout_arguments(args: Vec<str>) -> Option<LayoutRequest> {
+    if (args.len() != 7 && args.len() != 9) || args[0] != "layout" { return .None }
+    let slots = ["", "", "", ""]
+    let i: u64 = 1
+    while i < args.len() {
+        let n: u64 = match args[i] {
+            "--folder" => 0, "--left" => 1, "--right" => 2, "--tab" => 3
+            _ => return .None
+        }
+        if !slots[n].is_empty() || !args[i+1].starts_with("/") { return .None }
+        slots[n] = review_canonical(args[i+1])
+        i += 2
+    }
+    let root = std.text.strip_suffix(slots[0], "/") ?? slots[0].clone()
+    if core.checkouts.within("/", root).is_none() { return .None }
+    let paths: Vec<str> = []
+    for k in 1..(if args.len() == 9 { 4u64 } else { 3u64 }) {
+        let path = core.checkouts.within(root, slots[k])?
+        if !core.vault.is_note_path(path) || paths.contains(path) { return .None }
+        paths.push(move path)
+    }
+    .Some(LayoutRequest { root, paths: move paths })
+}
+
+fn layout_packet(args: Vec<str>) -> Option<str> {
+    let _ = layout_arguments(args)?
+    let packet = "$LAYOUT_PACKET${std.text.join(args, "\0")}"
+    if packet.len() > 16_384 { return .None }
+    .Some(move packet)
+}
+
+/// Validate again on receipt. In particular a path may have become a link
+/// since the sender checked it, and two spellings can name the same file.
+fn LayoutRequest.available(q: LayoutRequest) -> bool needs { std.sys.Fs } {
+    if (std.sys.Fs.resolve(q.root) ?? "") != q.root { return false }
+    let seen: Vec<std.sys.FileId> = []
+    for path in q.paths {
+        let full = "${q.root}/$path"
+        let .Some(st) = (try std.sys.Fs.lstat(full)).ok() else { return false }
+        let .Some(id) = st.file_id() else { return false }
+        if !(st.kind is .File) || seen.contains(id) || (std.sys.Fs.resolve(full) ?? "") != full { return false }
+        seen.push(id)
+    }
+    true
+}
+
+fn State.layout_ready(s: State) -> bool {
+    if s.field.is_some() || s.link.is_some() || !s.composing.is_empty() || s.carry.is_some() || s.move_ready { return false }
+    if s.review.active && s.review.editing() { return false }
+    !(s.panel is .NewNote | .Rename | .MoveTo | .Review | .Trash | .Safety | .AddProp | .NameSpace | .DropSpace | .FindSpace)
+}
+
+struct LayoutPage { path: str, text: str, stamp: core.vault.Stamp }
+
+/// Stage all requested notes before switching away from the current workspace.
+/// An invalid file must never leave a partial split behind.
+priv fn LayoutRequest.pages(q: LayoutRequest, v: core.vault.Vault) -> Option<Vec<LayoutPage>> needs { std.sys.Fs } {
+    if q.root != v.folder() { return .None }
+    let pages: Vec<LayoutPage> = []
+    for requested in q.paths {
+        let path = v.spelling(requested)?
+        let (text, stamp) = (try v.read(path)).ok()?
+        pages.push(LayoutPage { path, text, stamp })
+    }
+    .Some(move pages)
+}
+
+fn State.open_layout(mut s: State, q: LayoutRequest) needs { std.sys.Fs, ui.WindowHost } {
+    let bad = "Could not read all the notes for that layout. Check the folder and paths."
+    if !q.available() { return s.say(bad, true) }
+    if s.vault.folder() == q.root {
+        let .Some(pages) = q.pages(s.vault) else { return s.say(bad, true) }
+        return s.arrange_layout(move pages)
+    }
+    if !s.ready_to_visit() || s.capture.is_some() {
+        return s.say("Save your edits and close Quick Capture before switching folders", true)
+    }
+    let .Some(v) = (try core.vault.Vault.open(q.root)).ok() else { return s.say(bad, true) }
+    let .Some(pages) = q.pages(v) else { return s.say(bad, true) }
+    s.enter_layout(move v)
+    s.arrange_layout(move pages)
+}
+
+/// Keep editor buffers, undo histories and existing column widths. Extra panes
+/// fold into tabs in their column, with any further columns joining the right.
+priv fn State.arrange_layout(mut s: State, move pages: Vec<LayoutPage>) needs { ui.WindowHost } {
+    if s.here() != pages[0].path { s.remember_here() }
+    // Move at most three documents to the front, preserving the relative
+    // order of every other tab and keeping each buffer with its stable id.
+    let requested: u64 = 0
+    for page in move pages {
+        let i = s.tab_at(page.path) ?? s.docs.len()
+        if i == s.docs.len() { s.append_tab(page.path, page.text, page.stamp) }
+        while i > requested { s.docs.swap(i, i - 1); i -= 1 }
+        requested += 1
+    }
+    s.cur = 0
+    if s.cols.len() == 1 {
+        let id = s.fresh_id()
+        let pane = s.fresh_id()
+        s.cols.push(Column { id, panes: [Pane { id: pane }] })
+    }
+    let left = s.cols[0].panes[0].id
+    let right = s.cols[1].panes[0].id
+    for i in 0..s.docs.len() {
+        s.docs[i].tucked = i >= requested
+        let (c, _) = s.spot(s.docs[i].pane)
+        s.docs[i].pane = if c == 0 { left } else { right }
+    }
+    s.cols.truncate(2)
+    for k in 0..2u64 { s.cols[k].panes.truncate(1) }
+    s.docs[0].pane = left
+    for k in 1..requested { s.docs[k].pane = right }
+    s.set_front(right, s.docs[1].id)
+    s.panel = .None
+    s.review.active = false
+    s.want_viewer = false
+    s.show_only("")
+    s.sidebar = false
+    s.aside = false
+    s.show(0)
+    s.after_switch()
+    s.spaces.changes += 1
+}

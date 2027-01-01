@@ -1,0 +1,870 @@
+/// Blocks: a paragraph, a heading, an item with all that is nested in it, a quote or callout, code, a
+/// table or a rule. This finds them, says where some of them can go, and works out the note that a move,
+/// a copy, a deletion or a change of kind gives. See `docs/architecture.md`.
+///
+/// Text only changes in the indentation of lines and the numbers of items, and blank lines come where two
+/// blocks would otherwise read as one. Whatever would still change what another block is, is refused.
+namespace core.blocks
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Text, Heading(u8), Item, Quote, Code, Table, Rule }
+
+/// No block, or no line.
+pub const NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Lines `first..end`, without the blank ones after it. An item holds what is nested in it.
+@derive(Copy, Eq, Show)
+pub struct Block {
+    pub first: u64
+    pub end: u64
+    pub kind: Kind
+    pub indent: u32 = 0
+    /// The item it is nested in, as an index into `Blocks.all`.
+    pub up: u64 = NONE
+    /// Has code whose end is missing, so that everything below is code too.
+    pub open: bool = false
+}
+
+/// The blocks of a note from top to bottom, an item before those in it. Only items are in others.
+/// The properties, lines `0..body`, are not a block.
+pub struct Blocks { pub all: Vec<Block> = [], pub body: u64 = 0, pub lines: u64 = 0 }
+
+/// Whole blocks beside each other that are all in the same item, or in none: lines `first..end`.
+@derive(Copy, Eq, Show)
+pub struct Run { pub first: u64, pub end: u64 }
+
+/// A level that items can go to: `pad` is the indentation of their first line, `cols` wide.
+@derive(Eq, Show)
+pub struct Level { pub cols: u32, pub pad: str }
+
+/// The note after a change. `from[i]` is the line that line `i` was, or `NONE` if it is new, and `run`
+/// is where the blocks are now.
+pub struct Plan { pub lines: Vec<str>, pub from: Vec<u64>, pub run: Run, pub sel: core.buffer.Sel }
+
+/// What a block can be turned into.
+@derive(Copy, Eq, Show)
+pub enum To { Text, Heading(u8), Bullet, Ordered, Task, Quote, Callout, Code }
+
+// ---- Finding blocks
+
+pub fn read(b: core.buffer.Buffer) -> Blocks { read_with(b.line_count(), { i => b.line(i) }) }
+
+priv fn read_lines(lines: Vec<str>) -> Blocks { read_with(lines.len(), { i => lines[i] }) }
+
+priv fn read_with(n: u64, line: |u64| -> view str) -> Blocks {
+    let out = Blocks { lines: n }
+    let carry: core.md.Carry = .Start
+    // The items that the line is in, and the block without items that it may add to.
+    let items: Vec<u64> = []
+    let last: u64 = NONE
+    let fenced = false
+    for i in 0..n {
+        let k = core.md.scan_line(line(i), mut carry)
+        if k.block is .Front { out.body = i + 1; continue }
+        if !fenced {
+            if k.block is .Blank { last = NONE; continue }
+            let heading = k.block is .Heading(_)
+            while !items.is_empty() && (heading || out.all[items[items.len() - 1]].indent >= k.indent) { items.truncate(items.len() - 1) }
+        }
+        let kind: Kind = match k.block {
+            .Heading(l) => .Heading(l)
+            .Quote(_) => .Quote
+            .Bullet | .Ordered | .Task(_) => .Item
+            .Fence | .Code => .Code
+            .Rule => .Rule
+            .Table => .Table
+            _ => .Text
+        }
+        if kind == .Item {
+            let up = if items.is_empty() { NONE } else { items[items.len() - 1] }
+            items.push(out.all.len())
+            out.all.push(Block { first: i, end: i + 1, kind, indent: k.indent, up })
+            last = NONE
+        } else if items.is_empty() {
+            let more = last != NONE && (fenced || (out.all[last].kind == kind && kind is .Text | .Quote | .Table))
+            if more { out.all[last].end = i + 1 } else {
+                last = out.all.len()
+                out.all.push(Block { first: i, end: i + 1, kind, indent: k.indent })
+            }
+        }
+        for at in items { out.all[at].end = i + 1 }
+        fenced = carry is .Fence { .. }
+        if kind == .Code && !fenced { last = NONE }
+    }
+    if fenced {
+        for at in items { out.all[at].open = true }
+        if last != NONE { out.all[last].open = true }
+    }
+    out
+}
+
+/// The first block that starts on line `line` or after it, as an index; one past the last if none does.
+pub fn Blocks.from_line(o: Blocks, line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = o.all.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if o.all[mid].first < line { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The innermost block that line `line` is in, or `NONE`.
+pub fn Blocks.at(o: Blocks, line: u64) -> u64 {
+    let k = o.from_line(line + 1)
+    if k == 0 { return NONE }
+    k -= 1
+    while k != NONE && o.all[k].end <= line { k = o.all[k].up }
+    k
+}
+
+/// How many items block `k` is nested in.
+pub fn Blocks.depth(o: Blocks, k: u64) -> u64 {
+    let n: u64 = 0
+    let up = o.all[k].up
+    while up != NONE { n += 1; up = o.all[up].up }
+    n
+}
+
+/// One past block `k` and those in it, as an index.
+priv fn Blocks.past(o: Blocks, k: u64) -> u64 { o.from_line(o.all[k].end) }
+
+/// The smallest run that holds lines `from..=to`. Of blank lines alone, the block below them, or else
+/// the one above.
+pub fn Blocks.cover(o: Blocks, from: u64, to: u64) -> Option<Run> {
+    if o.all.is_empty() { return .None }
+    let a = o.at(from)
+    if a == NONE { a = std.num.min(o.from_line(from), o.all.len() - 1) }
+    let z = o.at(to)
+    if z == NONE { let k = o.from_line(to); z = if k == 0 { 0 } else { k - 1 } }
+    if z < a { z = a }
+    let da = o.depth(a)
+    let dz = o.depth(z)
+    while da > dz { a = o.all[a].up; da -= 1 }
+    while dz > da { z = o.all[z].up; dz -= 1 }
+    while o.all[a].up != o.all[z].up { a = o.all[a].up; z = o.all[z].up }
+    .Some(Run { first: o.all[a].first, end: o.all[z].end })
+}
+
+/// The blocks of a run without those nested in them, as indexes.
+pub fn Blocks.tops(o: Blocks, r: Run) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let k = o.from_line(r.first)
+    while k < o.all.len() && o.all[k].first < r.end { out.push(k); k = o.past(k) }
+    out
+}
+
+/// The block before or after a run in the same item, or else the item they are in, or else, going down,
+/// what comes after that item. `.None` at the ends of the note.
+pub fn Blocks.beside(o: Blocks, r: Run, down: bool) -> Option<Run> {
+    let k = o.from_line(r.first)
+    if k >= o.all.len() { return .None }
+    if down {
+        let next = o.from_line(r.end)
+        return if next < o.all.len() { .Some(o.run_of(next)) } else { .None }
+    }
+    let up = o.all[k].up
+    let before = o.sibling_above(k)
+    if before != NONE { .Some(o.run_of(before)) } else if up != NONE { .Some(o.run_of(up)) } else { .None }
+}
+
+/// The block above or below a run on the page, into and out of items. Going down it is the first one in the
+/// last item of the run, if that has any.
+pub fn Blocks.next(o: Blocks, r: Run, down: bool) -> Option<Run> {
+    let tops = o.tops(r)
+    if tops.is_empty() { return .None }
+    let k = if down { tops[tops.len() - 1] + 1 } else { tops[0] }
+    if down { return if k < o.all.len() { .Some(o.run_of(k)) } else { .None } }
+    if k == 0 { .None } else { .Some(o.run_of(k - 1)) }
+}
+
+pub fn Blocks.run_of(o: Blocks, k: u64) -> Run { Run { first: o.all[k].first, end: o.all[k].end } }
+
+priv fn Blocks.sibling_above(o: Blocks, k: u64) -> u64 {
+    if k == 0 { return NONE }
+    let j = k - 1
+    while j != NONE && o.all[j].up != o.all[k].up { j = o.all[j].up }
+    // An item above that this one is nested in is not beside it.
+    if j == o.all[k].up { NONE } else { j }
+}
+
+priv fn Blocks.all_items(o: Blocks, r: Run) -> bool {
+    for k in o.tops(r) { if o.all[k].kind != .Item { return false } }
+    true
+}
+
+/// Whether these blocks can move or be copied: code without an end would take in what comes after it.
+pub fn Blocks.is_loose(o: Blocks, r: Run) -> bool {
+    let tops = o.tops(r)
+    for k in tops { if o.all[k].open { return false } }
+    !tops.is_empty()
+}
+
+// ---- Where blocks can go
+
+/// The lines that `r` can go before, from top to bottom; the last one is `lines`, for the end. The
+/// place where it is counts, as the line of what follows it. Only items go between nested items.
+pub fn Blocks.places(o: Blocks, r: Run) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !o.is_loose(r) { return out }
+    let items = o.all_items(r)
+    for k in o.all {
+        if k.first >= r.first && k.first < r.end { continue }
+        if items || k.up == NONE { out.push(k.first) }
+    }
+    if o.all[o.all.len() - 1].open { return out }
+    out.push(o.lines)
+    out
+}
+
+/// What is above and below the place before line `at`, once `r` is gone: indexes or `NONE`.
+priv fn Blocks.around(o: Blocks, r: Run, at: u64) -> (u64, u64) {
+    let below = o.from_line(at)
+    while below < o.all.len() && o.all[below].first >= r.first && o.all[below].first < r.end { below += 1 }
+    let above = below
+    while above > 0 && (above == o.all.len() || above == below || (o.all[above].first >= r.first && o.all[above].first < r.end)) { above -= 1 }
+    let none = below == 0 || (o.all[above].first >= r.first && o.all[above].first < r.end)
+    (if none { NONE } else { above }, if below == o.all.len() { NONE } else { below })
+}
+
+/// The levels that items can go to before line `at`, the outermost first. A run with other blocks only
+/// goes to the outermost, as it is.
+pub fn Blocks.levels(o: Blocks, b: core.buffer.Buffer, r: Run, at: u64) -> Vec<Level> {
+    if !o.all_items(r) { return [Level { cols: 0, pad: "" }] }
+    let (above, below) = o.around(r, at)
+    let out: Vec<Level> = []
+    let least: u32 = if below != NONE && o.all[below].kind == .Item { o.all[below].indent } else { 0 }
+    if above != NONE && o.all[above].kind == .Item {
+        // Text of an item after what is nested in it keeps other items from joining those.
+        let rest = tail_line(o, b, r, above, if below == NONE { o.lines } else { o.all[below].first })
+        let k = above
+        let own = true
+        while k != NONE {
+            let holds = rest == NONE || o.all[k].end > rest
+            if holds && own && !has_child(o, r, above) {
+                let pad = child_pad(o, b, above)
+                if columns(pad) >= least { out.push(Level { cols: columns(pad), pad: move pad }) }
+            }
+            if holds && o.all[k].indent >= least { out.push(Level { cols: o.all[k].indent, pad: pad_of(b.line(o.all[k].first)) }) }
+            own = false
+            k = o.all[k].up
+        }
+    }
+    let any = for l in out { if l.cols == least { break true } } else { false }
+    if out.is_empty() || (below != NONE && o.all[below].kind == .Item && !any) {
+        out.push(Level { cols: least, pad: if least > 0 { pad_of(b.line(o.all[below].first)) } else { "" } })
+    }
+    out.sort_by({ x, y => x.cols.cmp(y.cols) })
+    out
+}
+
+/// The level closest to `cols` columns, of some that there are.
+pub fn nearest(levels: Vec<Level>, cols: u32) -> Level {
+    let best: u64 = 0
+    let least: u32 = 0xFFFFFFFF
+    for k in 0..levels.len() {
+        let off = if levels[k].cols > cols { levels[k].cols - cols } else { cols - levels[k].cols }
+        if off < least { best = k; least = off }
+    }
+    levels.get(best) ?? Level { cols: 0, pad: "" }
+}
+
+/// The last line with text in what follows block `above` before line `to`, `r` aside.
+priv fn tail_line(o: Blocks, b: core.buffer.Buffer, r: Run, above: u64, to: u64) -> u64 {
+    let out: u64 = NONE
+    let i = o.all[above].end
+    if o.all[above].first < r.first && i >= r.end { i = r.first }
+    while i < to {
+        if i >= r.first && i < r.end { i = r.end; continue }
+        if !blank(b.line(i)) && i >= own_end(o, r, above) { out = i }
+        i += 1
+    }
+    out
+}
+
+/// One past the lines of an item that has no others left in it but may have had `r`.
+priv fn own_end(o: Blocks, r: Run, k: u64) -> u64 {
+    if o.all[k].first < r.first && o.all[k].end >= r.end { std.num.min(r.first, o.all[k].end) } else { o.all[k].end }
+}
+
+priv fn has_child(o: Blocks, r: Run, k: u64) -> bool {
+    let j = k + 1
+    while j < o.all.len() && o.all[j].first < o.all[k].end {
+        if o.all[j].first < r.first || o.all[j].first >= r.end { return true }
+        j += 1
+    }
+    false
+}
+
+/// The indentation for an item in item `k`, as others in the note have it, and past the marker of `k`.
+priv fn child_pad(o: Blocks, b: core.buffer.Buffer, k: u64) -> str {
+    let own = pad_of(b.line(o.all[k].first))
+    let unit = "    "
+    // The nearest nested items show how deep a level is: around `k`, then below it.
+    let near = k
+    while near != NONE && o.all[near].up == NONE { near = if near > 0 && o.all[near - 1].kind == .Item { near - 1 } else { NONE } }
+    if near == NONE {
+        for j in k..o.all.len() { if o.all[j].kind != .Item { break }; if o.all[j].up != NONE { near = j; break } }
+    }
+    if near != NONE {
+        let deep = pad_of(b.line(o.all[near].first))
+        let up = pad_of(b.line(o.all[o.all[near].up].first))
+        if deep.starts_with(up) && deep.len() > up.len() { unit = deep[up.len()..].clone() }
+    } else if own.starts_with("\t") { unit = "\t" }
+    let mark = marker_width(b.line(o.all[k].first)[own.len()..])
+    if !unit.contains("\t") { while unit.len() < mark { unit.push(" ") } }
+    own.push(unit)
+    own
+}
+
+/// Where a run goes with ⌥↑ and ⌥↓: before which line, and at what level. It trades places with the
+/// block beside it, or as near as `levels` has it; the first or last one in an item goes out of it. Others step over a whole list.
+pub fn Blocks.step(o: Blocks, r: Run, down: bool) -> Option<(u64, u32)> {
+    let k = o.from_line(r.first)
+    if k >= o.all.len() || !o.is_loose(r) { return .None }
+    let up = o.all[k].up
+    let cols = o.all[k].indent
+    let items = o.all_items(r)
+    let out = if up == NONE { cols } else { o.all[up].indent }
+    if down {
+        let next = o.from_line(r.end)
+        if next >= o.all.len() { return if up == NONE { .None } else { .Some((o.lines, out)) } }
+        if o.all[next].up != up { return .Some((o.all[next].first, out)) }
+        let z = o.past(next)
+        if !items { while o.all[z - 1].kind == .Item && z < o.all.len() && o.all[z].kind == .Item { z += 1 } }
+        if o.all[next].open { return .None }
+        return .Some((if z < o.all.len() { o.all[z].first } else { o.lines }, cols))
+    }
+    let above = o.sibling_above(k)
+    if above == NONE { return if up == NONE { .None } else { .Some((o.all[up].first, out)) } }
+    if !items { while o.all[above].kind == .Item && above > 0 && o.all[above - 1].kind == .Item { above -= 1 } }
+    .Some((o.all[above].first, cols))
+}
+
+// ---- Lines
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn blank(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if !is_blank(c) { return false } }
+    true
+}
+
+priv fn pad_of(s: str) -> str {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && is_blank(b[i]) { i += 1 }
+    s[..i].clone()
+}
+
+priv fn columns(s: str) -> u32 {
+    let b: [u8] = s
+    let w: u32 = 0
+    for c in b { if c == '\t' { w = w / 4 * 4 + 4 } else if c == ' ' { w += 1 } else { break } }
+    w
+}
+
+/// How wide `- ` or `10. ` is, at most 4 for one with more blanks after it.
+priv fn marker_width(s: str) -> u64 {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && !is_blank(b[i]) { i += 1 }
+    i + 1
+}
+
+/// `s` moved from an indentation of `was` columns to `pad`. What is indented less goes to `pad`.
+priv fn moved_line(s: str, was: u32, pad: str) -> str {
+    let b: [u8] = s
+    let w: u32 = 0
+    let i: u64 = 0
+    while i < b.len() && w < was && is_blank(b[i]) {
+        w = if b[i] == '\t' { w / 4 * 4 + 4 } else { w + 1 }
+        i += 1
+    }
+    if i == b.len() { return s.clone() }
+    let out = pad.clone()
+    // The part of a tab that went too far.
+    while w > was { out.push(" "); w -= 1 }
+    out.push(s[i..])
+    out
+}
+
+/// The number of an item and the bytes it takes, with the sign after it.
+priv fn number(s: str) -> Option<(u64, u64, u64, u8)> {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && is_blank(b[i]) { i += 1 }
+    let from = i
+    let n: u64 = 0
+    while i < b.len() && i - from < 9 && b[i] >= '0' && b[i] <= '9' { n = n * 10 + (b[i] - '0').to_u64(); i += 1 }
+    if i == from || i >= b.len() || (b[i] != '.' && b[i] != ')') { return .None }
+    .Some((n, from, i, b[i]))
+}
+
+// ---- Changes
+
+/// Whether two blocks without a blank line between them would read as one, in other apps too.
+priv fn melts(above: Kind, below: Kind) -> bool {
+    match above {
+        .Text => below is .Text | .Item | .Table | .Rule
+        .Item => below is .Text | .Table
+        .Quote | .Table => below is .Text | .Quote | .Table
+        _ => false
+    }
+}
+
+/// Blank lines between two blocks that were not beside each other. `airy`: there were some around them.
+priv fn air(above: Kind, below: Kind, airy: bool) -> u64 {
+    if melts(above, below) || (airy && !(above == .Item && below == .Item)) { 1 } else { 0 }
+}
+
+/// A note on its way to a `Plan`.
+priv struct Draft { lines: Vec<str> = [], from: Vec<u64> = [] }
+
+priv fn Draft.add(mut d: Draft, b: core.buffer.Buffer, from: u64, to: u64) {
+    for i in from..to { d.lines.push(b.line(i).to_owned()); d.from.push(i) }
+}
+
+priv fn Draft.space(mut d: Draft, n: u64) { for _ in 0..n { d.lines.push(""); d.from.push(NONE) } }
+
+/// The blank lines `from..to`, or `n` of them.
+priv fn Draft.keep(mut d: Draft, b: core.buffer.Buffer, from: u64, to: u64, n: u64) {
+    let have = std.num.min(n, to - from)
+    d.add(b, from, from + have)
+    d.space(n - have)
+}
+
+/// `---` on the first line would start the properties.
+priv fn Draft.guard(mut d: Draft, body: u64, mut run: Run) {
+    if body > 0 || d.lines.is_empty() || !d.lines[0].starts_with("---") || d.lines[0].trim() != "---" { return }
+    assert (try d.lines.insert(0, "")).is_ok()
+    assert (try d.from.insert(0, NONE)).is_ok()
+    run = Run { first: run.first + 1, end: run.end + 1 }
+}
+
+/// What is around a run: one past the text above it, and the line of the text below it.
+priv fn Blocks.edges(o: Blocks, b: core.buffer.Buffer, r: Run) -> (u64, u64) {
+    let a = r.first
+    while a > o.body && blank(b.line(a - 1)) { a -= 1 }
+    let z = r.end
+    while z < o.lines && blank(b.line(z)) { z += 1 }
+    (a, z)
+}
+
+/// Puts what is left where a run was: the larger of the two spaces around it.
+priv fn Draft.close(mut d: Draft, o: Blocks, b: core.buffer.Buffer, r: Run) -> u64 {
+    let (a, z) = o.edges(b, r)
+    let over = r.first - a
+    let under = z - r.end
+    if z == o.lines { d.add(b, r.end, z); return z }
+    if a == o.body { d.add(b, a, r.first); return z }
+    if over == 0 && under == 0 { d.space(air(o.root_kind(a - 1), o.root_kind(z), false)) } else if over >= under { d.add(b, a, r.first) } else { d.add(b, r.end, z) }
+    z
+}
+
+/// What kind of block line `line` counts as for its neighbours.
+priv fn Blocks.root_kind(o: Blocks, line: u64) -> Kind {
+    let k = o.at(line)
+    if k == NONE { .Text } else { o.all[k].kind }
+}
+
+/// Moves `r` before line `at`, which is one of `places`, with its items at `level`. `.None` if that changes
+/// nothing, or would change what another block is.
+pub fn Blocks.move_to(o: Blocks, b: core.buffer.Buffer, r: Run, at: u64, level: Level) -> Option<Plan> {
+    if !o.is_loose(r) || (at > r.first && at < r.end) { return .None }
+    let (a, z) = o.edges(b, r)
+    let here = at == r.first || at == z || (at >= o.lines && z == o.lines)
+    let lines = o.at_level(b, r, level)
+    let d = Draft {}
+    let run = r
+    if here {
+        d.add(b, 0, r.first)
+        d.put(move lines, r)
+        d.add(b, r.end, o.lines)
+    } else {
+        // The space at the new place, between `top` and `below`.
+        let below = std.num.min(at, o.lines)
+        let top = below
+        while top > o.body && blank(b.line(top - 1)) { top -= 1 }
+        let airy = (a < r.first && a > o.body) || (z > r.end && z < o.lines) || below - top > 0
+        let first = o.root_kind(r.first)
+        let last = o.root_kind(r.end - 1)
+        let has_above = top > o.body
+        let has_below = below < o.lines
+        let over = if has_above { air(o.root_kind(top - 1), first, airy) } else { below - top }
+        let under = if has_below { air(last, o.root_kind(below), airy) } else { below - top }
+        if has_above && has_below {
+            // The space that was there stays: whole on one side at least.
+            let gap = below - top
+            if gap == 0 && over + under > 0 && !melts(o.root_kind(top - 1), first) && !melts(last, o.root_kind(below)) { over = 0; under = 0 }
+            if over > 0 || under == 0 { over = std.num.max(over, gap) } else { under = std.num.max(under, gap) }
+            if o.root_kind(top - 1) == .Item && first == .Item && last == .Item && o.root_kind(below) == .Item && gap > 0 { over = gap; under = gap }
+        }
+        if below <= r.first {
+            d.add(b, 0, top)
+            d.keep(b, top, below, over)
+            run.first = d.lines.len()
+            d.put(move lines, r)
+            run.end = d.lines.len()
+            d.space(under)
+            // Above the run the text was `below..a`; when nothing is between, the space there is this one.
+            d.add(b, below, a)
+            let after = d.close(o, b, r)
+            d.add(b, after, o.lines)
+        } else {
+            d.add(b, 0, a)
+            let after = d.close(o, b, r)
+            d.add(b, after, top)
+            if has_below { d.keep(b, top, below, over) } else { d.space(over) }
+            run.first = d.lines.len()
+            d.put(move lines, r)
+            run.end = d.lines.len()
+            if has_below { d.space(under); d.add(b, below, o.lines) } else { d.add(b, top, o.lines) }
+        }
+    }
+    d.guard(o.body, mut run)
+    o.finish(b, move d, run, .Some(r), .Some(r))
+}
+
+priv fn Draft.put(mut d: Draft, move lines: Vec<str>, r: Run) {
+    let i = r.first
+    for s in move lines { d.lines.push(move s); d.from.push(i); i += 1 }
+}
+
+/// The lines of a run with its items at `level`.
+priv fn Blocks.at_level(o: Blocks, b: core.buffer.Buffer, r: Run, level: Level) -> Vec<str> {
+    let was: u32 = 0
+    let shift = o.all_items(r)
+    if shift {
+        was = 0xFFFF
+        for k in o.tops(r) { was = std.num.min(was, o.all[k].indent) }
+        shift = was != level.cols
+    }
+    let out: Vec<str> = []
+    for i in r.first..r.end { if shift { out.push(moved_line(b.line(i).to_owned(), was, level.pad)) } else { out.push(b.line(i).to_owned()) } }
+    out
+}
+
+/// Puts a copy of `r` below it.
+pub fn Blocks.twice(o: Blocks, b: core.buffer.Buffer, r: Run) -> Option<Plan> {
+    if !o.is_loose(r) { return .None }
+    let (a, z) = o.edges(b, r)
+    let airy = (a < r.first && a > o.body) || (z > r.end && z < o.lines)
+    let d = Draft {}
+    d.add(b, 0, r.end)
+    d.space(air(o.root_kind(r.end - 1), o.root_kind(r.first), airy))
+    let run = Run { first: d.lines.len(), end: d.lines.len() + r.end - r.first }
+    for i in r.first..r.end { d.lines.push(b.line(i).to_owned()); d.from.push(NONE) }
+    d.add(b, r.end, o.lines)
+    o.finish(b, move d, run, .None, .Some(r))
+}
+
+/// Takes `r` away. The run of the plan is the block to select next, and empty if there are none.
+pub fn Blocks.without(o: Blocks, b: core.buffer.Buffer, r: Run) -> Option<Plan> {
+    let d = Draft {}
+    let (a, _) = o.edges(b, r)
+    d.add(b, 0, a)
+    let after = d.close(o, b, r)
+    let next = d.lines.len()
+    d.add(b, after, o.lines)
+    if d.lines.is_empty() { d.space(1) }
+    let run = Run { first: std.num.min(next, d.lines.len() - 1), end: 0 }
+    run.end = run.first
+    d.guard(o.body, mut run)
+    let .Some(p) = o.finish(b, move d, run, .Some(r), .None) else { return .None }
+    let now = read_lines(p.lines)
+    if now.cover(p.run.first, p.run.first) is .Some(n) { p.run = n }
+    p.sel = caret(p.run.first, 0)
+    .Some(move p)
+}
+
+priv fn caret(line: u64, col: u64) -> core.buffer.Sel {
+    let p = core.buffer.Pos { line, col }
+    core.buffer.Sel { anchor: p, head: p }
+}
+
+/// Numbers the lists that changed, and checks that every other block is what it was. `gone`: the run is
+/// no longer at its old place. `was`: the lines that the new run had.
+priv fn Blocks.finish(o: Blocks, b: core.buffer.Buffer, move d: Draft, run: Run, gone: Option<Run>, was: Option<Run>) -> Option<Plan> {
+    let now = read_lines(d.lines)
+    if !o.same_rest(now, d, run, gone, was) { return .None }
+    o.renumber(b, now, mut d, run, gone)
+    let same = d.lines.len() == o.lines
+    if same { for i in 0..o.lines { if d.lines[i] != b.line(i) { same = false; break } } }
+    if same { return .None }
+    let sel = caret(run.first, 0)
+    if was is .Some(w) {
+        // The caret stays where it was in the text, if it was in the blocks.
+        let h = b.sel.head
+        if h.line >= w.first && h.line < w.end && run.end - run.first == w.end - w.first {
+            let to = run.first + h.line - w.first
+            let tail = b.line(h.line).len() - std.num.min(h.col, b.line(h.line).len())
+            sel = caret(to, d.lines[to].len() - std.num.min(tail, d.lines[to].len()))
+        }
+    }
+    .Some(Plan { lines: std.mem.take(mut d.lines), from: std.mem.take(mut d.from), run, sel })
+}
+
+/// Whether the blocks outside the run are as they were, one by one and in the same items, and those of
+/// the run too, if there are any.
+priv fn Blocks.same_rest(o: Blocks, now: Blocks, d: Draft, run: Run, gone: Option<Run>, was: Option<Run>) -> bool {
+    if now.body != o.body { return false }
+    let left: Vec<u64> = []
+    for k in 0..o.all.len() {
+        let f = o.all[k].first
+        if gone is .Some(g) && f >= g.first && f < g.end { continue }
+        left.push(k)
+    }
+    let j: u64 = 0
+    // Where each old block is now.
+    let at: Vec<u64> = Vec.filled(o.all.len(), NONE)
+    for k in 0..now.all.len() {
+        let n = now.all[k]
+        if n.first >= run.first && n.first < run.end { continue }
+        if j == left.len() { return false }
+        let w = o.all[left[j]]
+        if d.from[n.first] != w.first || n.kind != w.kind || n.open != w.open { return false }
+        at[left[j]] = k
+        if w.up != NONE && at[w.up] != n.up { return false }
+        if w.up == NONE && n.up != NONE { return false }
+        j += 1
+    }
+    if j != left.len() { return false }
+    let .Some(w) = was else { return true }
+    let a = now.from_line(run.first)
+    let z = o.from_line(w.first)
+    let i: u64 = 0
+    while a + i < now.all.len() && now.all[a + i].first < run.end {
+        if z + i >= o.all.len() || now.all[a + i].kind != o.all[z + i].kind { return false }
+        if now.all[a + i].first - run.first != o.all[z + i].first - w.first || now.all[a + i].end - run.first != o.all[z + i].end - w.first { return false }
+        i += 1
+    }
+    z + i == o.from_line(w.end)
+}
+
+// ---- Numbers
+
+/// The items around item `k` that are numbered along with it: beside it, without another block between.
+priv fn Blocks.list_of(o: Blocks, k: u64, sign: |u64| -> u8) -> Vec<u64> {
+    let own = sign(o.all[k].first)
+    let from = k
+    loop {
+        let j = o.sibling_above(from)
+        if j == NONE || o.all[j].kind != .Item || sign(o.all[j].first) != own { break }
+        from = j
+    }
+    let out: Vec<u64> = []
+    let j = from
+    while j < o.all.len() && o.all[j].up == o.all[k].up && o.all[j].kind == .Item && sign(o.all[j].first) == own { out.push(j); j = o.past(j) }
+    out
+}
+
+/// The sign after the number of an item, 0 if it has none.
+priv fn sign_of(s: str) -> u8 { if number(s) is .Some((_, _, _, c)) { c } else { 0u8 } }
+priv fn number_of(s: str) -> u64 { if number(s) is .Some((n, _, _, _)) { n } else { 1 } }
+
+/// Counts on in each numbered list that the run left or is in now. A list keeps its first number, and one
+/// that repeats a number goes on doing so.
+priv fn Blocks.renumber(o: Blocks, b: core.buffer.Buffer, now: Blocks, mut d: Draft, run: Run, gone: Option<Run>) {
+    let lists: Vec<Vec<u64>> = []
+    let k = now.from_line(run.first)
+    while k < now.all.len() && now.all[k].first < run.end {
+        if now.all[k].kind != .Item { k = now.past(k); continue }
+        let list = now.list_of(k, { i => sign_of(d.lines[i]) })
+        k = now.past(list[list.len() - 1])
+        lists.push(move list)
+    }
+    if gone is .Some(g) {
+        for t in o.tops(g) {
+            // One of each list is enough.
+            let before = o.sibling_above(t)
+            let same = before != NONE && o.all[before].first >= g.first && o.all[before].kind == .Item && sign_of(b.line(o.all[before].first)) == sign_of(b.line(o.all[t].first))
+            if o.all[t].kind != .Item || same || sign_of(b.line(o.all[t].first)) == 0 { continue }
+            for q in o.list_of(t, { i => sign_of(b.line(i)) }) {
+                let line = o.all[q].first
+                if line >= g.first && line < g.end { continue }
+                // One of those that are left, at its new place.
+                let to = for i in now.all { if d.from[i.first] == line { break i.first } } else { NONE }
+                if to != NONE { lists.push(now.list_of(now.at(to), { i => sign_of(d.lines[i]) })) }
+                break
+            }
+        }
+    }
+    for list in lists {
+        if sign_of(d.lines[now.all[list[0]].first]) == 0 { continue }
+        // The first number and the step come from the old list of the first item that stayed.
+        let n: u64 = 1
+        let step: u64 = 1
+        for j in list {
+            let line = now.all[j].first
+            let from = d.from[line]
+            if from == NONE || (line >= run.first && line < run.end) { continue }
+            let old = o.list_of(o.at(from), { i => sign_of(b.line(i)) })
+            n = number_of(b.line(o.all[old[0]].first))
+            if old.len() > 1 && number_of(b.line(o.all[old[1]].first)) == n { step = 0 }
+            break
+        }
+        for j in list {
+            let line = now.all[j].first
+            if number(d.lines[line]) is .Some((have, from, to, _)) && have != n {
+                let s = d.lines[line][..from].clone()
+                s.push_u64(n)
+                s.push(d.lines[line][to..])
+                d.lines[line] = move s
+            }
+            n += step
+        }
+    }
+}
+
+// ---- Turning blocks into others
+
+/// Whether `turn` can do something with these blocks. A nested item stays an item, as anything else would
+/// end its list; a table only goes into a quote, a callout or code, and a rule stays a rule.
+pub fn Blocks.can_turn(o: Blocks, r: Run, to: To) -> bool {
+    if !o.is_loose(r) { return false }
+    for k in o.tops(r) {
+        let x = o.all[k]
+        if x.kind == .Rule || (x.up != NONE && !(to is .Bullet | .Ordered | .Task)) { return false }
+        if x.kind == .Table && !(to is .Quote | .Callout | .Code) { return false }
+    }
+    true
+}
+
+/// Turns each block into `to`; several become one quote, callout or block of code. What is nested in an item
+/// stays nested if it stays an item, and is moved out if it does not.
+pub fn Blocks.turn(o: Blocks, b: core.buffer.Buffer, r: Run, to: To) -> Option<Plan> {
+    if !o.can_turn(r, to) { return .None }
+    let made: Vec<str> = []
+    let tops = o.tops(r)
+    if to is .Quote | .Callout | .Code {
+        let all: Vec<str> = []
+        if tops.len() == 1 { all = plain(o.all[tops[0]], b, to is .Code) } else { for i in r.first..r.end { all.push(b.line(i).to_owned()) } }
+        made = wrapped(move all, to)
+    } else {
+        let end = r.first
+        for k in tops {
+            let x = o.all[k]
+            for i in end..x.first { made.push(b.line(i).to_owned()) }
+            end = x.end
+            let part = if x.kind == .Item { item_as(o, b, k, to) } else { shaped(plain(x, b, true), to, true) }
+            if !made.is_empty() && !part.is_empty() && !blank(made[made.len() - 1]) {
+                // Two that now read as one.
+                let both: Vec<str> = [made[made.len() - 1].clone(), part[0].clone()]
+                let seen = read_lines(both)
+                if seen.all.len() == 1 || melts(seen.all[0].kind, seen.all[1].kind) { made.push("") }
+            }
+            for s in move part { made.push(move s) }
+        }
+    }
+    let kinds = read_lines(made)
+    if kinds.all.is_empty() { return .None }
+    let head = kinds.all[0].kind
+    let foot = kinds.root_kind(kinds.all[kinds.all.len() - 1].end - 1)
+    let d = Draft {}
+    d.add(b, 0, r.first)
+    if r.first > o.body && !blank(b.line(r.first - 1)) && melts(o.root_kind(r.first - 1), head) { d.space(1) }
+    let run = Run { first: d.lines.len(), end: 0 }
+    // Lines keep the places they had, as far as there are as many.
+    let same = made.len() == r.end - r.first
+    let i = r.first
+    for s in move made { d.lines.push(move s); d.from.push(if same { i } else { NONE }); i += 1 }
+    run.end = d.lines.len()
+    if r.end < o.lines && !blank(b.line(r.end)) && melts(foot, o.root_kind(r.end)) { d.space(1) }
+    d.add(b, r.end, o.lines)
+    d.guard(o.body, mut run)
+    let .Some(p) = o.finish(b, move d, run, .Some(r), .None) else { return .None }
+    p.sel = caret(p.run.first, p.lines[p.run.first].len())
+    .Some(move p)
+}
+
+/// The lines of a block without the marks around them: a quote's `>` and callout, and code's fences.
+priv fn plain(x: Block, b: core.buffer.Buffer, all: bool) -> Vec<str> {
+    let lines = [b.line(i).to_owned() for i in x.first..x.end]
+    if x.kind == .Code && lines.len() > 1 { return [lines[i].clone() for i in 1..lines.len() - 1] }
+    if x.kind != .Quote { return lines }
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        let k = core.md.scan_line(lines[i], mut core.md.Carry.Body)
+        if i == 0 && core.md.callout_head(lines[0], k.content) is .Some(h) {
+            let title = lines[0][h.title.to_u64()..].clone()
+            // A callout without a title has nothing on its first line.
+            if title.is_empty() && lines.len() > 1 { continue }
+            lines[0] = "> $title"
+        }
+        out.push(if all { unquoted(lines[i]) } else { lines[i].clone() })
+    }
+    out
+}
+
+/// Without the outermost `>` and the blank after it.
+priv fn unquoted(s: str) -> str {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && is_blank(b[i]) { i += 1 }
+    if i == b.len() || b[i] != '>' { return s.clone() }
+    i += 1
+    if i < b.len() && b[i] == ' ' { i += 1 }
+    s[i..].clone()
+}
+
+/// `lines` as one quote, callout or block of code.
+priv fn wrapped(move lines: Vec<str>, to: To) -> Vec<str> {
+    let t = core.buffer.Buffer.from_text(std.text.join(lines, "\n"))
+    t.select_all()
+    if to is .Code { let _ = t.code_block(0) } else {
+        let quoted = [if core.md.scan_line(s, mut core.md.Carry.Body).block is .Quote(_) { s.clone() } else if s.is_empty() { ">" } else { "> $s" } for s in lines]
+        // Quotes among several blocks go a level deeper with the rest.
+        let any = for s in lines { if !(core.md.scan_line(s, mut core.md.Carry.Body).block is .Quote(_)) { break true } } else { false }
+        if any { quoted = [if s.is_empty() { ">" } else { "> $s" } for s in lines] }
+        t = core.buffer.Buffer.from_text(std.text.join(quoted, "\n"))
+        if to is .Callout { t.set_caret(core.buffer.Pos { line: 0, col: 0 }, false); let _ = t.callout(0) }
+    }
+    [t.line(i).to_owned() for i in 0..t.line_count()]
+}
+
+/// Each line with text as `to`.
+priv fn shaped(lines: Vec<str>, to: To, every: bool) -> Vec<str> {
+    let shape: core.buffer.Shape = match to {
+        .Heading(n) => .Heading(n)
+        .Bullet => .Bullet
+        .Ordered => .Ordered
+        .Task => .Task
+        _ => .Text
+    }
+    let t = core.buffer.Buffer.from_text(std.text.join(lines, "\n"))
+    if every { t.select_all() }
+    // Plain text of a quote or of code keeps the marks that it has of its own.
+    if !(shape is .Text) || !every || lines.len() == 1 { let _ = t.turn_into(shape, 0) }
+    [t.line(i).to_owned() for i in 0..t.line_count()]
+}
+
+/// An item as `to`: its own line changes, and what is nested in it moves out if there is no item left.
+priv fn item_as(o: Blocks, b: core.buffer.Buffer, k: u64, to: To) -> Vec<str> {
+    let x = o.all[k]
+    let line = b.line(x.first).to_owned()
+    let out = shaped([line], to, false)
+    let stays = to is .Bullet | .Ordered | .Task
+    if stays {
+        for i in x.first + 1..x.end { out.push(b.line(i).to_owned()) }
+        return out
+    }
+    // From the indentation of the nearest line in it to that of the item.
+    let least: u32 = 0xFFFF
+    for i in x.first + 1..x.end { if !blank(b.line(i)) { least = std.num.min(least, columns(b.line(i))) } }
+    for i in x.first + 1..x.end {
+        if i == x.first + 1 && !blank(b.line(i)) {
+            if to is .Text { out.push("") }
+        }
+        out.push(moved_line(b.line(i).to_owned(), least, ""))
+    }
+    out
+}
+
+// ---- On a buffer
+
+/// Makes a plan the text, as one undo step. Line endings stay where they are.
+pub fn put(mut b: core.buffer.Buffer, p: Plan) -> Option<core.buffer.Change> {
+    b.set_lines(0, b.line_count(), p.lines.clone(), p.sel)
+}

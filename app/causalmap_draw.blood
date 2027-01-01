@@ -1,0 +1,179 @@
+/// Paints a causal map: variables with bent arrows between them, each with its sign. Measures are those of the Obsidian
+/// plugin. All else about it (the camera, the mouse, the panel, the list of links) is that of a mind map.
+namespace app
+
+/// Of a loop that feeds itself, and of one that holds back.
+priv fn loop_color(balancing: bool) -> str { if balancing { "#16a085" } else { "#e67e22" } }
+
+/// So many arrows go on one canvas, which draws at most 128 triangles.
+priv const MOST_ARROWS: u64 = 120
+
+priv fn paint_causes(q: MapView, p: Palette, l: Lens, mut v: ui.View<Msg>) {
+    let whole = ui.Box { w: .Fixed { pt: l.w }, h: .Fixed { pt: l.h } }
+    let seen: Vec<u64> = []
+    for i in 0..q.causes.edges.len() {
+        let b = bow_of(q, i)
+        // The line stays inside its three points.
+        let x = std.f64.min(b.mx, std.f64.min(b.x1, b.x2)) - 10.0
+        let y = std.f64.min(b.my, std.f64.min(b.y1, b.y2)) - 10.0
+        let w = std.f64.max(b.mx, std.f64.max(b.x1, b.x2)) + 10.0 - x
+        let h = std.f64.max(b.my, std.f64.max(b.y1, b.y2)) + 10.0 - y
+        if l.shows(l.rect(core.mindmap.Spot { x, y, w, h })) { seen.push(i) }
+    }
+    v.stack("arrows", whole) { mut v =>
+        let from: u64 = 0
+        while from < seen.len() {
+            let to = std.num.min(from + MOST_ARROWS, seen.len())
+            v.canvas_static("a${from / MOST_ARROWS}", ui.Size { w: l.w, h: l.h }) { mut c => for i in from..to { put_arrow(q, p, l, seen[i], mut c) } }
+            from = to
+        }
+    }
+    v.stack("signs", whole) { mut v => if l.k >= 0.25 { for i in seen { paint_cause_sign(q, p, l, i, mut v) } } }
+    v.stack("cards", whole) { mut v => for i in q.placed.shown { paint_variable(q, p, l, i, mut v) } }
+}
+
+priv fn bow_of(q: MapView, i: u64) -> core.mindmap.Bow { core.mindmap.bow(q.placed.spots[q.causes.edges[i].from], q.placed.spots[q.causes.edges[i].to]) }
+
+fn Lens.point(l: Lens, x: f64, y: f64) -> ui.canvas.Pt { ui.canvas.Pt.new(l.x + x.to_f32() * l.k, l.y + y.to_f32() * l.k) }
+
+priv fn arrow_shade(q: MapView, i: u64) -> f32 { if q.lit is .None { 0.55 } else if q.lit_edges[i] { 1.0 } else { 0.07 } }
+
+priv fn put_arrow(q: MapView, p: Palette, l: Lens, i: u64, mut c: ui.canvas.Ctx) {
+    let b = bow_of(q, i)
+    let e = q.causes.edges[i]
+    let k = l.k
+    let ink = css_color(q.graph.nodes[e.from].color, p.muted).with_alpha(arrow_shade(q, i))
+    let far = std.f64.max(std.f64.hypot(b.x2 - b.mx, b.y2 - b.my), 1.0)
+    let ux = (b.x2 - b.mx) / far
+    let uy = (b.y2 - b.my) / far
+    let bx = b.x2 - ux * 9.0
+    let by = b.y2 - uy * 9.0
+    let st = ui.canvas.StrokeStyle { width: std.num.max(0.75, 2.0 * k), ink, dash_period: if e.minus { std.num.max(4.0, 11.0 * k) } else { 0.0 }, dash_duty: if e.minus { 0.55 } else { 1.0 }, caps: if e.minus { ui.CAP_DASH } else { 0 } }
+    // Up to the head only, whose point is finer than the line.
+    c.quad_bezier(l.point(b.x1, b.y1), l.point(b.mx, b.my), l.point(bx, by), st)
+    c.tri_solid(l.point(b.x2, b.y2), l.point(bx - uy * 4.5, by + ux * 4.5), l.point(bx + uy * 4.5, by - ux * 4.5), ink, 0)
+}
+
+priv fn paint_cause_sign(q: MapView, p: Palette, l: Lens, i: u64, mut v: ui.View<Msg>) {
+    let b = bow_of(q, i)
+    let k = l.k
+    let shade = if q.lit is .None { 1.0 } else { arrow_shade(q, i) }
+    let x = l.x + (0.25 * b.x1 + 0.5 * b.mx + 0.25 * b.x2).to_f32() * k
+    let y = l.y + (0.25 * b.y1 + 0.5 * b.my + 0.25 * b.y2).to_f32() * k
+    let r = 8.0 * k
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - r, y: y - r, w: r * 2.0, h: r * 2.0 }, fill: p.bg.with_alpha(shade), radius: r, border_w: std.num.max(0.5, k), border_color: p.line.with_alpha(shade) })
+    // Drawn, as the signs of a font sit at other heights in each.
+    let thick = std.num.max(0.75, 1.5 * k)
+    let ink = p.text.with_alpha(shade)
+    mark(mut v, x - 3.5 * k, y - thick / 2.0, 7.0 * k, thick, ink, 0.0)
+    if !q.causes.edges[i].minus { mark(mut v, x - thick / 2.0, y - 3.5 * k, thick, 7.0 * k, ink, 0.0) }
+}
+
+priv fn paint_variable(q: MapView, p: Palette, l: Lens, i: u64, mut v: ui.View<Msg>) {
+    let spot = q.placed.spots[i]
+    let r = l.rect(spot)
+    if !l.shows(r) { return }
+    let k = l.k
+    let n = q.graph.nodes[i]
+    let on = if q.lit is .Some(lit) { lit[i] } else { true }
+    let clear: f32 = if on { 1.0 } else { 0.18 }
+    let found = on && !q.find.trim().is_empty()
+    let _ = v.paint_rect(ui.PaintRect { at: r, fill: p.code_bg.with_alpha(clear), radius: 10.0 * k, border_w: std.num.max(0.75, (if found || n.path == q.chosen { 3.0 } else { 1.5 }) * k), border_color: (if found { p.accent } else { css_color(n.color, p.muted) }).with_alpha(clear) })
+    if q.lit_card(i) { ring(r, 10.0 * k, p, mut v) }
+    if k * 12.0 < 3.0 { return }
+    let lines = told(core.mindmap.cause_lines(n.title, spot.w), n.title)
+    let row = core.mindmap.CAUSE_LINE.to_f32() * k
+    let y = r.y + (r.h - lines.len().to_f32() * row) / 2.0
+    for a in lines {
+        line_of(mut v, a, r.x + 6.0 * k, y, r.w - 12.0 * k, row, core.mindmap.CAUSE_SIZE.to_f32() * k, ui.FACE_SEMIBOLD, p.text.with_alpha(clear), .Center)
+        y += row
+    }
+}
+
+// ---- What stands out
+
+/// A variable with those it is linked to by one arrow, or the loop that was picked.
+fn MapView.light_causes(mut v: MapView) {
+    let hot: Vec<bool> = Vec.filled(v.causes.edges.len(), false)
+    let on: Vec<bool> = Vec.filled(v.graph.nodes.len(), false)
+    let of = v.hover
+    if of is .None { of = v.graph.find(v.chosen) }
+    if of is .Some(i) && i < on.len() {
+        on[i] = true
+        for k in 0..hot.len() {
+            let e = v.causes.edges[k]
+            if e.from == i || e.to == i { hot[k] = true; on[e.from] = true; on[e.to] = true }
+        }
+    } else if v.causes.loop_named(v.loop_on) is .Some(k) {
+        for i in v.causes.loops[k].nodes { on[i] = true }
+        for i in v.causes.loops[k].edges { hot[i] = true }
+    } else { return }
+    v.lit = .Some(move on)
+    v.lit_edges = move hot
+}
+
+/// What the arrows of variable `i` say, for the list beside it.
+priv fn cause_rows(q: MapView, i: u64) -> Vec<LinkRow> {
+    let out: Vec<LinkRow> = []
+    for into in [true, false] {
+        let first = true
+        for e in q.causes.edges {
+            if (if into { e.to } else { e.from }) != i { continue }
+            if first { out.push(LinkRow { text: if into { "Affected by" } else { "Affects" } }); first = false }
+            let k = if into { e.from } else { e.to }
+            out.push(LinkRow { text: "${if e.minus { "−" } else { "+" }} ${q.graph.nodes[k].title}", node: .Some(k) })
+        }
+    }
+    out
+}
+
+/// The way round a loop, for the name of its row.
+priv fn loop_way(q: MapView, l: core.mindmap.Loop) -> str {
+    let names = [q.graph.nodes[i].title.clone() for i in l.nodes]
+    if !names.is_empty() { let first = names[0].clone(); names.push(move first) }
+    "${if l.balancing { "Balancing" } else { "Reinforcing" }} loop: ${std.text.join(names, " → ")}"
+}
+
+/// The loops and the kinds of variables, in the panel. Returns where the next group goes.
+fn MapView.put_causes(v: MapView, mut out: Vec<RailItem>, y0: f32) -> f32 {
+    let w = RAIL_W - 24.0
+    let y = y0
+    if !v.causes.loops.is_empty() {
+        out.push(RailItem { x: 0.0, y, w, h: 18.0, what: .Heading("Loops") })
+        y += 20.0
+        for l in v.causes.loops {
+            out.push(RailItem { x: 0.0, y, w, h: CHIP_H, dot: loop_color(l.balancing), tip: loop_way(v, l), what: .Do { text: clip(if l.label.is_empty() { l.name } else { "${l.name} · ${l.label}" }, 29), act: .Loop(l.name.clone()), on: v.loop_on == l.name, wide: true } })
+            y += CHIP_H + 2.0
+        }
+        y += 10.0
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..v.graph.nodes.len() {
+        let kind = v.causes.kinds[i].clone()
+        if kind.is_empty() || !seen.insert(kind.clone()) { continue }
+        if seen.len() == 1 { out.push(RailItem { x: 0.0, y, w, h: 18.0, what: .Heading("Types") }); y += 20.0 }
+        out.push(RailItem { x: 0.0, y, w, h: 18.0, dot: v.graph.nodes[i].color.clone(), what: .Key(clip(kind, 29)) })
+        y += 20.0
+    }
+    if seen.len() > 0 { y += 10.0 }
+    y
+}
+
+// ---- Keys
+
+/// The nearest variable in the direction of an arrow key. What lies straight that way comes before what is aside.
+fn MapView.toward(v: MapView, i: u64, w: Way) -> Option<u64> {
+    let here = v.placed.spots[i]
+    let best: Option<u64> = .None
+    let least: f64 = 0.0
+    for k in v.placed.shown {
+        let q = v.placed.spots[k]
+        let dx = q.x + q.w / 2.0 - here.x - here.w / 2.0
+        let dy = q.y + q.h / 2.0 - here.y - here.h / 2.0
+        let (along, aside) = match w { .Left => (0.0 - dx, dy), .Right => (dx, dy), .Up => (0.0 - dy, dx), _ => (dy, dx) }
+        if k == i || along < 1.0 { continue }
+        let far = along + std.f64.abs(aside) * 2.0
+        if best is .None || far < least { best = .Some(k); least = far }
+    }
+    best
+}

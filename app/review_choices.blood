@@ -1,0 +1,53 @@
+/// Discovery is read-only. Comparisons follow the named ref as commits arrive.
+/// Opening a checkout also requires the exact revision the user chose.
+namespace app
+
+pub struct ReviewChoice { pub name: str, pub detail: str, pub query: ReviewQuery, pub revision: str = "" }
+
+fn choice_guard(home: core.checkouts.Tree, tree: core.checkouts.Tree) -> Option<str> needs { std.sys.Fs } {
+    let a = checkout_key(home.root)?
+    let b = if home.root == tree.root { a.clone() } else { checkout_key(tree.root)? }
+    .Some(git_digest("$a\0${home.branch}\0$b\0${tree.branch}"))
+}
+
+pub fn review_choices(program: Option<str>, root: str) -> Vec<ReviewChoice> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(git) = program else { return [] }
+    let dir = review_canonical(root)
+    if core.checkouts.within("/", dir).is_none() || (std.sys.Fs.resolve(dir) ?? "") != dir { return [] }
+    let .Some((place, _)) = core.git.around(dir) else { return [] }
+    let at = place.top.clone()
+    let .Some(raw) = run_git(git, at, ["worktree", "list", "--porcelain", "-z"], 1_048_576) else { return [] }
+    let trees = core.checkouts.trees(raw)
+    let home = core.checkouts.Tree {}
+    for tree in trees { if tree.root == at { home = tree.clone(); break } }
+    if home.root.is_empty() { return [] }
+    let .Some(guard) = choice_guard(home, home) else { return [] }
+    let out: Vec<ReviewChoice> = []
+    for tree in trees {
+        if out.len() >= 128 { break }
+        let .Some(identity) = choice_guard(home, tree) else { continue }
+        let source = if tree.root == at || core.review_git.nonzero(home.revision).is_empty() { "HEAD" } else { "Fork with ${home.branch}" }
+        out.push(ReviewChoice {
+            name: tree.branch.clone(), revision: tree.revision.clone(), detail: "Worktree · $source → disk · ${tree.root}"
+            query: ReviewQuery { root: at.clone(), scope: "tree", base: tree.root.clone(), guard: identity.clone() }
+        })
+    }
+    let .Some(refs) = run_git(git, at, ["for-each-ref", "--count=512", "--sort=-committerdate", "--format=%(refname)%00%(objectname)", "refs/heads/"], 1_048_576) else { return out }
+    let main = if refs.starts_with("refs/heads/main\0") || refs.contains("\nrefs/heads/main\0") { "main" }
+        else if refs.starts_with("refs/heads/master\0") || refs.contains("\nrefs/heads/master\0") { "master" } else { "" }
+    for line in refs.split("\n") {
+        let .Some(ref) = (try std.text.split_once(line, "\0")).ok() else { continue }
+        if !ref.before.starts_with("refs/heads/") || !core.review_git.oid(ref.after) { continue }
+        let name = ref.before[11..].clone()
+        let current = name == home.branch
+        let latest = current && (main.is_empty() || main == name) || core.review_git.nonzero(home.revision).is_empty()
+        let base = if current { "refs/heads/$main" } else { "HEAD" }
+        let about = if latest { "Latest commit" } else if current { "Fork with $main → $name" } else { "Fork with ${home.branch} → $name" }
+        out.push(ReviewChoice {
+            name, revision: ref.after.clone(), detail: "Branch · $about · ${review_short(ref.after)}"
+            query: ReviewQuery { root: at.clone(), scope: if latest { "commit" } else { "branch" },
+                base: if latest { "" } else { base.clone() }, tip: ref.before.clone(), guard: guard.clone() }
+        })
+    }
+    out
+}

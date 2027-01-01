@@ -1,0 +1,186 @@
+/// The part of a note that `![[Note]]` or `![[Note#Heading]]` stands for.
+namespace core.sections
+
+/// What follows the name in a link's target.
+@derive(Eq, Show)
+pub enum Place { Whole, Heading(str), Block }
+
+/// Bytes `from..to` of a note, which start on line `line` and take `lines` lines. The last line
+/// break is left out. `lines` is 0 if there is nothing but blank lines.
+@derive(Copy, Eq, Show)
+pub struct Part { pub from: u64, pub to: u64, pub line: u64, pub lines: u64 }
+
+/// Reads `Note`, `Note#Heading`, `Note#Heading#Heading below it` and `Note#^block`.
+pub fn place(target: str) -> Place {
+    let b: [u8] = target
+    let at = std.bytes.find_byte(b, 0, b.len(), '#')
+    if at == b.len() || target[at + 1..].trim().is_empty() { return .Whole }
+    let end = std.bytes.find_byte(b, 0, b.len(), '|')
+    if at >= end { return .Whole }
+    let rest = target[at + 1..end].trim().clone()
+    if rest.contains("%") {
+        let decoded = ""
+        if (try std.enc.push_percent_decode(mut decoded, rest)).is_ok() { rest = move decoded }
+    }
+    if rest.is_empty() { return .Whole }
+    if rest.starts_with("^") || rest.contains("#^") { .Block } else { .Heading(rest) }
+}
+
+priv struct Head { line: u64, level: u8, text: str }
+
+/// Where lines start, one more than there are, and the headings among them.
+priv struct Outline { starts: Vec<u64>, blank: Vec<bool>, heads: Vec<Head>, body: u64 }
+
+priv fn outline(text: str) -> Outline {
+    let b: [u8] = text
+    let out = Outline { starts: [], blank: [], heads: [], body: 0 }
+    let carry: core.md.Carry = .Start
+    let at: u64 = 0
+    let front: u64 = 0
+    let closed = false
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), '\n')
+        let stop = if end > at && b[end - 1] == '\r' { end - 1 } else { end }
+        let line: view str = text[at..stop]
+        let kind = core.md.scan_line(line, mut carry)
+        let n = out.starts.len()
+        if kind.block is .Front && n == front { front = n + 1; closed = n > 0 && line.trim() == "---" }
+        if kind.block is .Heading(level) {
+            out.heads.push(Head { line: n, level, text: line[kind.content.to_u64()..].clone() })
+        }
+        out.starts.push(at)
+        out.blank.push(line.trim().is_empty())
+        at = end + 1
+    }
+    out.starts.push(b.len())
+    if closed { out.body = front }
+    out
+}
+
+/// Lines `from..to` without the blank ones at both ends.
+priv fn Outline.part(o: Outline, text: str, from: u64, to: u64) -> Part {
+    let a = from
+    let z = to
+    while a < z && o.blank[a] { a += 1 }
+    while z > a && o.blank[z - 1] { z -= 1 }
+    let b: [u8] = text
+    let end = o.starts[z]
+    if z > a && end > 0 && b[end - 1] == '\n' { end -= 1 }
+    if z > a && end > 0 && b[end - 1] == '\r' { end -= 1 }
+    if a == z { end = o.starts[a] }
+    Part { from: o.starts[a], to: end, line: a, lines: z - a }
+}
+
+/// The whole note, without its properties.
+pub fn body(text: str) -> Part {
+    let o = outline(text)
+    o.part(text, o.body, o.blank.len())
+}
+
+/// The section under `heading`, down to the next heading that is not below it. `A#B` is the `B`
+/// inside `A`. Case, emphasis and the signs that a link can't hold make no difference; accents do,
+/// unless nothing matches without ignoring them.
+pub fn find(text: str, heading: str) -> Option<Part> {
+    let o = outline(text)
+    let names: Vec<str> = heading.split("#")
+    for loose in [false, true] {
+        let from: u64 = 0
+        let to = o.blank.len()
+        let next: u64 = 0
+        let found = false
+        for name in names {
+            let want = key(name, loose)
+            if want.is_empty() { continue }
+            found = false
+            for k in next..o.heads.len() {
+                if o.heads[k].line >= to { break }
+                if key(o.heads[k].text, loose) != want { continue }
+                from = o.heads[k].line
+                for j in k + 1..o.heads.len() {
+                    if o.heads[j].line >= to { break }
+                    if o.heads[j].level <= o.heads[k].level { to = o.heads[j].line; break }
+                }
+                next = k + 1
+                found = true
+                break
+            }
+            if !found { break }
+        }
+        if found { return .Some(o.part(text, from, to)) }
+    }
+    .None
+}
+
+/// What to write after `#` in a link to the heading on line `line`: its text without what a link can't
+/// hold, after the headings above it if that alone means another one. Empty if there is nothing to go by.
+pub fn name_of(text: str, line: u64) -> str {
+    let o = outline(text)
+    let k: u64 = 0
+    while k < o.heads.len() && o.heads[k].line != line { k += 1 }
+    if k == o.heads.len() { return "" }
+    let first = linkable(o.heads[k].text)
+    if first.is_empty() { return "" }
+    let name = first.clone()
+    let level = o.heads[k].level
+    loop {
+        if find(text, name) is .Some(p) && p.line == line { return name }
+        // The next one that it is in.
+        while k > 0 && o.heads[k].level >= level { k -= 1 }
+        if o.heads[k].level >= level { return first }
+        level = o.heads[k].level
+        let above = linkable(o.heads[k].text)
+        if !above.is_empty() { name = "$above#$name" }
+    }
+}
+
+/// `raw` as a reader sees it if `find` takes that for the same, without the signs that end a link's target.
+priv fn linkable(raw: str) -> str {
+    let spans: Vec<core.md.Span> = []
+    let text = core.outline.plain(raw, 0, mut spans)
+    if key(text, false) != key(raw, false) { text = raw.clone() }
+    let out = ""
+    for word in text.split_whitespace() {
+        let w = ""
+        for c in word.chars() {
+            let u: u32 = c
+            match u {
+                '#' | '|' | '^' | ':' | '%' | '[' | ']' | '\\' => if !w.is_empty() && !w.ends_with(" ") { w.push(" ") }
+                _ => w.push_char(c)
+            }
+        }
+        if w.trim().is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(w.trim())
+    }
+    out
+}
+
+/// A heading as it is compared.
+priv fn key(text: str, loose: bool) -> str {
+    let out = ""
+    let gap = false
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        i += d.len
+        match d.c {
+            '*' | '_' | '`' | '~' | '=' => {}
+            ' ' | '\t' | '#' | '|' | '^' | ':' | '%' | '[' | ']' | '\\' => gap = true
+            _ => {
+                if gap && !out.is_empty() { out.push(" ") }
+                gap = false
+                out.push_char(std.text.fold_char(d.c))
+            }
+        }
+    }
+    if loose { core.vault.bare(out) } else { out }
+}
+
+/// Resolve a remembered line to its surrounding heading without storing note text in sessions.
+pub fn around(text: str, line: u64) -> str {
+    let o = outline(text)
+    let name = ""
+    for h in o.heads { if h.line > line { break }; name = h.text.clone() }
+    let spans: Vec<core.md.Span> = []
+    core.outline.plain(name, 0, mut spans)
+}

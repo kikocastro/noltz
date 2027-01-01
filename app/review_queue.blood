@@ -1,0 +1,116 @@
+/// A fixed progress strip and search field sit above the virtualized rows.
+namespace app
+
+priv fn queue_tool(s: State, p: Palette, key: str, symbol: str, title: str, active: bool, move action: ReviewMsg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 6.0 })
+    v.stack(key, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.system_symbol("icon", symbol, 26.0, 13.0, 2, .Color { color: if active { p.accent } else { p.muted } })
+    }
+    on_press_named(mut v, s, .Changes(move action), title, "")
+    v.describe_label(title)
+}
+
+priv fn queue_header(s: State, p: Palette, d: ReviewDesk, mut v: ui.View<Msg>) {
+    let count = d.list.rows.len()
+    let done = d.done + d.hidden_done
+    let track = v.style(ui.Style { bg: .Some(p.line), radius: 2.0 })
+    let ink = v.style(ui.Style { bg: .Some(p.accent), radius: 2.0 })
+    v.row("progress", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+        fitted(mut v, "count", "$done of $count reviewed", .Fill, 13.0, ui.FACE_SEMIBOLD, p.text)
+        queue_tool(s, p, "group", if d.group == 0 { "list.bullet" } else { "folder" }, "Group by · ${REVIEW_GROUPS[d.group]}", d.group != 2, .Menu("groups"), mut v)
+        queue_tool(s, p, "kind", "line.3.horizontal.decrease.circle", "Filter · ${REVIEW_KINDS[d.kind]}", d.kind != 0, .Menu("kinds"), mut v)
+    }
+    v.row("track", ui.Box { h: .Fixed { pt: 3.0 }, style: track }) { mut v =>
+        if done > 0 && count > 0 {
+            let pt = (s.review_rail() - 24.0) * done.to_f32() / count.to_f32()
+            v.rect("filled", ui.Box { w: .Fixed { pt }, h: .Fill, style: ink })
+        }
+    }
+    v.spacer("air", .Fill, .Fixed { pt: 10.0 })
+    let st = v.style(ui.Style { bg: .Some(p.bg), radius: 7.0, pad: ui.Insets.xy(8.0, 0.0),
+        border_w: if d.queue_focus { 1.0 } else { 0.0 }, border: .Some(p.accent) })
+    v.row("find", ui.Box { h: .Fixed { pt: 30.0 }, style: st, gap: 6.0, align: .Center }) { mut v =>
+        v.system_symbol("icon", "magnifyingglass", 14.0, 11.0, 2, .Color { color: p.muted })
+        let hint = if d.kind == 0 { "Filter files" } else { "Filter · ${REVIEW_KINDS[d.kind]}" }
+        if d.queue_focus {
+            let field = v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(p.text), caret_ink: .Some(p.accent) })
+            v.field("text", hint, d.filter, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: field }) { move text => .Changes(.Search(move text)) }
+            v.on_key(.Up, ui.Mods {}, .Changes(.QueueStep(false)))
+            v.on_key(.Down, ui.Mods {}, .Changes(.QueueStep(true)))
+            v.on_key(.Enter, ui.Mods {}, .Changes(.Queue))
+            v.on_key(.Escape, ui.Mods {}, .Changes(.Escape))
+            v.on_key(.Tab, ui.Mods {}, .Changes(.Queue))
+        } else {
+            fitted(mut v, "q", if d.filter.is_empty() { hint.clone() } else { d.filter.clone() }, .Fill, 12.5, ui.FACE_REGULAR, if d.filter.is_empty() { p.muted } else { p.text })
+        }
+        if !d.filter.is_empty() || d.kind != 0 {
+            label(mut v, "hits", "${d.order.len()}", 11.5, ui.FACE_MEDIUM, p.muted)
+            if !d.filter.is_empty() { queue_tool(s, p, "clear", "xmark.circle.fill", "Clear search", false, .Search(""), mut v) }
+        } else { label(mut v, "key", if d.queue_focus { "↑ ↓" } else { "⌘F" }, 11.5, ui.FACE_REGULAR, p.muted) }
+    }
+    if !d.queue_focus { v.on_click(.Changes(.Queue)) }
+    v.spacer("gap", .Fill, .Fixed { pt: 5.0 })
+}
+
+priv fn queue_folder(s: State, p: Palette, d: ReviewDesk, f: ReviewFile, k: u64, mut v: ui.View<Msg>) {
+    let group = d.folders[k]
+    let closed = d.folded(k)
+    let contains = d.pos >= group.start && d.pos < group.start + group.count
+    let project = std.path.file_name(f.root) ?? f.root.clone()
+    let parent = std.path.parent(f.path) ?? ""
+    let path = match d.group {
+        1 => project.clone()
+        2 => if parent.is_empty() || parent == "." { project.clone() } else if f.root == d.query.root { parent.clone() } else { "$project / $parent" }
+        4 => review_short(f.commit)
+        _ => f.group_name(d.group)
+    }
+    let st = v.style(ui.Style { pad: ui.Insets.xy(5.0, 0.0), hover_bg: .Some(p.hover), radius: 6.0 })
+    v.row_at("directory", group.start, ui.Box { h: .Fixed { pt: REVIEW_FOLDER_H }, align: .Center, gap: 7.0, style: st }) { mut v =>
+        v.system_symbol("icon", if closed { "chevron.right" } else { "chevron.down" }, 12.0, 10.0, 2, .Color { color: p.muted })
+        fitted(mut v, "name", if path.is_empty() { "Other" } else { core.review.visible(path) }, .Fill, 12.5, ui.FACE_SEMIBOLD, if closed && contains { p.accent } else { p.text })
+        label(mut v, "count", "${group.count}", 11.5, ui.FACE_MEDIUM, p.muted)
+    }
+    let action = if closed { "Expand" } else { "Collapse" }
+    let title = if d.group == 2 { "${f.root}/$parent" } else { path.clone() }
+    on_press_named(mut v, s, .Changes(.Fold(group.start)), "$action $title", "")
+    v.describe_label("$action $title · ${group.count}")
+}
+
+priv fn queue_file(s: State, p: Palette, d: ReviewDesk, f: ReviewFile, k: u64, mut v: ui.View<Msg>) {
+    let on = k == d.pos
+    let checked = d.reviewed[d.order[k]]
+    let bg = if on { p.side.over_srgb(p.accent, 0.16) } else { p.side }
+    let left = if d.group == 0 { 8.0 } else { 23.0 }
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if on { bg } else { p.hover }), radius: 7.0,
+        pad: ui.Insets { left, top: 0.0, right: 7.0, bottom: 0.0, specified: true } })
+    v.row_at("file", k, ui.Box { h: .Fixed { pt: REVIEW_FILE_H }, align: .Center, style: st, gap: 8.0 }) { mut v =>
+        let icon = if checked { "checkmark.circle.fill" } else { match f.kind { "Added" | "Untracked" => "plus.circle", "Deleted" => "minus.circle", "Renamed" => "arrow.right.circle", "Conflict" => "exclamationmark.triangle", _ => "doc.text" } }
+        let status = if checked { p.good } else if f.kind == "Conflict" { p.warning } else if on { p.accent } else { p.muted }
+        v.system_symbol("icon", icon, 16.0, 13.0, 1, .Color { color: status })
+        let title = if d.query.scope == "history" { if f.subject.is_empty() { review_short(f.commit) } else { f.subject.clone() } }
+            else if d.group == 2 { std.path.file_name(f.path) ?? f.path.clone() } else { f.path.clone() }
+        fitted(mut v, "title", core.review.visible(title), .Fill, 13.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { p.accent } else if checked { p.muted } else { p.text })
+        if f.subject.starts_with("Overlap") { label(mut v, "overlap", "Overlap", 11.0, ui.FACE_MEDIUM, p.warning) }
+        else if d.query.scope == "history" { label(mut v, "date", f.date, 11.0, ui.FACE_REGULAR, p.muted) }
+    }
+    on_press_named(mut v, s, .Changes(.File(k)), "${f.root}/${f.path} · ${f.kind} · ${f.subject}", "")
+    v.describe_label("${f.kind} ${f.path} ${f.branch}")
+}
+
+fn review_queue(s: State, p: Palette, d: ReviewDesk, mut v: ui.View<Msg>) {
+    let pad = v.style(ui.Style { bg: .Some(p.side), pad: ui.Insets.xy(12.0, 8.0), clip_children: true })
+    v.col("queue", ui.Box { w: .Fixed { pt: s.review_rail() }, h: .Fill, style: pad }) { mut v =>
+        queue_header(s, p, d, mut v)
+        let until = d.folder_end(s.win_h)
+        let k = d.first
+        while k < until {
+            let f = d.list.rows[d.order[k]]
+            if !d.folders.is_empty() && (k == d.first || d.folders[k].start == k) { queue_folder(s, p, d, f, k, mut v) }
+            if !d.folded(k) { queue_file(s, p, d, f, k, mut v) }
+            k = d.queue_neighbor(k, true)
+        }
+        if d.order.is_empty() && !d.list.rows.is_empty() { label(mut v, "empty", "No matching files", 13.0, ui.FACE_REGULAR, p.muted) }
+        v.space()
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => if e.kind is .Wheel { dy, .. } { .Send(.Changes(.ListScroll(dy))) } else { .Pass } }
+}

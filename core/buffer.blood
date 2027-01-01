@@ -1,0 +1,1637 @@
+/// The open document: text, selection, editing commands and undo. See `docs/architecture.md`.
+///
+/// Text is a vector of lines without their line endings; each line remembers whether it ended in
+/// CRLF, so `text` gives back exactly the bytes that were loaded. A final newline shows up as an
+/// empty last line, which is also where the caret can go.
+namespace core.buffer
+
+/// `col` is a byte offset in the line.
+@derive(Copy, Eq, Ord, Show)
+pub struct Pos { pub line: u64, pub col: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Sel { pub anchor: Pos, pub head: Pos }
+
+@derive(Copy, Eq, Show)
+pub enum Move { Left, Right, WordLeft, WordRight, LineStart, LineEnd, Up, Down, DocStart, DocEnd }
+
+/// Lines `first..first+old` were replaced by `first..first+new`.
+@derive(Copy, Eq, Show)
+pub struct Change { pub first: u64, pub old: u64, pub new: u64 }
+
+/// `crlf` is the ending after this line. It means nothing on the last line until a line follows it.
+@derive(Eq)
+priv struct Row { text: str, crlf: bool }
+
+/// Lines `first..first+count` of the document stand where `rows` stood. Undo and redo both swap them.
+priv struct Entry { first: u64, count: u64, rows: Vec<Row>, before: Sel, after: Sel }
+
+/// What the newest undo entry is, so that the next edit can join it.
+@derive(Copy, Eq)
+priv enum Group { Closed, Typing { space: bool }, Erasing { left: bool } }
+
+/// Where Up and Down want to be: `col` counts grapheme clusters. Only valid while the head is `at`.
+@derive(Copy)
+priv struct Goal { at: Pos, col: u64 }
+
+pub struct Buffer {
+    pub sel: Sel
+    pub rev: u64
+    /// While on, the text can't change; the caret and selection still move.
+    pub locked: bool = false
+    /// An edit was refused by `locked`. Whoever tells the person clears it.
+    pub refused: bool = false
+    priv rows: Vec<Row>
+    priv crlf: bool
+    priv undos: Vec<Entry>
+    priv redos: Vec<Entry>
+    priv held: u64
+    priv group: Group
+    priv goal: Option<Goal>
+}
+
+/// Undo and redo together keep about this many bytes. The newest entry always stays.
+priv const MAX_HISTORY: u64 = 67_108_864
+priv const TAB: u64 = 4
+/// How far up `newline` looks for the parent of a nested item.
+priv const MAX_PARENT_SCAN: u64 = 2000
+
+// ---- Loading and reading ----
+
+pub fn Buffer.from_text(text: str) -> Buffer {
+    let rows: Vec<Row> = []
+    let bytes: [u8] = text
+    let start: u64 = 0
+    let crlfs: u64 = 0
+    while start <= text.len() {
+        let nl = std.text.find_byte_in(text, start, text.len(), '\n')
+        if nl == text.len() { break }
+        let crlf = nl > start && bytes[nl - 1] == '\r'
+        let end = if crlf { nl - 1 } else { nl }
+        if crlf { crlfs += 1 }
+        rows.push(Row { text: text[start..end].clone(), crlf })
+        start = nl + 1
+    }
+    let crlf = crlfs * 2 > rows.len()
+    rows.push(Row { text: text[start..].clone(), crlf })
+    let zero = Pos { line: 0, col: 0 }
+    Buffer {
+        sel: Sel { anchor: zero, head: zero }, rev: 0, rows: move rows, crlf
+        undos: [], redos: [], held: 0, group: .Closed, goal: .None
+    }
+}
+
+pub fn Buffer.text(b: Buffer) -> str {
+    let size: u64 = 0
+    for r in b.rows { size += r.text.len() + 2 }
+    let out = ""
+    out.reserve(size)
+    let last = b.rows.len() - 1
+    for i in 0..b.rows.len() {
+        out.push(b.rows[i].text)
+        if i < last { out.push(if b.rows[i].crlf { "\r\n" } else { "\n" }) }
+    }
+    out
+}
+
+/// At least 1. Text that ends in a newline has an empty last line.
+pub fn Buffer.line_count(b: Buffer) -> u64 { b.rows.len() }
+
+/// Line `i` without its ending. Traps past the end.
+pub fn Buffer.line(b: Buffer, i: u64) -> view str { b.rows[i].text }
+
+/// Lines are joined with `\n`, whatever the document uses.
+pub fn Buffer.selected_text(b: Buffer) -> str {
+    let s = clamp_sel(b, b.sel)
+    range_text(b, low(s), high(s))
+}
+
+priv fn range_text(b: Buffer, from: Pos, to: Pos) -> str {
+    let out = ""
+    for i in from.line..=to.line {
+        let len = b.rows[i].text.len()
+        let a = if i == from.line { from.col } else { 0 }
+        let z = if i == to.line { to.col } else { len }
+        if i > from.line { out.push("\n") }
+        out.push(b.rows[i].text[a..z])
+    }
+    out
+}
+
+// ---- Positions ----
+
+priv fn low(s: Sel) -> Pos { if s.anchor < s.head { s.anchor } else { s.head } }
+priv fn high(s: Sel) -> Pos { if s.anchor < s.head { s.head } else { s.anchor } }
+priv fn is_caret(s: Sel) -> bool { s.anchor == s.head }
+priv fn caret_at(p: Pos) -> Sel { Sel { anchor: p, head: p } }
+
+/// `s` with its low end at `lo` and its high end at `hi`, in the same direction.
+priv fn with_ends(s: Sel, lo: Pos, hi: Pos) -> Sel {
+    if s.anchor < s.head { Sel { anchor: lo, head: hi } } else { Sel { anchor: hi, head: lo } }
+}
+
+priv fn doc_end(b: Buffer) -> Pos {
+    let line = b.rows.len() - 1
+    Pos { line, col: b.rows[line].text.len() }
+}
+
+/// The grapheme boundary at `col`, or the nearest one before it (after it if `up`).
+priv fn snap(s: str, col: u64, up: bool) -> u64 {
+    if col >= s.len() { return s.len() }
+    let b: [u8] = s
+    // Between two ASCII bytes there is always a boundary (a line never holds `\n`).
+    let at = col
+    while at > 0 && (b[at - 1] >= 128 || b[at] >= 128) { at -= 1 }
+    while at < col {
+        let next = std.text.next_grapheme(s, at)
+        if next > col { return if up { next } else { at } }
+        at = next
+    }
+    at
+}
+
+priv fn clamp(b: Buffer, p: Pos, up: bool) -> Pos {
+    if p.line >= b.rows.len() { return doc_end(b) }
+    Pos { line: p.line, col: snap(b.rows[p.line].text, p.col, up) }
+}
+
+priv fn clamp_sel(b: Buffer, s: Sel) -> Sel {
+    Sel { anchor: clamp(b, s.anchor, false), head: clamp(b, s.head, false) }
+}
+
+@derive(Copy, Eq)
+priv enum Class { Space, Word, Other }
+
+priv fn class_at(s: str, at: u64) -> Class {
+    let c = std.text.decode_char(s, at).c
+    if std.text.is_alphanumeric(c) { return .Word }
+    let u: u32 = c
+    if u == '_' { return .Word }
+    if std.text.is_whitespace(c) { .Space } else { .Other }
+}
+
+/// Letters, digits and `_`, plus an apostrophe between two of them.
+priv fn is_word(s: str, at: u64) -> bool {
+    if class_at(s, at) == .Word { return true }
+    let c: u32 = std.text.decode_char(s, at).c
+    if c != '\'' && c != '\u{2019}' { return false }
+    if at == 0 { return false }
+    let next = std.text.next_grapheme(s, at)
+    next < s.len() && class_at(s, next) == .Word && class_at(s, std.text.prev_grapheme(s, at)) == .Word
+}
+
+/// The word that contains or touches `col`.
+priv fn word_range(s: str, col: u64) -> Option<(u64, u64)> {
+    let lo = word_start(s, col)
+    let hi = word_end(s, col)
+    if lo < hi { .Some((lo, hi)) } else { .None }
+}
+
+priv fn word_start(s: str, col: u64) -> u64 {
+    let at = col
+    while at > 0 {
+        let prev = std.text.prev_grapheme(s, at)
+        if !is_word(s, prev) { break }
+        at = prev
+    }
+    at
+}
+
+priv fn word_end(s: str, col: u64) -> u64 {
+    let at = col
+    while at < s.len() && is_word(s, at) { at = std.text.next_grapheme(s, at) }
+    at
+}
+
+/// Past the next word in this line, or the end of the line if there is none.
+priv fn next_word_end(s: str, col: u64) -> u64 {
+    let at = col
+    while at < s.len() && !is_word(s, at) { at = std.text.next_grapheme(s, at) }
+    word_end(s, at)
+}
+
+priv fn prev_word_start(s: str, col: u64) -> u64 {
+    let at = col
+    while at > 0 {
+        let prev = std.text.prev_grapheme(s, at)
+        if is_word(s, prev) { break }
+        at = prev
+    }
+    word_start(s, at)
+}
+
+/// The caret goes on to the next line with a word, as in native Mac text views.
+priv fn word_right(b: Buffer, p: Pos) -> Pos {
+    let line = p.line
+    let col = p.col
+    while true {
+        let end = next_word_end(b.rows[line].text, col)
+        let hit = end > col && is_word(b.rows[line].text, std.text.prev_grapheme(b.rows[line].text, end))
+        if hit || line + 1 == b.rows.len() { return Pos { line, col: end } }
+        line += 1
+        col = 0
+    }
+    p
+}
+
+priv fn word_left(b: Buffer, p: Pos) -> Pos {
+    let line = p.line
+    let col = p.col
+    while true {
+        let start = prev_word_start(b.rows[line].text, col)
+        let hit = start < col && is_word(b.rows[line].text, start)
+        if hit || line == 0 { return Pos { line, col: start } }
+        line -= 1
+        col = b.rows[line].text.len()
+    }
+    p
+}
+
+priv fn left_of(b: Buffer, p: Pos) -> Pos {
+    if p.col > 0 { return Pos { line: p.line, col: std.text.prev_grapheme(b.rows[p.line].text, p.col) } }
+    if p.line == 0 { return p }
+    Pos { line: p.line - 1, col: b.rows[p.line - 1].text.len() }
+}
+
+priv fn right_of(b: Buffer, p: Pos) -> Pos {
+    if p.col < b.rows[p.line].text.len() {
+        return Pos { line: p.line, col: std.text.next_grapheme(b.rows[p.line].text, p.col) }
+    }
+    if p.line + 1 == b.rows.len() { return p }
+    Pos { line: p.line + 1, col: 0 }
+}
+
+priv fn cluster_count(s: str, to: u64) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < to {
+        at = std.text.next_grapheme(s, at)
+        n += 1
+    }
+    n
+}
+
+priv fn cluster_offset(s: str, n: u64) -> u64 {
+    let at: u64 = 0
+    let left = n
+    while left > 0 && at < s.len() {
+        at = std.text.next_grapheme(s, at)
+        left -= 1
+    }
+    at
+}
+
+priv fn vertical(b: Buffer, p: Pos, down: bool, col: u64) -> Pos {
+    if down {
+        if p.line + 1 == b.rows.len() { return doc_end(b) }
+        return Pos { line: p.line + 1, col: cluster_offset(b.rows[p.line + 1].text, col) }
+    }
+    if p.line == 0 { return Pos { line: 0, col: 0 } }
+    Pos { line: p.line - 1, col: cluster_offset(b.rows[p.line - 1].text, col) }
+}
+
+// ---- Moving and selecting ----
+
+/// Without `extend`, a selection collapses first: Left and Right stop at its edge, and the
+/// other moves start from the edge they point to.
+pub fn Buffer.move_to(mut b: Buffer, m: Move, extend: bool) {
+    b.group = .Closed
+    let s = clamp_sel(b, b.sel)
+    let collapse = !extend && !is_caret(s)
+    let back = m is .Left | .WordLeft | .LineStart | .Up | .DocStart
+    let from = if !collapse { s.head } else if back { low(s) } else { high(s) }
+    let goal: Option<Goal> = .None
+    let to = match m {
+        .Left => if collapse { from } else { left_of(b, from) }
+        .Right => if collapse { from } else { right_of(b, from) }
+        .WordLeft => word_left(b, from)
+        .WordRight => word_right(b, from)
+        .LineStart => Pos { line: from.line, col: 0 }
+        .LineEnd => Pos { line: from.line, col: b.rows[from.line].text.len() }
+        .DocStart => Pos { line: 0, col: 0 }
+        .DocEnd => doc_end(b)
+        .Up | .Down => {
+            let col = cluster_count(b.rows[from.line].text, from.col)
+            if b.goal is .Some(g) && g.at == from { col = g.col }
+            let at = vertical(b, from, m is .Down, col)
+            goal = .Some(Goal { at, col })
+            at
+        }
+    }
+    b.goal = goal
+    b.sel = Sel { anchor: if extend { s.anchor } else { to }, head: to }
+}
+
+/// Clamps to a valid position.
+pub fn Buffer.set_caret(mut b: Buffer, p: Pos, extend: bool) {
+    let head = clamp(b, p, false)
+    let anchor = if extend { clamp(b, b.sel.anchor, false) } else { head }
+    select(mut b, Sel { anchor, head })
+}
+
+/// The word at `p`, else the run of spaces, else the one character there.
+pub fn Buffer.select_word(mut b: Buffer, p: Pos) {
+    let at = clamp(b, p, false)
+    let (lo, hi) = word_or_run(b.rows[at.line].text, at.col)
+    select(mut b, Sel { anchor: Pos { line: at.line, col: lo }, head: Pos { line: at.line, col: hi } })
+}
+
+priv fn word_or_run(s: str, col: u64) -> (u64, u64) {
+    if word_range(s, col) is .Some(r) { return r }
+    if s.is_empty() { return (0, 0) }
+    let lo = if col == s.len() { std.text.prev_grapheme(s, col) } else { col }
+    let hi = std.text.next_grapheme(s, lo)
+    if class_at(s, lo) != .Space { return (lo, hi) }
+    while lo > 0 {
+        let prev = std.text.prev_grapheme(s, lo)
+        if class_at(s, prev) != .Space { break }
+        lo = prev
+    }
+    while hi < s.len() && class_at(s, hi) == .Space { hi = std.text.next_grapheme(s, hi) }
+    (lo, hi)
+}
+
+/// The whole line with its line break, so that deleting the selection removes the line.
+pub fn Buffer.select_line(mut b: Buffer, line: u64) {
+    let anchor = Pos { line: std.num.min(line, b.rows.len() - 1), col: 0 }
+    let head = clamp(b, Pos { line: anchor.line + 1, col: 0 }, false)
+    select(mut b, Sel { anchor, head })
+}
+
+pub fn Buffer.select_all(mut b: Buffer) {
+    let head = doc_end(b)
+    select(mut b, Sel { anchor: Pos { line: 0, col: 0 }, head })
+}
+
+priv fn select(mut b: Buffer, s: Sel) {
+    b.group = .Closed
+    b.goal = .None
+    b.sel = s
+}
+
+// ---- Changing lines and history ----
+
+/// Puts `fresh` where `first..first+old` was and returns the lines that were there.
+priv fn swap_rows(mut rows: Vec<Row>, first: u64, old: u64, move fresh: Vec<Row>) -> Vec<Row> {
+    let new = fresh.len()
+    let both = std.num.min(old, new)
+    for i in 0..both { std.mem.swap(mut rows[first + i], mut fresh[i]) }
+    let at = first + both
+    if new > old {
+        let extra: Vec<Row> = []
+        while fresh.len() > both {
+            if fresh.try_pop() is .Some(r) { extra.push(move r) }
+        }
+        // `extra` is reversed. One line is the common case (Enter) and moves the tail once.
+        if extra.len() == 1 {
+            if extra.try_pop() is .Some(r) { insert_row(mut rows, at, move r) }
+        } else {
+            reverse_from(mut rows, at)
+            rows.append_move(move extra)
+            reverse_from(mut rows, at)
+        }
+    } else if old > new {
+        let gone = old - new
+        if gone == 1 {
+            if rows.try_remove(at) is .Some(r) { fresh.push(move r) }
+        } else {
+            // Reversing the tail puts the removed lines last, first one on top.
+            reverse_from(mut rows, at)
+            for _ in 0..gone {
+                if rows.try_pop() is .Some(r) { fresh.push(move r) }
+            }
+            reverse_from(mut rows, at)
+        }
+    }
+    fresh
+}
+
+priv fn reverse_from(mut rows: Vec<Row>, at: u64) {
+    let lo = at
+    let hi = rows.len()
+    while lo + 1 < hi {
+        hi -= 1
+        rows.swap(lo, hi)
+        lo += 1
+    }
+}
+
+priv fn insert_row(mut rows: Vec<Row>, at: u64, move r: Row) {
+    assert (try rows.insert(at, move r)).is_ok()
+}
+
+priv fn weight(e: Entry) -> u64 {
+    let n: u64 = 160
+    for r in e.rows { n += r.text.len() + 40 }
+    n
+}
+
+/// The one way text changes. Lines that stay the same at either end are left out of the change.
+priv fn commit(mut b: Buffer, at: u64, count: u64, move fresh: Vec<Row>, after: Sel, group: Group) -> Option<Change> {
+    let first = at
+    let old = count
+    let before = b.sel
+    let same: u64 = 0
+    while same < old && same < fresh.len() && b.rows[first + same] == fresh[same] { same += 1 }
+    if same > 0 { fresh.drop_front(same) }
+    first += same
+    old -= same
+    while old > 0 && fresh.len() > 0 && b.rows[first + old - 1] == fresh[fresh.len() - 1] {
+        old -= 1
+        fresh.truncate(fresh.len() - 1)
+    }
+    let new = fresh.len()
+    let joins = joins_group(b, first, old, new, group)
+    b.goal = .None
+    if old == 0 && new == 0 {
+        b.group = .Closed
+        b.sel = clamp_sel(b, after)
+        return .None
+    }
+    if refuse(mut b) { return .None }
+    let gone = swap_rows(mut b.rows, first, old, move fresh)
+    // An edit can glue characters together (a letter before a lone accent): go past the result.
+    b.sel = Sel { anchor: clamp(b, after.anchor, true), head: clamp(b, after.head, true) }
+    b.rev += 1
+    b.group = group
+    for e in b.redos { b.held -= weight(e) }
+    b.redos = []
+    if joins {
+        let top = b.undos.len() - 1
+        b.undos[top].after = b.sel
+    } else {
+        let e = Entry { first, count: new, rows: move gone, before, after: b.sel }
+        b.held += weight(e)
+        b.undos.push(move e)
+        trim_history(mut b, MAX_HISTORY)
+    }
+    .Some(Change { first, old, new })
+}
+
+priv fn refuse(mut b: Buffer) -> bool {
+    if b.locked { b.refused = true }
+    b.locked
+}
+
+/// The top entry already holds the line as it was, so joining it stores nothing.
+priv fn joins_group(b: Buffer, first: u64, old: u64, new: u64, group: Group) -> bool {
+    let fits = match group {
+        .Closed => false
+        .Typing { space } => b.group is .Typing { space: was } && (space || !was)
+        .Erasing { left } => b.group is .Erasing { left: was } && was == left
+    }
+    if !fits || old != 1 || new != 1 || b.undos.is_empty() { return false }
+    let top = b.undos.len() - 1
+    b.undos[top].first == first && b.undos[top].count == 1 && b.undos[top].after == b.sel
+}
+
+/// Drops the oldest entries, a quarter of the limit at a time so that it is rarely needed.
+priv fn trim_history(mut b: Buffer, limit: u64) {
+    if b.held <= limit { return }
+    let drop: u64 = 0
+    while drop + 1 < b.undos.len() && b.held > limit / 4 * 3 {
+        b.held -= weight(b.undos[drop])
+        drop += 1
+    }
+    b.undos.drop_front(drop)
+}
+
+pub fn Buffer.undo(mut b: Buffer) -> Option<Change> {
+    if refuse(mut b) { return .None }
+    let .Some(e) = b.undos.try_pop() else { return .None }
+    let to = e.before
+    let (back, change) = flip(mut b, move e, to)
+    b.redos.push(move back)
+    .Some(change)
+}
+
+pub fn Buffer.redo(mut b: Buffer) -> Option<Change> {
+    if refuse(mut b) { return .None }
+    let .Some(e) = b.redos.try_pop() else { return .None }
+    let to = e.after
+    let (back, change) = flip(mut b, move e, to)
+    b.undos.push(move back)
+    .Some(change)
+}
+
+/// Swaps an entry's lines with the document's and returns the entry for the opposite step.
+priv fn flip(mut b: Buffer, move e: Entry, sel: Sel) -> (Entry, Change) {
+    b.held -= weight(e)
+    let change = Change { first: e.first, old: e.count, new: e.rows.len() }
+    let gone = swap_rows(mut b.rows, e.first, e.count, std.mem.take(mut e.rows))
+    e.rows = move gone
+    e.count = change.new
+    b.held += weight(e)
+    b.rev += 1
+    select(mut b, sel)
+    (move e, change)
+}
+
+/// Replaces `from..to`. `text` may hold any kind of line break. The caret goes `back` bytes
+/// before the end of the new text.
+priv fn replace(mut b: Buffer, from: Pos, to: Pos, text: str, back: u64, group: Group) -> Option<Change> {
+    let pieces = split_lines(text)
+    let n = pieces.len()
+    let fresh: Vec<Row> = Vec.with_capacity(n)
+    let caret = Pos { line: from.line, col: 0 }
+    for i in 0..n {
+        let s = ""
+        if i == 0 { s.push(b.rows[from.line].text[..from.col]) }
+        s.push(pieces[i])
+        let crlf = b.crlf
+        if i + 1 == n {
+            caret = Pos { line: from.line + i, col: s.len() - back }
+            s.push(b.rows[to.line].text[to.col..])
+            crlf = b.rows[to.line].crlf
+        }
+        fresh.push(Row { text: move s, crlf })
+    }
+    commit(mut b, from.line, to.line - from.line + 1, move fresh, caret_at(caret), group)
+}
+
+/// Replaces `from..to` and leaves the caret and selection on the text they were on, unlike `insert`.
+/// `text` goes in byte for byte: its `\n` and `\r\n` stay as they are. Always its own undo step.
+pub fn Buffer.splice(mut b: Buffer, from: Pos, to: Pos, text: str) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let lo = clamp(b, from, false)
+    let hi = clamp(b, to, false)
+    if hi < lo { return .None }
+    let fresh: Vec<Row> = []
+    let line = b.rows[lo.line].text[..lo.col].clone()
+    let bytes: [u8] = text
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != '\n' { continue }
+        let crlf = i > start && bytes[i - 1] == '\r'
+        line.push(text[start..if crlf { i - 1 } else { i }])
+        fresh.push(Row { text: std.mem.replace(mut line, ""), crlf })
+        start = i + 1
+    }
+    line.push(text[start..])
+    let end = Pos { line: lo.line + fresh.len(), col: line.len() }
+    line.push(b.rows[hi.line].text[hi.col..])
+    fresh.push(Row { text: move line, crlf: b.rows[hi.line].crlf })
+    let after = Sel { anchor: carried(b.sel.anchor, lo, hi, end), head: carried(b.sel.head, lo, hi, end) }
+    commit(mut b, lo.line, hi.line - lo.line + 1, move fresh, after, .Closed)
+}
+
+/// Puts `lines` where lines `first..first+count` are and selects `sel`, as one undo step. Lines that stay
+/// keep their line break; of the others, each gets the one that was at its place.
+pub fn Buffer.set_lines(mut b: Buffer, first: u64, count: u64, move lines: Vec<str>, sel: Sel) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let new = lines.len()
+    let tail: u64 = 0
+    if new != count {
+        while tail < std.num.min(new, count) && lines[new - 1 - tail] == b.rows[first + count - 1 - tail].text { tail += 1 }
+    }
+    let fresh: Vec<Row> = Vec.with_capacity(new)
+    let i: u64 = 0
+    for text in move lines {
+        let crlf = if new != count && i >= new - tail { b.rows[first + count - (new - i)].crlf } else if i < count { b.rows[first + i].crlf } else { b.crlf }
+        fresh.push(Row { text: move text, crlf })
+        i += 1
+    }
+    if new == 0 && count == b.rows.len() { fresh.push(Row { text: "", crlf: b.crlf }) }
+    commit(mut b, first, count, move fresh, sel, .Closed)
+}
+
+/// Puts the lines of a new table below the caret's, as `table` does, with the caret in its last cell.
+/// `cut` is as in `turn_into`.
+pub fn Buffer.put_table(mut b: Buffer, lines: Vec<str>, cut: u64) -> Option<Change> {
+    let last = lines.len() - 1
+    let all = core.table.cells(lines[last], 0)
+    let col = if all.is_empty() { 0 } else { all[all.len() - 1].end }
+    put_block(mut b, lines, cut, { top => caret_at(Pos { line: top + last, col }) })
+}
+
+/// Where `p` is once `lo..hi` has become text that ends at `end`.
+priv fn carried(p: Pos, lo: Pos, hi: Pos, end: Pos) -> Pos {
+    if p < hi { return if p < lo { p } else { lo } }
+    if p.line > hi.line { return Pos { line: p.line - hi.line + end.line, col: p.col } }
+    Pos { line: end.line, col: p.col - hi.col + end.col }
+}
+
+/// The line break that new lines get, and the one after line `i`.
+pub fn Buffer.eol(b: Buffer) -> str { if b.crlf { "\r\n" } else { "\n" } }
+pub fn Buffer.eol_after(b: Buffer, i: u64) -> str { if b.rows[i].crlf { "\r\n" } else { "\n" } }
+
+/// Splits at `\n`, `\r\n` and a lone `\r`.
+priv fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if b[i] == '\n' || b[i] == '\r' {
+            out.push(text[start..i].clone())
+            if b[i] == '\r' && i + 1 < text.len() && b[i + 1] == '\n' { i += 1 }
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(text[start..].clone())
+    out
+}
+
+// ---- Typing and deleting ----
+
+/// Replaces the selection. One character at a time counts as typing; anything longer is a paste
+/// and gets its own undo step. New lines use the document's own line ending.
+pub fn Buffer.insert(mut b: Buffer, text: str) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let from = low(b.sel)
+    let to = high(b.sel)
+    if text.is_empty() && from == to { return .None }
+    replace(mut b, from, to, text, 0, typing_group(text))
+}
+
+/// Replaces the selection as `insert` does, but is always one undo step of its own, however short `text` is.
+pub fn Buffer.paste(mut b: Buffer, text: str) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    if text.is_empty() && is_caret(b.sel) { return .None }
+    let s = b.sel
+    replace(mut b, low(s), high(s), text, 0, .Closed)
+}
+
+/// Makes the selected words a link to `url`, with the caret after it. `content` is where the text of the
+/// first selected line starts. `.None` if they can't be one: see `core.md.link_over`.
+pub fn Buffer.link_selection(mut b: Buffer, content: u32, url: str) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let from = low(b.sel)
+    let to = high(b.sel)
+    // A line selected whole reaches to the start of the next.
+    if to.line == from.line + 1 && to.col == 0 { to = Pos { line: from.line, col: b.rows[from.line].text.len() } }
+    if from.line != to.line { return .None }
+    let .Some(got) = core.md.link_over(b.rows[from.line].text, content, from.col, to.col, url) else { return .None }
+    let (lo, hi, link) = move got
+    replace(mut b, Pos { line: from.line, col: lo }, Pos { line: from.line, col: hi }, link, 0, .Closed)
+}
+
+priv fn typing_group(text: str) -> Group {
+    if text.is_empty() || text.contains("\n") || text.contains("\r") { return .Closed }
+    if std.text.next_grapheme(text, 0) != text.len() { return .Closed }
+    .Typing { space: class_at(text, 0) == .Space }
+}
+
+/// The selection, else from the caret to `m`. Word and line deletes stop at the line's edge, and
+/// take the line break when they start there.
+pub fn Buffer.delete(mut b: Buffer, m: Move) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    if !is_caret(b.sel) {
+        let s = b.sel
+        return replace(mut b, low(s), high(s), "", 0, .Closed)
+    }
+    let p = b.sel.head
+    let len = b.rows[p.line].text.len()
+    let to = match m {
+        .Left => left_of(b, p)
+        .Right => right_of(b, p)
+        .WordLeft | .LineStart => {
+            if p.col == 0 { left_of(b, p) }
+            else if m is .LineStart { Pos { line: p.line, col: 0 } }
+            else { Pos { line: p.line, col: prev_word_start(b.rows[p.line].text, p.col) } }
+        }
+        .WordRight | .LineEnd => {
+            if p.col == len { right_of(b, p) }
+            else if m is .LineEnd { Pos { line: p.line, col: len } }
+            else { Pos { line: p.line, col: next_word_end(b.rows[p.line].text, p.col) } }
+        }
+        .Up | .Down => vertical(b, p, m is .Down, cluster_count(b.rows[p.line].text, p.col))
+        .DocStart => Pos { line: 0, col: 0 }
+        .DocEnd => doc_end(b)
+    }
+    if to == p { return .None }
+    let group: Group = .Closed
+    if (m is .Left | .Right) && to.line == p.line { group = .Erasing { left: m is .Left } }
+    let s = Sel { anchor: p, head: to }
+    replace(mut b, low(s), high(s), "", 0, group)
+}
+
+// ---- Markdown prefixes ----
+
+@derive(Copy, Eq)
+priv enum Marker { None, Bullet, Ordered(u64) }
+
+/// The start of a line, cut into parts: `> ` quotes, indentation, list marker, task box, text.
+priv struct Prefix {
+    /// End of the quote marks, 0 if none.
+    quote: u64
+    /// Column of the last `>`.
+    last_quote: u64 = 0
+    /// End of the indentation after the quote marks.
+    indent: u64
+    marker: Marker = .None
+    /// End of the marker itself, before the spaces that follow it.
+    marker_end: u64
+    /// End of the spaces after the marker.
+    item: u64
+    /// Column of the character inside `[ ]`.
+    task: Option<u64> = .None
+    /// Where the text starts.
+    body: u64
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn skip_blank(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && is_blank(b[at]) { at += 1 }
+    at
+}
+
+priv fn prefix_of(s: str) -> Prefix {
+    let b: [u8] = s
+    let quote: u64 = 0
+    let last_quote: u64 = 0
+    let at = skip_blank(b, 0)
+    while at < b.len() && b[at] == '>' {
+        last_quote = at
+        quote = at + 1
+        if quote < b.len() && b[quote] == ' ' { quote += 1 }
+        at = skip_blank(b, quote)
+    }
+    let p = Prefix { quote, last_quote, indent: at, marker_end: at, item: at, body: at }
+    if at == b.len() || is_rule(b, at) { return p }
+    let end = at
+    let marker: Marker = .None
+    if b[at] == '-' || b[at] == '*' || b[at] == '+' {
+        end = at + 1
+        marker = .Bullet
+    } else {
+        let n: u64 = 0
+        while end < b.len() && end - at < 9 && b[end] >= '0' && b[end] <= '9' {
+            n = n * 10 + (b[end] - '0').to_u64()
+            end += 1
+        }
+        if end == at || end == b.len() || (b[end] != '.' && b[end] != ')') { return p }
+        end += 1
+        marker = .Ordered(n)
+    }
+    if end == b.len() || !is_blank(b[end]) { return p }
+    p.marker = marker
+    p.marker_end = end
+    p.item = skip_blank(b, end)
+    p.body = p.item
+    let t = p.item
+    if core.md.box_at(s, t) is .Some((_, after)) {
+        p.task = .Some(t + 1)
+        p.body = skip_blank(b, after)
+    }
+    p
+}
+
+/// `* * *` and `- - -` are rules, not list items.
+priv fn is_rule(b: [u8], from: u64) -> bool {
+    let c = b[from]
+    if c != '-' && c != '*' { return false }
+    let n: u64 = 0
+    for i in from..b.len() {
+        if b[i] == c { n += 1 } else if !is_blank(b[i]) { return false }
+    }
+    n >= 3
+}
+
+/// Level and end of the `# ` that starts at `at`; level 0 if there is none.
+priv fn heading_at(s: str, at: u64) -> (u64, u64) {
+    let b: [u8] = s
+    let end = at
+    while end < b.len() && b[end] == '#' { end += 1 }
+    let level = end - at
+    if level == 0 || level > 6 || (end < b.len() && !is_blank(b[end])) { return (0, at) }
+    (level, skip_blank(b, end))
+}
+
+/// Where the text starts, after a heading mark too.
+priv fn content_of(s: str, p: Prefix) -> u64 { heading_at(s, p.body).1 }
+
+/// Nothing but spaces from `from` on.
+priv fn blank_from(s: str, from: u64) -> bool {
+    let b: [u8] = s
+    skip_blank(b, from) == b.len()
+}
+
+priv fn width(s: str, from: u64, to: u64) -> u64 {
+    let b: [u8] = s
+    let w: u64 = 0
+    for i in from..to { w = if b[i] == '\t' { w / TAB * TAB + TAB } else { w + 1 } }
+    w
+}
+
+/// The prefix of the item that follows `s`.
+priv fn next_prefix(s: str, p: Prefix) -> str {
+    let out = s[..p.indent].clone()
+    match p.marker {
+        .None => {}
+        .Bullet => out.push(s[p.indent..p.item])
+        .Ordered(n) => {
+            out.push_u64(n + 1)
+            out.push(s[p.marker_end - 1..p.item])
+        }
+    }
+    if p.task is .Some(_) { out.push("[ ] ") }
+    out
+}
+
+/// What an empty item or quote turns into: one level less.
+priv fn ended(b: Buffer, line: u64, s: str, p: Prefix) -> str {
+    if p.marker == .None {
+        let outer = s[..p.last_quote].clone()
+        return if blank_from(outer, 0) { "" } else { move outer }
+    }
+    if p.indent == p.quote { return s[..p.quote].clone() }
+    let own = width(s, p.quote, p.indent)
+    let i = line
+    while i > 0 && line - i < MAX_PARENT_SCAN {
+        i -= 1
+        let up = prefix_of(b.rows[i].text)
+        if up.quote != p.quote { break }
+        if blank_from(b.rows[i].text, up.quote) { continue }
+        let w = width(b.rows[i].text, up.quote, up.indent)
+        if up.marker != .None && w < own { return next_prefix(b.rows[i].text, up) }
+        if w == 0 { break }
+    }
+    let out = s[..p.quote].clone()
+    out.push(s[p.quote + outdent_len(s, p.quote)..])
+    out
+}
+
+/// Continues lists, tasks, quotes and indentation. On an empty item it ends the list instead, or
+/// goes back to the parent's level if the item is nested.
+pub fn Buffer.newline(mut b: Buffer) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let from = low(b.sel)
+    let to = high(b.sel)
+    let s = b.rows[from.line].text[..from.col].clone()
+    s.push(b.rows[to.line].text[to.col..])
+    newline_of(mut b, from, to.line, s)
+}
+
+/// Puts the line `s`, broken at `from.col`, where lines `from.line..=last` are.
+priv fn newline_of(mut b: Buffer, from: Pos, last: u64, s: str) -> Option<Change> {
+    let old = last - from.line + 1
+    let crlf = b.rows[last].crlf
+    let p = prefix_of(s)
+    let fresh: Vec<Row> = []
+    if from.col >= p.body && (p.marker != .None || p.quote > 0) && blank_from(s, p.body) {
+        let text = ended(b, from.line, s, p)
+        let after = caret_at(Pos { line: from.line, col: text.len() })
+        fresh.push(Row { text: move text, crlf })
+        return commit(mut b, from.line, old, move fresh, after, .Closed)
+    }
+    let next = if from.col >= p.body { next_prefix(s, p) } else { "" }
+    let after = caret_at(Pos { line: from.line + 1, col: next.len() })
+    let rest = from.col
+    if !next.is_empty() { rest = skip_blank(s, rest) }
+    next.push(s[rest..])
+    fresh.push(Row { text: s[..from.col].clone(), crlf: b.crlf })
+    fresh.push(Row { text: move next, crlf })
+    commit(mut b, from.line, old, move fresh, after, .Closed)
+}
+
+// ---- Commands on whole lines ----
+
+/// Replaces `at..at+del` with `ins`. The patches of a line are in order and do not overlap.
+priv struct Patch { at: u64, del: u64, ins: str }
+
+priv fn patched(s: str, ps: Vec<Patch>) -> str {
+    let out = ""
+    let at: u64 = 0
+    for p in ps {
+        out.push(s[at..p.at])
+        out.push(p.ins)
+        at = p.at + p.del
+    }
+    out.push(s[at..])
+    out
+}
+
+/// Where `col` ends up. `after`: a position where text is put in goes after that text.
+priv fn moved_col(ps: Vec<Patch>, col: u64, after: bool) -> u64 {
+    let add: u64 = 0
+    let cut: u64 = 0
+    for p in ps {
+        if p.at > col { break }
+        if p.at + p.del <= col && (p.del > 0 || p.at < col || after) {
+            add += p.ins.len()
+            cut += p.del
+        } else if p.at + p.del > col {
+            return p.at + add - cut + (if after { p.ins.len() } else { 0 })
+        }
+    }
+    col + add - cut
+}
+
+/// Applies `patches[i]` to line `first + i`. `low_after` and `high_after` say on which side of new
+/// text the ends of the selection `from` go; a caret uses `low_after`.
+priv fn patch_lines(mut b: Buffer, first: u64, patches: Vec<Vec<Patch>>, from: Sel, low_after: bool, high_after: bool) -> Option<Change> {
+    let fresh: Vec<Row> = Vec.with_capacity(patches.len())
+    for i in 0..patches.len() {
+        fresh.push(Row { text: patched(b.rows[first + i].text, patches[i]), crlf: b.rows[first + i].crlf })
+    }
+    let lo = moved_pos(first, patches, low(from), low_after)
+    let hi = if is_caret(from) { lo } else { moved_pos(first, patches, high(from), high_after) }
+    commit(mut b, first, patches.len(), move fresh, with_ends(from, lo, hi), .Closed)
+}
+
+priv fn moved_pos(first: u64, patches: Vec<Vec<Patch>>, p: Pos, after: bool) -> Pos {
+    if p.line < first || p.line >= first + patches.len() { return p }
+    Pos { line: p.line, col: moved_col(patches[p.line - first], p.col, after) }
+}
+
+/// First and last selected line. A selection that ends at the start of a line leaves that line out.
+priv fn selected_lines(s: Sel) -> (u64, u64) {
+    let lo = low(s)
+    let hi = high(s)
+    if hi.line > lo.line && hi.col == 0 { (lo.line, hi.line - 1) } else { (lo.line, hi.line) }
+}
+
+/// Bytes of one level of indentation at `at`: a tab, or up to 4 spaces.
+priv fn outdent_len(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    while n < TAB && at + n < b.len() && is_blank(b[at + n]) {
+        n += 1
+        if b[at + n - 1] == '\t' { break }
+    }
+    n
+}
+
+priv fn indent_unit(s: str, at: u64) -> str {
+    let b: [u8] = s
+    if at < b.len() && b[at] == '\t' { "\t" } else { "    " }
+}
+
+/// Indents or outdents the selected lines, inside their quote marks. Without a selection, a line
+/// that is not a list item gets the indentation at the caret.
+pub fn Buffer.indent(mut b: Buffer, out: bool) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let s = b.sel
+    let (first, last) = selected_lines(s)
+    if !out && is_caret(s) {
+        let p = prefix_of(b.rows[first].text)
+        if p.marker == .None {
+            let unit = indent_unit(b.rows[first].text, p.quote)
+            return replace(mut b, s.head, s.head, unit, 0, .Closed)
+        }
+    }
+    let patches: Vec<Vec<Patch>> = []
+    for i in first..=last {
+        let ps: Vec<Patch> = []
+        let at = prefix_of(b.rows[i].text).quote
+        if out {
+            let del = outdent_len(b.rows[i].text, at)
+            if del > 0 { ps.push(Patch { at, del, ins: "" }) }
+        } else if first == last || !blank_from(b.rows[i].text, at) {
+            ps.push(Patch { at, del: 0, ins: indent_unit(b.rows[i].text, at) })
+        }
+        patches.push(move ps)
+    }
+    patch_lines(mut b, first, patches, s, is_caret(s), true)
+}
+
+/// Line endings stay where they are, so a file with mixed endings keeps its pattern. The empty
+/// line after a final newline is not something to move past.
+pub fn Buffer.move_lines(mut b: Buffer, down: bool) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let s = b.sel
+    let (first, last) = selected_lines(s)
+    let end = b.rows.len() - 1
+    if down && (last == end || (last + 1 == end && b.rows[end].text.is_empty())) { return .None }
+    if !down && first == 0 { return .None }
+    let top = if down { first } else { first - 1 }
+    let n = last - first + 2
+    let fresh: Vec<Row> = Vec.with_capacity(n)
+    for i in 0..n {
+        let from = if down { (i + n - 1) % n } else { (i + 1) % n }
+        fresh.push(Row { text: b.rows[top + from].text.clone(), crlf: b.rows[top + i].crlf })
+    }
+    let after = Sel { anchor: beside(s.anchor, down), head: beside(s.head, down) }
+    commit(mut b, top, n, move fresh, after, .Closed)
+}
+
+priv fn beside(p: Pos, down: bool) -> Pos { Pos { line: if down { p.line + 1 } else { p.line - 1 }, col: p.col } }
+
+/// Copies the selected lines below themselves and selects the copy.
+pub fn Buffer.duplicate_lines(mut b: Buffer) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let s = b.sel
+    let (first, last) = selected_lines(s)
+    let n = last - first + 1
+    let fresh: Vec<Row> = Vec.with_capacity(n * 2)
+    for i in 0..n * 2 { fresh.push(b.rows[first + i % n].clone()) }
+    let after = Sel {
+        anchor: Pos { line: s.anchor.line + n, col: s.anchor.col }
+        head: Pos { line: s.head.line + n, col: s.head.col }
+    }
+    commit(mut b, first, n, move fresh, after, .Closed)
+}
+
+/// The caret stays at its column, on the line that takes the place of the deleted ones.
+pub fn Buffer.delete_lines(mut b: Buffer) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let (first, last) = selected_lines(b.sel)
+    let fresh: Vec<Row> = []
+    let left = b.rows.len() - (last - first + 1)
+    if left == 0 { fresh.push(Row { text: "", crlf: b.crlf }) }
+    let line = if left == 0 { 0 } else { std.num.min(first, left - 1) }
+    let col = low(b.sel).col
+    let change = commit(mut b, first, last - first + 1, move fresh, caret_at(Pos { line, col }), .Closed)
+    // `commit` rounds up; a column carried over from another line rounds down, like a click.
+    b.sel = caret_at(clamp(b, Pos { line, col }, false))
+    let top = b.undos.len()
+    if change is .Some(_) && top > 0 { b.undos[top - 1].after = b.sel }
+    change
+}
+
+/// Skips blank lines, unless one is all there is.
+priv fn formats(b: Buffer, i: u64, first: u64, last: u64) -> bool {
+    first == last || !blank_from(b.rows[i].text, prefix_of(b.rows[i].text).quote)
+}
+
+/// The same for marks that go between a quote's and the text, which a callout's title can't take.
+priv fn takes_marks(b: Buffer, i: u64, first: u64, last: u64) -> bool { formats(b, i, first, last) && callout_title(b, i) is .None }
+
+/// The heading level of a line, 0 if it is not one.
+priv fn level_of(s: str) -> u64 {
+    let p = prefix_of(s)
+    if p.marker != .None { 0 } else { heading_at(s, p.indent).0 }
+}
+
+/// 0 removes; the same level toggles off. A heading replaces a list marker.
+pub fn Buffer.set_heading(mut b: Buffer, level: u8) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let s = b.sel
+    let (first, last) = selected_lines(s)
+    let want = std.num.min(level.to_u64(), 6)
+    let all = true
+    for i in first..=last {
+        if takes_marks(b, i, first, last) && level_of(b.rows[i].text) != want { all = false }
+    }
+    if all { want = 0 }
+    let patches: Vec<Vec<Patch>> = []
+    for i in first..=last {
+        let ps: Vec<Patch> = []
+        if takes_marks(b, i, first, last) {
+            let p = prefix_of(b.rows[i].text)
+            let now = level_of(b.rows[i].text)
+            let end = content_of(b.rows[i].text, p)
+            if want > 0 {
+                let ins = "#".repeat(want)
+                ins.push(" ")
+                ps.push(Patch { at: p.quote, del: end - p.quote, ins: move ins })
+            } else if now > 0 {
+                ps.push(Patch { at: p.indent, del: end - p.indent, ins: "" })
+            }
+        }
+        patches.push(move ps)
+    }
+    patch_lines(mut b, first, patches, s, is_caret(s), true)
+}
+
+/// Checks or unchecks a task. Any other line becomes an unchecked one.
+pub fn Buffer.toggle_task(mut b: Buffer, line: u64) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    if line >= b.rows.len() || callout_title(b, line) is .Some(_) { return .None }
+    let s = b.sel
+    let p = prefix_of(b.rows[line].text)
+    let ps: Vec<Patch> = []
+    if p.task is .Some(at) {
+        let was = std.text.scalar_at(b.rows[line].text, at)
+        return b.set_status(line, if was == ' ' { 'x' } else { ' ' })
+    }
+    if p.marker == .None {
+        ps.push(Patch { at: p.indent, del: heading_at(b.rows[line].text, p.indent).1 - p.indent, ins: "- [ ] " })
+    } else {
+        ps.push(Patch { at: p.item, del: 0, ins: "[ ] " })
+    }
+    patch_lines(mut b, line, [move ps], s, true, true)
+}
+
+/// Puts `to` in the box of the task on `line`. Does nothing to a line that is no task.
+pub fn Buffer.set_status(mut b: Buffer, line: u64, to: u32) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    if line >= b.rows.len() { return .None }
+    let .Some(at) = prefix_of(b.rows[line].text).task else { return .None }
+    let s = b.sel
+    let del = std.text.decode_char(b.rows[line].text, at).len
+    patch_lines(mut b, line, [[Patch { at, del, ins: std.text.from_scalar(to) }]], s, false, false)
+}
+
+/// Makes the selected lines bullets, or plain text if they all are already.
+pub fn Buffer.toggle_bullet(mut b: Buffer) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let s = b.sel
+    let (first, last) = selected_lines(s)
+    let all = true
+    for i in first..=last {
+        if takes_marks(b, i, first, last) && prefix_of(b.rows[i].text).marker != .Bullet { all = false }
+    }
+    let patches: Vec<Vec<Patch>> = []
+    for i in first..=last {
+        let ps: Vec<Patch> = []
+        if takes_marks(b, i, first, last) {
+            let p = prefix_of(b.rows[i].text)
+            if all {
+                ps.push(Patch { at: p.indent, del: p.body - p.indent, ins: "" })
+            } else if p.marker == .None {
+                ps.push(Patch { at: p.indent, del: heading_at(b.rows[i].text, p.indent).1 - p.indent, ins: "- " })
+            } else if p.marker != .Bullet {
+                ps.push(Patch { at: p.indent, del: p.item - p.indent, ins: "- " })
+            }
+        }
+        patches.push(move ps)
+    }
+    patch_lines(mut b, first, patches, s, is_caret(s), true)
+}
+
+// ---- Blocks ----
+
+/// What a line of text can be turned into.
+@derive(Copy, Eq, Show)
+pub enum Shape { Text, Heading(u8), Bullet, Ordered, Task, Quote }
+
+/// A line can be a quote and one of the others at once.
+priv fn has_shape(s: str, to: Shape) -> bool {
+    let p = prefix_of(s)
+    match to {
+        .Quote => p.quote > 0
+        .Heading(n) => level_of(s) == n.to_u64()
+        .Bullet => p.marker is .Bullet && p.task is .None
+        .Task => p.marker is .Bullet && p.task is .Some(_)
+        .Ordered => p.marker is .Ordered(_)
+        .Text => p.quote == 0 && p.marker == .None && level_of(s) == 0
+    }
+}
+
+/// How many levels of quote line `i` is in, 0 above the first line.
+priv fn depth_above(b: Buffer, i: u64) -> u64 { if i == 0 { 0 } else { quote_depth(b.rows[i - 1].text) } }
+
+priv fn quote_depth(s: str) -> u64 {
+    let n: u64 = 0
+    let marks: [u8] = s[..prefix_of(s).quote]
+    for c in marks { if c == '>' { n += 1 } }
+    n
+}
+
+/// Where the title starts if line `i` starts a callout, which only the first line of a quote does.
+priv fn callout_title(b: Buffer, i: u64) -> Option<u64> {
+    let s: view str = b.rows[i].text
+    let quote = prefix_of(s).quote
+    if quote == 0 || quote_depth(s) <= depth_above(b, i) { return .None }
+    if core.md.callout_head(s, quote.to_u32()) is .Some(h) { .Some(h.title.to_u64()) } else { .None }
+}
+
+/// Marks between a quote's and its text would make `[!note]` plain text.
+priv fn keeps_shape(b: Buffer, i: u64, to: Shape) -> bool { !(to is .Text | .Quote) && callout_title(b, i) is .Some(_) }
+
+/// Whether every selected line has this shape, blank ones and titles of callouts aside.
+pub fn Buffer.has_shape(b: Buffer, to: Shape) -> bool {
+    let (first, last) = selected_lines(clamp_sel(b, b.sel))
+    let any = false
+    for i in first..=last {
+        if !formats(b, i, first, last) || keeps_shape(b, i, to) { continue }
+        if !has_shape(b.rows[i].text, to) { return false }
+        any = true
+    }
+    any
+}
+
+/// Turns the selected lines into `to`; lines that are it already stay as they are. A list or heading
+/// inside a quote stays in it, a quote goes around what is there, and `Text` takes every mark off. The
+/// title line of a callout only takes `Text` and `Quote`, and loses its `[!note]` with its last `>`.
+/// `cut` bytes before the caret go too, such as the `/quote` typed to ask for this.
+pub fn Buffer.turn_into(mut b: Buffer, to: Shape, cut: u64) -> Option<Change> { reshape(mut b, .Some(to), to, cut) }
+
+/// The same, but takes the marks of `to` off again if every line has them.
+pub fn Buffer.toggle_shape(mut b: Buffer, to: Shape) -> Option<Change> {
+    if b.has_shape(to) { reshape(mut b, .None, to, 0) } else { reshape(mut b, .Some(to), to, 0) }
+}
+
+/// Without `to`, takes off the marks of `was`.
+priv fn reshape(mut b: Buffer, to: Option<Shape>, was: Shape, cut: u64) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let s = b.sel
+    let (first, last) = selected_lines(s)
+    // The last number of each list that is still open, by quote and indentation.
+    let lists: Vec<(u64, u64, u64)> = []
+    if to is .Some(.Ordered) && first > 0 { let _ = count_item(b.rows[first - 1].text, mut lists) }
+    let patches: Vec<Vec<Patch>> = []
+    for i in first..=last {
+        let text: view str = b.rows[i].text
+        let ps: Vec<Patch> = []
+        let end = if is_caret(s) { cut_from(text, s.head.col, cut) } else { text.len() }
+        let cuts = is_caret(s) && end < s.head.col
+        if !cuts { end = text.len() }
+        if keeps_shape(b, i, was) {
+            // Only what was typed goes.
+        } else if formats(b, i, first, last) {
+            if to is .Some(shape) {
+                let n = if shape is .Ordered { next_number(text, mut lists) } else { 1 }
+                ps = shape_patches(text, shape, n, first == last, end)
+            } else {
+                ps = plain_patches(text, was)
+            }
+        } else if was is .Quote {
+            // A blank line would end the quote.
+            if to is .None { ps = plain_patches(text, was) } else if prefix_of(text).quote == 0 { ps.push(Patch { at: 0, del: 0, ins: ">" }) }
+        }
+        if callout_title(b, i) is .Some(title) && ps.len() == 1 && (was is .Text || (to is .None && quote_depth(text) == 1)) {
+            let from = ps[0].at
+            ps = [Patch { at: from, del: std.num.min(title, end) - from, ins: "" }]
+        }
+        if cuts { ps.push(Patch { at: end, del: s.head.col - end, ins: "" }) }
+        patches.push(move ps)
+    }
+    patch_lines(mut b, first, patches, s, is_caret(s), true)
+}
+
+/// Where the `cut` bytes before `col` start, but not inside the marks at the start of the line.
+priv fn cut_from(s: str, col: u64, cut: u64) -> u64 {
+    let at = snap(s, col - std.num.min(cut, col), false)
+    std.num.max(at, std.num.min(col, content_of(s, prefix_of(s))))
+}
+
+/// Notes the number of the item on this line, and closes the lists that it ends.
+priv fn count_item(s: str, mut lists: Vec<(u64, u64, u64)>) -> bool {
+    let p = prefix_of(s)
+    let .Ordered(n) = p.marker else { return false }
+    let w = width(s, p.quote, p.indent)
+    lists.retain { l => l.0 == p.quote && l.1 < w }
+    lists.push((p.quote, w, n))
+    true
+}
+
+/// The number this line gets as an item. The first item of a list keeps the one it has.
+priv fn next_number(s: str, mut lists: Vec<(u64, u64, u64)>) -> u64 {
+    let p = prefix_of(s)
+    let w = width(s, p.quote, p.indent)
+    let n: u64 = if p.marker is .Ordered(have) { have } else { 1 }
+    for l in lists { if l.0 == p.quote && l.1 == w { n = l.2 + 1 } }
+    lists.retain { l => l.0 == p.quote && l.1 < w }
+    lists.push((p.quote, w, n))
+    n
+}
+
+/// `n` is for numbered items; `alone` if this is the only line; the text from `end` on is to go.
+priv fn shape_patches(s: str, to: Shape, n: u64, alone: bool, end: u64) -> Vec<Patch> {
+    let p = prefix_of(s)
+    let body = std.num.min(content_of(s, p), end)
+    match to {
+        .Text => if has_shape(s, .Text) { [] } else { [Patch { at: 0, del: body, ins: "" }] }
+        .Heading(k) => {
+            let ins = "#".repeat(std.num.clamp(k.to_u64(), 1, 6))
+            ins.push(" ")
+            if has_shape(s, to) { [] } else { [Patch { at: p.quote, del: body - p.quote, ins: move ins }] }
+        }
+        .Bullet => {
+            if p.marker == .Bullet { if p.task is .Some(_) { [Patch { at: p.item, del: p.body - p.item, ins: "" }] } else { [] } }
+            else { [Patch { at: p.indent, del: body - p.indent, ins: "- " }] }
+        }
+        .Task => {
+            if p.marker == .Bullet { if p.task is .Some(_) { [] } else { [Patch { at: p.item, del: 0, ins: "[ ] " }] } }
+            else { [Patch { at: p.indent, del: body - p.indent, ins: "- [ ] " }] }
+        }
+        .Ordered => {
+            if p.marker is .Ordered(have) {
+                if alone || have == n { [] } else { [Patch { at: p.indent, del: p.marker_end - 1 - p.indent, ins: "$n" }] }
+            } else { [Patch { at: p.indent, del: body - p.indent, ins: "$n. " }] }
+        }
+        .Quote => {
+            if p.quote > 0 { return [] }
+            // The marks of an item without text have nothing to keep.
+            let bare = blank_from(s[..end], p.body)
+            [Patch { at: 0, del: if bare { body } else { 0 }, ins: "> " }]
+        }
+    }
+}
+
+/// Takes off the marks of `was`: the outermost level of a quote, else everything inside the quote.
+priv fn plain_patches(s: str, was: Shape) -> Vec<Patch> {
+    let p = prefix_of(s)
+    if !(was is .Quote) { return [Patch { at: p.indent, del: content_of(s, p) - p.indent, ins: "" }] }
+    if p.quote == 0 { return [] }
+    let b: [u8] = s
+    let at = skip_blank(b, 0)
+    [Patch { at, del: if at + 1 < b.len() && b[at + 1] == ' ' { 2 } else { 1 }, ins: "" }]
+}
+
+/// Makes the caret's line the title of a callout, `> [!note] `, set apart from a quote above it. In a
+/// quote it goes one level deeper, unless that starts here. `cut` is as in `turn_into`.
+pub fn Buffer.callout(mut b: Buffer, cut: u64) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let at = b.sel.head
+    if callout_title(b, at.line) is .Some(_) { return b.turn_into(.Quote, cut) }
+    let (rest, col) = without(b.rows[at.line].text, at.col, cut)
+    let p = prefix_of(rest)
+    let above = depth_above(b, at.line)
+    let depth = quote_depth(rest)
+    let marks = rest[..p.quote].clone()
+    if depth == 0 || above > 0 { marks.push(if marks.is_empty() || marks.ends_with(" ") { "> " } else { " > " }); depth += 1 }
+    let fresh: Vec<Row> = []
+    if above >= depth {
+        // Only the first line of a quote can start one.
+        fresh.push(Row { text: if depth == 1 { "" } else { rest[..p.quote].trim().clone() }, crlf: b.crlf })
+    }
+    if !marks.ends_with(" ") { marks.push(" ") }
+    marks.push("[!note] ")
+    let body = content_of(rest, p)
+    let after = Pos { line: at.line + fresh.len(), col: marks.len() + (if col > body { col - body } else { 0 }) }
+    marks.push(rest[body..])
+    fresh.push(Row { text: move marks, crlf: b.rows[at.line].crlf })
+    commit(mut b, at.line, 1, move fresh, caret_at(after), .Closed)
+}
+
+/// Puts ``` around the selected lines, or an empty block in place of an empty line, with the caret in
+/// it. `cut` is as in `turn_into`.
+pub fn Buffer.code_block(mut b: Buffer, cut: u64) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let s = b.sel
+    let (first, last) = selected_lines(s)
+    let quote = b.rows[first].text[..prefix_of(b.rows[first].text).quote].clone()
+    let inner: Vec<Row> = []
+    // The marks must be longer than any in the text.
+    let ticks: u64 = 3
+    let left: u64 = 0
+    for i in first..=last {
+        let text = b.rows[i].text.clone()
+        if is_caret(s) {
+            let (rest, col) = without(text, s.head.col, cut)
+            left = col
+            if blank_from(rest, prefix_of(rest).body) { rest = quote.clone(); left = rest.len() }
+            text = move rest
+        }
+        let bytes: [u8] = text
+        let k: u64 = 0
+        while k < bytes.len() {
+            let z = run_end(bytes, k)
+            if bytes[k] == '`' { ticks = std.num.max(ticks, z - k + 1) }
+            k = z
+        }
+        inner.push(Row { text: move text, crlf: if i == last { b.crlf } else { b.rows[i].crlf } })
+    }
+    let fence = "$quote${"`".repeat(ticks)}"
+    let fresh: Vec<Row> = [Row { text: fence.clone(), crlf: b.crlf }]
+    fresh.append_move(move inner)
+    fresh.push(Row { text: move fence, crlf: b.rows[last].crlf })
+    let after = if is_caret(s) { caret_at(Pos { line: s.head.line + 1, col: left }) } else {
+        // An end at the start of the line below would now be on the closing marks.
+        let hi = if high(s).line > last { Pos { line: last + 1, col: b.rows[last].text.len() } } else { Pos { line: high(s).line + 1, col: high(s).col } }
+        with_ends(s, Pos { line: low(s).line + 1, col: low(s).col }, hi)
+    }
+    commit(mut b, first, last - first + 1, move fresh, after, .Closed)
+}
+
+/// `s` without the `cut` bytes before `col`, and where `col` is then.
+priv fn without(s: str, col: u64, cut: u64) -> (str, u64) {
+    let at = cut_from(s, col, cut)
+    let out = s[..at].clone()
+    out.push(s[col..])
+    (out, at)
+}
+
+/// A line across the page, below the line of the caret or in its place if it is empty. The caret goes
+/// on the line after it. `cut` is as in `turn_into`.
+pub fn Buffer.divider(mut b: Buffer, cut: u64) -> Option<Change> {
+    put_block(mut b, ["---"], cut, { top => caret_at(Pos { line: top + 1, col: 0 }) })
+}
+
+/// A table of two columns with the first heading selected, placed as `divider` is.
+pub fn Buffer.table(mut b: Buffer, cut: u64) -> Option<Change> {
+    let rows: Vec<str> = ["| Column 1 | Column 2 |", "| --- | --- |", "|  |  |"]
+    put_block(mut b, rows, cut, { top => Sel { anchor: Pos { line: top, col: 2 }, head: Pos { line: top, col: 10 } } })
+}
+
+/// Puts `lines` below the selected ones with an empty line on either side, without which other apps
+/// read them as part of the text around them. `after` gets the first new line.
+priv fn put_block(mut b: Buffer, lines: Vec<str>, cut: u64, after: |u64| -> Sel) -> Option<Change> {
+    b.sel = clamp_sel(b, b.sel)
+    let s = b.sel
+    let (_, line) = selected_lines(s)
+    let (rest, col) = if is_caret(s) { without(b.rows[line].text, s.head.col, cut) } else { (b.rows[line].text.clone(), 0u64) }
+    // The space before a `/` that ended the line.
+    if is_caret(s) && cut > 0 && col == rest.len() {
+        let bytes: [u8] = rest
+        let end = bytes.len()
+        while end > prefix_of(rest).body && is_blank(bytes[end - 1]) { end -= 1 }
+        let kept = rest[..end].clone()
+        rest = move kept
+    }
+    let fresh: Vec<Row> = []
+    let p = prefix_of(rest)
+    let empty = blank_from(rest, p.body)
+    if !empty { fresh.push(Row { text: move rest, crlf: b.rows[line].crlf }) }
+    if !empty || (line > 0 && !blank_from(b.rows[line - 1].text, 0)) { fresh.push(Row { text: "", crlf: b.crlf }) }
+    let top = line + fresh.len()
+    // On the first line `---` would start the properties.
+    for t in lines { fresh.push(Row { text: if top == 0 && t == "---" { "***" } else { t.clone() }, crlf: b.crlf }) }
+    let last = line + 1 == b.rows.len()
+    if last || !blank_from(b.rows[line + 1].text, 0) { fresh.push(Row { text: "", crlf: b.crlf }) }
+    let end = fresh.len() - 1
+    fresh[end].crlf = b.rows[line].crlf
+    commit(mut b, line, 1, move fresh, after(top), .Closed)
+}
+
+// ---- Wrapping ----
+
+/// A pair of marks around text: where each run of the mark's character starts and ends.
+@derive(Copy)
+priv struct Pair { open: u64, open_end: u64, close: u64, close_end: u64 }
+
+/// Does a run of `len` characters hold this mark? `**` is bold only, `***` is bold and italic.
+priv fn holds(mark: str, len: u64) -> bool {
+    if mark == "*" { len % 2 == 1 } else { len >= mark.len() }
+}
+
+priv fn run_end(b: [u8], from: u64) -> u64 {
+    let end = from
+    while end < b.len() && b[end] == b[from] { end += 1 }
+    end
+}
+
+/// The spans that `mark` makes in `s` from `from` on, skipping escapes and code.
+priv fn pairs_of(s: str, from: u64, mark: str) -> Vec<Pair> {
+    let b: [u8] = s
+    let c = mark.byte(0)
+    let out: Vec<Pair> = []
+    let open: Option<(u64, u64)> = .None
+    let i = from
+    while i < b.len() {
+        if b[i] == '\\' && c != '`' {
+            i += 2
+            continue
+        }
+        if b[i] != c && b[i] != '`' {
+            i += 1
+            continue
+        }
+        let end = run_end(b, i)
+        if b[i] != c {
+            i = code_end(b, i, end)
+            continue
+        }
+        if holds(mark, end - i) {
+            if open is .Some((a, z)) && !is_blank(b[i - 1]) {
+                out.push(Pair { open: a, open_end: z, close: i, close_end: end })
+                open = .None
+            } else if end < b.len() && !is_blank(b[end]) {
+                open = .Some((i, end))
+            }
+        }
+        i = end
+    }
+    out
+}
+
+/// The end of the code span opened by the backticks `from..end`, or `end` if it never closes.
+priv fn code_end(b: [u8], from: u64, end: u64) -> u64 {
+    let i = end
+    while i < b.len() {
+        if b[i] != '`' {
+            i += 1
+            continue
+        }
+        let z = run_end(b, i)
+        if z - i == end - from { return z }
+        i = z
+    }
+    end
+}
+
+/// The pair around `lo..hi`, marks included.
+priv fn pair_around(s: str, from: u64, mark: str, lo: u64, hi: u64) -> Option<Pair> {
+    for p in pairs_of(s, from, mark) {
+        if p.open <= lo && hi <= p.close_end { return .Some(p) }
+    }
+    .None
+}
+
+priv fn unwrap_patches(p: Pair, n: u64) -> Vec<Patch> {
+    [Patch { at: p.open_end - n, del: n, ins: "" }, Patch { at: p.close, del: n, ins: "" }]
+}
+
+/// Wraps `lo..hi`. Spans of the same mark that it meets are joined into one.
+priv fn wrap_patches(s: str, from: u64, mark: str, lo: u64, hi: u64) -> Vec<Patch> {
+    let n = mark.len()
+    let start = lo
+    let end = hi
+    let inner: Vec<Patch> = []
+    for p in pairs_of(s, from, mark) {
+        if p.open > hi || p.close_end < lo { continue }
+        start = std.num.min(start, p.open)
+        end = std.num.max(end, p.close_end)
+        inner.append_move(unwrap_patches(p, n))
+    }
+    let out: Vec<Patch> = [Patch { at: start, del: 0, ins: mark.clone() }]
+    out.append_move(move inner)
+    out.push(Patch { at: end, del: 0, ins: mark.clone() })
+    out
+}
+
+/// Is the caret inside an empty pair, as in `**|**`?
+priv fn in_empty_pair(s: str, col: u64, mark: str) -> bool {
+    let b: [u8] = s
+    let c = mark.byte(0)
+    let lo = col
+    while lo > 0 && b[lo - 1] == c { lo -= 1 }
+    let hi = col
+    while hi < b.len() && b[hi] == c { hi += 1 }
+    col > lo && hi > col && holds(mark, col - lo) && holds(mark, hi - col)
+}
+
+/// The text part of the selection in line `i`, without spaces at its ends.
+priv fn wrap_range(b: Buffer, i: u64) -> Option<(u64, u64)> {
+    let s: view str = b.rows[i].text
+    let bytes: [u8] = s
+    let from = low(b.sel)
+    let to = high(b.sel)
+    let lo = if i == from.line { from.col } else { 0 }
+    let hi = if i == to.line { to.col } else { s.len() }
+    lo = std.num.max(lo, callout_title(b, i) ?? content_of(s, prefix_of(s)))
+    while lo < hi && is_blank(bytes[lo]) { lo += 1 }
+    while hi > lo && is_blank(bytes[hi - 1]) { hi -= 1 }
+    if lo < hi { .Some((lo, hi)) } else { .None }
+}
+
+/// Whether some selected text is outside a pair of `mark`.
+priv fn any_without(b: Buffer, mark: str) -> bool {
+    for i in low(b.sel).line..=high(b.sel).line {
+        if wrap_range(b, i) is .Some((lo, hi)) {
+            let text: view str = b.rows[i].text
+            if pair_around(text, content_of(text, prefix_of(text)), mark, lo, hi) is .None { return true }
+        }
+    }
+    false
+}
+
+/// Whether all of the selection is wrapped in `mark`, so that `toggle_wrap` would unwrap it.
+pub fn Buffer.is_wrapped(b: Buffer, mark: str) -> bool {
+    if is_caret(b.sel) || mark.is_empty() || any_without(b, mark) { return false }
+    // Only the marks of a line, or blank lines, are not wrapped in anything.
+    for i in low(b.sel).line..=high(b.sel).line { if wrap_range(b, i) is .Some(_) { return true } }
+    false
+}
+
+/// The columns of the word at `p`, both `p.col` if there is none.
+pub fn Buffer.word_at(b: Buffer, p: Pos) -> (u64, u64) {
+    let at = clamp(b, p, false)
+    word_range(b.rows[at.line].text, at.col) ?? (at.col, at.col)
+}
+
+/// Wraps or unwraps the selection, line by line, or the word at the caret. With no word there it
+/// puts in the pair with the caret inside. List, quote and heading marks are never wrapped.
+pub fn Buffer.toggle_wrap(mut b: Buffer, mark: str) -> Option<Change> {
+    if mark.is_empty() { return .None }
+    b.sel = clamp_sel(b, b.sel)
+    let s = b.sel
+    if is_caret(s) { return wrap_caret(mut b, mark) }
+    let first = low(s).line
+    let last = high(s).line
+    let all = !any_without(b, mark)
+    let from = low(s)
+    let to = high(s)
+    let patches: Vec<Vec<Patch>> = []
+    for i in first..=last {
+        let ps: Vec<Patch> = []
+        if wrap_range(b, i) is .Some((lo, hi)) {
+            if i == first { from.col = lo }
+            if i == last { to.col = hi }
+            let text: view str = b.rows[i].text
+            let start = content_of(text, prefix_of(text))
+            let around = pair_around(text, start, mark, lo, hi)
+            if !all && around is .None {
+                ps = wrap_patches(text, start, mark, lo, hi)
+            } else if all && around is .Some(p) {
+                ps = unwrap_patches(p, mark.len())
+            }
+        }
+        patches.push(move ps)
+    }
+    patch_lines(mut b, first, patches, with_ends(s, from, to), true, false)
+}
+
+priv fn wrap_caret(mut b: Buffer, mark: str) -> Option<Change> {
+    let sel = b.sel
+    let at = sel.head
+    let n = mark.len()
+    let text = b.rows[at.line].text.clone()
+    let start = content_of(text, prefix_of(text))
+    let col = std.num.max(at.col, start)
+    if in_empty_pair(text, col, mark) {
+        let ps: Vec<Patch> = [Patch { at: col - n, del: n * 2, ins: "" }]
+        return patch_lines(mut b, at.line, [move ps], sel, false, false)
+    }
+    let lo = col
+    let hi = col
+    if word_range(text, col) is .Some((a, z)) {
+        lo = std.num.max(a, start)
+        hi = z
+    }
+    if pair_around(text, start, mark, lo, hi) is .Some(p) {
+        return patch_lines(mut b, at.line, [unwrap_patches(p, n)], sel, false, false)
+    }
+    if lo == hi {
+        let p = Pos { line: at.line, col }
+        return replace(mut b, p, p, "$mark$mark", n, .Closed)
+    }
+    patch_lines(mut b, at.line, [wrap_patches(text, start, mark, lo, hi)], sel, at.col <= lo, false)
+}

@@ -1,0 +1,315 @@
+namespace app
+
+priv const DAY_NS: str = "2026-12-31T12:00:00Z"
+
+/// The rig with some notes with tasks, and `query` in `Q.md`, which is open. The block starts on line 2.
+priv fn Rig.ask(dir: str, query: str) -> Rig needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError, std.Malformed } {
+    let r = Rig.open(dir)?
+    r.a.s.clock = .Some(std.time.utc(std.time.parse_rfc3339(DAY_NS)?))
+    std.sys.write_text("$dir/A.md", "intro\r\n\r\n- [ ] milk 📅 2027-01-02\r\n- [x] bread\r\n```\r\n- [ ] code\r\n```\r\n")?
+    std.sys.write_text("$dir/Pasta/B.md", "# Head\n- [/] roof [[One]] 📅 2026-12-30 ^id\n- [ ] plants 🔁 every day")?
+    r.show_note("Q.md", "top\n\n```tasks\n$query\n```\n\nend\n")?
+    r.frames(3)
+    r
+}
+
+/// Each line of the list on line `n`, or the reason why there is none.
+priv fn Rig.answer(r: Rig, n: u64) -> str {
+    let l = r.a.s.docs[r.a.s.cur].layout
+    if l.lines[n].drawing.is_empty() { return "nothing" }
+    if l.lines[n].drawing[0].art is .Some(.Tasks(t)) { "${t.count}: ${t.buf.text()}" } else { l.lines[n].drawing[0].why.clone() }
+}
+
+/// Clicks line `n` of the list that starts on line 2: its box, or its words.
+priv fn Rig.click_task(mut r: Rig, n: u64, box: bool) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let i = r.a.s.cur
+    let q = r.page()
+    let at = r.a.s.docs[i].layout.drawing_box(2) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let from = r.a.s.docs[i].layout.drawing_on(2) ?? 2
+    let .Some(.Tasks(t)) = r.a.s.docs[i].layout.lines[from].drawing[0].art else { return }
+    let size = t.layout.size
+    let y = list_head(size) + t.layout.tops[n] + t.layout.lines[n].h / 2.0
+    let x = size * INSET + (if box { t.layout.lines[n].inset - 12.0 } else { t.layout.lines[n].inset + 10.0 })
+    let top = PAGE_TOP + r.a.s.docs[i].layout.tops[2] - r.a.s.docs[i].scroll
+    r.click(q.x + r.a.s.text_x(1) + at.x + x, q.y + top + at.y + y)
+}
+
+priv fn Rig.on_disk(r: Rig, name: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text("${r.dir}/$name")).ok() ?? "?" }
+
+priv const B_ROOF: str = "# Head\n- [/] roof [[One]] 📅 2026-12-30 ^id\n- [ ] plants 🔁 every day"
+
+test "a block shows the tasks of all notes, follows them, and writes nothing" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.ask(t.path(), "not done\nsort by due")?
+        let first = "4 tasks: - [/] roof [[One]] 📅 2026-12-30 [[n|B]]\n- [ ] milk 📅 2027-01-02 [[n|A]]\n- [ ] a task [[n|One]]\n- [ ] plants 🔁 every day [[n|B]]"
+        assert r.answer(2) == first
+        assert r.layout().lines[2].role is .Shown && r.layout().lines[3].role is .Hidden
+        assert r.on_disk("Q.md") == "top\n\n```tasks\nnot done\nsort by due\n```\n\nend\n" && r.on_disk("Pasta/B.md") == B_ROOF
+        assert r.on_disk("A.md").contains("\r\n- [ ] milk 📅 2027-01-02\r\n")
+        // A note with a list opens at its top, and so does one with a mistake.
+        assert r.a.s.docs[r.a.s.cur].scroll == 0.0
+        r.show_note("Bad.md", "top\n\n```tasks\nwhat\n```\n")?
+        r.frames(3)
+        assert r.a.s.docs[r.a.s.cur].scroll == 0.0 && r.answer(2).contains("not understood")
+        // So does a property that adds to the query.
+        r.show_note("Extra.md", "---\nTQ_extra_instructions: limit 1\n---\n\n```tasks\ndone\n```\n")?
+        r.frames(3)
+        assert r.answer(4).contains("TQ_extra_instructions")
+        r.a.s.open_note("Q.md", .None)
+        r.frames(3)
+        // Another program changes a note.
+        std.sys.write_text("${r.dir}/A.md", "- [ ] new one\n")?
+        let _ = r.a.s.reread()
+        r.frames(20)
+        assert r.answer(2).starts_with("4 tasks: - [/] roof") && r.answer(2).contains("new one")
+        // What is typed in another tab counts once typing rests, saved or not.
+        r.a.s.open_note("Two.md", .None)
+        r.frames(2)
+        r.a.s.edited(r.a.s.docs[r.a.s.cur].buf.insert("- [ ] typed "))
+        r.a.s.open_note("Q.md", .None)
+        r.frames(20)
+        assert r.answer(2).starts_with("5 tasks") && r.answer(2).contains("typed")
+        // At midnight a date can turn.
+        r.sh.close()
+    }
+}
+
+test "the caret in the block shows the query with the list below, and mistakes are named" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.ask(t.path(), "done")?
+        r.a.s.edit_drawing(2)
+        r.frames(2)
+        assert r.layout().lines[3].role is .Source && r.layout().drawing_on(4) == .Some(2)
+        assert r.answer(2) == "1 task: - [x] bread [[n|A]]"
+        r.type("oops ")
+        // The old list stays while typing goes on, and goes away with the mistake.
+        assert r.answer(2).starts_with("1 task")
+        r.frames(20)
+        assert r.answer(2) == "“oops done”\nThis line is not understood"
+        assert r.layout().framed[0].failed && r.layout().drawing_on(4) is .None
+        r.cmd('z')
+        r.frames(20)
+        assert r.answer(2).starts_with("1 task")
+        // Settings that can't be read could change any list.
+        std.sys.Fs.make_dir_all("${r.dir}/.obsidian/plugins/obsidian-tasks-plugin")?
+        std.sys.write_text("${r.dir}/${core.tasks.FILE}", "{")?
+        std.sys.write_text("${r.dir}/Two.md", "x")?
+        let _ = r.a.s.reread()
+        r.frames(20)
+        assert r.answer(2).contains("settings of the Tasks plugin")
+        std.sys.write_text("${r.dir}/${core.tasks.FILE}", "{\"globalFilter\": \"mil\"}")?
+        std.sys.write_text("${r.dir}/Two.md", "xy")?
+        let _ = r.a.s.reread()
+        r.frames(20)
+        assert r.answer(2) == "0 tasks: "
+        r.sh.close()
+    }
+}
+
+test "the date moves on at midnight" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.ask(t.path(), "due before in 2 days")?
+        assert r.answer(2).starts_with("1 task")
+        r.a.s.clock = .Some(std.time.utc(std.time.parse_rfc3339("2027-01-01T00:00:01Z")?))
+        r.frames(20)
+        assert r.answer(2).starts_with("2 tasks")
+        r.sh.close()
+    }
+}
+
+test "a click on a task opens its note at that line" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.ask(t.path(), "not done\ngroup by filename")?
+        // Nothing happens on the name of a group.
+        r.click_task(0, false)
+        assert r.a.s.docs[r.a.s.cur].path == "Q.md" && r.layout().lines[2].role is .Shown
+        r.click_task(3, false)
+        assert r.a.s.docs[r.a.s.cur].path == "Pasta/B.md" && r.head().line == 1
+        r.cmd('[')
+        assert r.a.s.docs[r.a.s.cur].path == "Q.md"
+        r.sh.close()
+    }
+}
+
+test "a tick in a list changes one line of a closed note, and can be undone" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.ask(t.path(), "not done\nsort by due")?
+        r.click_task(0, true)
+        assert r.on_disk("Pasta/B.md") == "# Head\n- [x] roof [[One]] 📅 2026-12-30 ✅ 2026-12-31 ^id\n- [ ] plants 🔁 every day"
+        assert r.a.s.toast_undo && r.a.s.docs[r.a.s.cur].path == "Q.md"
+        r.frames(60)
+        assert r.answer(2).starts_with("3 tasks: - [ ] milk")
+        r.click_task(0, true)
+        assert r.on_disk("A.md") == "intro\r\n\r\n- [x] milk 📅 2027-01-02 ✅ 2026-12-31\r\n- [x] bread\r\n```\r\n- [ ] code\r\n```\r\n"
+        r.key(.Char { ch: 'z' }, ui.Mods { cmd: true, opt: true })
+        assert r.on_disk("A.md") == "intro\r\n\r\n- [ ] milk 📅 2027-01-02\r\n- [x] bread\r\n```\r\n- [ ] code\r\n```\r\n"
+        r.frames(20)
+        assert r.answer(2).starts_with("3 tasks: - [ ] milk")
+        // The second press of a double click does not tick what came under the mouse.
+        r.frames(60)
+        r.click_task(0, true)
+        r.click_task(0, true)
+        assert r.on_disk("A.md").contains("[x] milk") && r.on_disk("One.md").contains("- [ ] a task") && r.layout().lines[2].role is .Shown
+        r.key(.Char { ch: 'z' }, ui.Mods { cmd: true, opt: true })
+        r.frames(60)
+        // One that repeats stays as it is.
+        r.click_task(2, true)
+        assert r.a.s.toast_bad && r.a.s.toast.contains("repeats") && r.on_disk("Pasta/B.md").ends_with("- [ ] plants 🔁 every day")
+        r.sh.close()
+    }
+}
+
+test "a tick refuses when the note changed since it was read, and when nothing may be written" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.ask(t.path(), "not done\nsort by due")?
+        // The same line, but another program was there.
+        std.sys.write_text("${r.dir}/Pasta/B.md", "${B_ROOF}\nmore")?
+        r.click_task(0, true)
+        assert r.on_disk("Pasta/B.md") == "${B_ROOF}\nmore"
+        assert r.a.s.toast_bad
+        // It was read again, so now it works. Not as a double click.
+        r.frames(60)
+        r.click_task(0, true)
+        assert r.on_disk("Pasta/B.md").contains("- [x] roof")
+        // Nor is a later change undone over.
+        std.sys.write_text("${r.dir}/Pasta/B.md", "theirs\n")?
+        r.key(.Char { ch: 'z' }, ui.Mods { cmd: true, opt: true })
+        assert r.on_disk("Pasta/B.md") == "theirs\n" && r.a.s.toast_bad
+        std.sys.Fs.remove("${r.dir}/A.md")?
+        r.frames(20)
+        r.click_task(0, true)
+        assert r.a.s.toast_bad
+        r.a.s.vault.read_only = true
+        let before = r.on_disk("One.md")
+        r.frames(60)
+        r.click_task(0, true)
+        assert r.a.s.toast == READ_ONLY && r.on_disk("One.md") == before
+        r.sh.close()
+    }
+}
+
+test "a tick in a note that is open goes through its tab and keeps what is not saved" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.ask(t.path(), "not done\nsort by due")?
+        r.a.s.open_note("Pasta/B.md", .None)
+        r.frames(2)
+        let b = r.a.s.cur
+        r.a.s.docs[b].buf.set_caret(core.buffer.Pos { line: 0, col: 0 }, false)
+        r.a.s.edited(r.a.s.docs[b].buf.insert("mine\n"))
+        r.a.s.docs[b].buf.set_caret(core.buffer.Pos { line: 3, col: 8 }, false)
+        r.a.s.open_note("Q.md", .None)
+        r.frames(20)
+        r.click_task(0, true)
+        assert r.a.s.docs[b].buf.text() == "mine\n# Head\n- [x] roof [[One]] 📅 2026-12-30 ✅ 2026-12-31 ^id\n- [ ] plants 🔁 every day"
+        assert r.a.s.docs[b].buf.sel.head == core.buffer.Pos { line: 3, col: 8 } && r.a.s.docs[r.a.s.cur].path == "Q.md"
+        assert r.on_disk("Pasta/B.md") == r.a.s.docs[b].buf.text()
+        r.key(.Char { ch: 'z' }, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.docs[b].buf.text() == "mine\n${B_ROOF}" && r.on_disk("Pasta/B.md") == "mine\n${B_ROOF}"
+        // Unsaved edits here and another version on disk: a person has to choose first.
+        r.a.s.open_note("Pasta/B.md", .None)
+        r.a.s.edited(r.a.s.docs[b].buf.insert("x"))
+        std.sys.write_text("${r.dir}/Pasta/B.md", "theirs\n")?
+        let had = r.a.s.docs[b].buf.text()
+        r.a.s.open_note("Q.md", .None)
+        r.frames(20)
+        r.click_task(0, true)
+        assert r.on_disk("Pasta/B.md") == "theirs\n" && r.a.s.docs[b].buf.text() == had && r.a.s.toast_bad
+        r.sh.close()
+    }
+}
+
+test "a list in a note shown inside another follows too" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.ask(t.path(), "done")?
+        r.show_note("Outer.md", "x\n\n![[Q]]\n")?
+        r.frames(3)
+        assert r.line(2).embeds.len() == 1 && r.line(2).embeds[0].layout.lines[2].drawing[0].art is .Some(.Tasks(a)) && a.count == "1 task"
+        std.sys.write_text("${r.dir}/A.md", "- [x] a\n- [x] b\n")?
+        let _ = r.a.s.reread()
+        r.frames(20)
+        assert r.line(2).embeds[0].layout.lines[2].drawing[0].art is .Some(.Tasks(a)) && a.count == "2 tasks"
+        // Lists measured before there was a window are made again with it.
+        let i = r.a.s.cur
+        r.a.s.docs[i].layout.forget()
+        assert r.line(2).embeds[0].layout.lines[2].drawing[0].no == 0
+        r.frames(3)
+        assert r.line(2).embeds[0].layout.lines[2].drawing[0].no == r.a.s.tasks.no
+        r.sh.close()
+    }
+}
+
+test "a long list says that it is cut" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.ask(t.path(), "description includes many")?
+        std.sys.write_text("${r.dir}/A.md", "- [ ] many\n".repeat(600))?
+        let _ = r.a.s.reread()
+        r.frames(20)
+        assert r.answer(2).starts_with("600 tasks")
+        assert r.layout().lines[2].drawing[0].art is .Some(.Tasks(a)) && a.spots.len() == 500 && a.left_out.contains("first 500")
+        r.sh.close()
+    }
+}
+
+test "another workspace has its own tasks, and no tick of the last one to undo" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let w = two_folders(t.path())?
+        w.r.a.s.clock = .Some(std.time.utc(std.time.parse_rfc3339(DAY_NS)?))
+        w.r.show_note("Q.md", "top\n\n```tasks\nnot done\n```\n")?
+        w.r.frames(20)
+        assert w.r.answer(2).starts_with("1 task: - [ ] a task")
+        w.r.click_task(0, true)
+        assert w.r.a.s.undo is .Some(.Tick { .. })
+        w.r.go_space("Home")
+        w.r.frames(3)
+        assert w.r.a.s.undo is .None && w.r.a.s.tasks.no == 0 && w.r.a.s.tasks.index.sheets.is_empty()
+        std.sys.write_text("${w.b}/Olá.md", "a\n\n```tasks\nnot done\n```\n- [ ] em casa\n")?
+        let _ = w.r.a.s.reread()
+        w.r.a.s.open_note("Olá.md", .None)
+        w.r.frames(20)
+        assert w.r.answer(2) == "1 task: - [ ] em casa [[n|Olá]]"
+        w.r.sh.close()
+    }
+}
+
+test "a list works without the mouse: a panel with its tasks" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.ask(t.path(), "not done\nsort by due")?
+        let larger = ui.Mods { cmd: true, shift: true }
+        r.a.s.edit_drawing(2)
+        r.frames(2)
+        r.key(.Enter, larger)
+        assert r.a.s.panel is .TaskList && [i.label.clone() for i in r.a.s.items] == ["[/] roof [[One]] 📅 2026-12-30 ^id", "[ ] milk 📅 2027-01-02", "[ ] a task", "[ ] plants 🔁 every day"]
+        r.type("mil")
+        assert r.a.s.items.len() == 1 && r.a.s.items[0].detail == "A"
+        let was = r.on_disk("A.md")
+        r.cmd('l')
+        assert r.on_disk("A.md").contains("- [x] milk 📅 2027-01-02 ✅ 2026-12-31\r\n") && r.a.s.panel is .TaskList && r.a.s.items[0].label.starts_with("[x] milk")
+        r.cmd('l')
+        assert r.on_disk("A.md") == was
+        r.plain(.Enter)
+        assert r.a.s.panel is .None && r.a.s.docs[r.a.s.cur].path == "A.md" && r.head().line == 2
+        r.sh.close()
+    }
+}

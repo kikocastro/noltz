@@ -1,0 +1,155 @@
+namespace core.graph
+
+priv fn named(count: u64) -> Vec<Node> {
+    [Node { note: i.to_u32(), path: "n$i.md", title: "n$i" } for i in 0..count]
+}
+
+priv fn whole(count: u64, links: Vec<(u32, u32)>) -> Graph { of_links(named(count), links, .None, 0, 1) }
+
+priv fn names(g: Graph) -> str { std.text.join(["${n.title}:${n.ring}" for n in g.nodes], " ") }
+
+priv fn apart(g: Graph, a: u64, b: u64) -> f32 {
+    std.f32.hypot(g.dots[a].x - g.dots[b].x, g.dots[a].y - g.dots[b].y)
+}
+
+/// A tree with some more links, about as many as notes have.
+priv fn tangle(count: u64) -> Vec<(u32, u32)> {
+    let r = std.rand.seeded(7)
+    let out: Vec<(u32, u32)> = []
+    for i in 1..count { out.push((r.below(i).to_u32(), i.to_u32())) }
+    out
+}
+
+test "a graph of a vault holds its notes and the links between them" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        for f in [("a", "[[b]] [[ghost]]"), ("b", "[[a]] [[c]]"), ("c", ""), ("d", "")] { std.sys.Fs.write("/v/${f.0}.md", std.bytes.of_str(f.1))? }
+        let v = core.vault.Vault.open("/v")?
+        let g = of_vault(v, .None, 0, 1)
+        assert names(g) == "a:0 b:0 c:0 d:0" && g.edges == [(0, 1), (1, 2)]
+        assert g.nodes[1].links == 2 && g.nodes[3].links == 0 && g.nodes[2].path == "c.md"
+        let near = of_vault(v, .Some(2), 1, 1)
+        assert names(near) == "c:0 b:1" && near.nodes[0].note == 2 && near.edges == [(1, 0)]
+        // Its links outside the graph count too.
+        assert near.nodes[1].links == 2
+    }
+}
+
+test "a neighbourhood grows by a ring for each step" {
+    let chain: Vec<(u32, u32)> = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (1, 5)]
+    assert names(of_links(named(7), chain, .Some(0), 0, 1)) == "n0:0"
+    let one = of_links(named(7), chain, .Some(0), 1, 1)
+    // The link between two neighbours is there as well.
+    assert names(one) == "n0:0 n1:1 n5:1" && one.edges == [(0, 1), (0, 2), (1, 2)]
+    assert names(of_links(named(7), chain, .Some(0), 2, 1)) == "n0:0 n1:1 n5:1 n2:2"
+    assert names(of_links(named(7), chain, .Some(6), 3, 1)) == "n6:0"
+    assert of_links(named(7), chain, .Some(70), 3, 1).nodes.is_empty()
+    assert std.text.join(["$n" for n in one.neighbours(1)], ",") == "0,2"
+}
+
+test "the same seed gives the same picture, another seed another" {
+    let links = tangle(60)
+    let (a, b) = (whole(60, links), whole(60, links))
+    a.settle(1000)
+    b.settle(1000)
+    assert a.dots == b.dots && a.is_resting()
+    let c = of_links(named(60), links, .None, 0, 2)
+    c.settle(1000)
+    assert c.dots != a.dots
+}
+
+test "it cools until it rests, and then nothing moves" {
+    let g = whole(3, [(0, 1)])
+    let steps: u64 = 0
+    while g.step() { steps += 1 }
+    assert steps > 50 && steps < 400
+    let was = g.dots.clone()
+    assert !g.step() && g.dots == was
+    let none = whole(0, [])
+    assert !none.step() && none.is_resting() && none.bounds() == (0.0, 0.0, 0.0, 0.0)
+}
+
+test "linked notes end nearer than others" {
+    let g = whole(4, [(0, 1), (2, 3)])
+    g.settle(1000)
+    assert apart(g, 0, 1) < apart(g, 0, 2) && apart(g, 2, 3) < apart(g, 1, 3)
+    assert apart(g, 0, 1) > 30.0 && apart(g, 0, 1) < 150.0
+}
+
+test "a big graph stays finite and in one place, also from a single spot" {
+    let g = whole(800, tangle(800))
+    for i in 0..g.dots.len() { g.dots[i] = Dot {} }
+    g.settle(1000)
+    let (left, top, right, bottom) = g.bounds()
+    assert std.f32.is_finite(left + top + right + bottom)
+    assert right - left > 300.0 && right - left < 20000.0 && bottom - top > 300.0
+}
+
+test "the tree pushes about as hard as every pair would" {
+    let g = whole(300, [])
+    g.plant_tree()
+    g.push_apart()
+    let (off, all): (f32, f32) = (0.0, 0.0)
+    for i in 0..g.dots.len() {
+        let (fx, fy): (f32, f32) = (0.0, 0.0)
+        for j in 0..g.dots.len() {
+            if i == j { continue }
+            let (dx, dy) = (g.dots[i].x - g.dots[j].x, g.dots[i].y - g.dots[j].y)
+            let by = PUSH / std.f32.max(dx * dx + dy * dy, 25.0)
+            fx += dx * by
+            fy += dy * by
+        }
+        off += std.f32.hypot(fx - g.dots[i].vx, fy - g.dots[i].vy)
+        all += std.f32.hypot(fx, fy)
+    }
+    assert off < all * 0.05
+}
+
+test "a held node stays in the hand and keeps the graph warm" {
+    let g = whole(5, [(0, 1), (1, 2), (2, 3), (3, 4)])
+    g.settle(1000)
+    let was = g.dots[1]
+    g.hold(0, 500.0, 0.0)
+    for _ in 0..500 { assert g.step() }
+    assert g.dots[0].x == 500.0 && g.dots[0].y == 0.0 && g.dots[1].x > was.x + 100.0
+    g.let_go()
+    g.settle(1000)
+    assert g.is_resting() && g.dots[0].x < 400.0
+    g.hold(50, 0.0, 0.0)
+    assert g.is_resting()
+    g.warm(0.5)
+    assert !g.is_resting()
+    g.rest()
+    assert g.is_resting() && !g.step()
+}
+
+test "places are kept by path when notes come and go" {
+    let old = whole(4, [(0, 1), (1, 2), (2, 3)])
+    old.settle(1000)
+    let same = whole(4, [(0, 1), (1, 2), (2, 3)])
+    same.take_places(old)
+    assert same.dots == old.dots && same.is_resting()
+
+    // n0 is gone, so all ids moved; x hangs on n3 and y on x.
+    let nodes = [Node { note: 0, path: "$p.md", title: "" } for p in ["n1", "n2", "n3", "x", "y"]]
+    let g = of_links(move nodes, [(0, 1), (1, 2), (2, 3), (3, 4)], .None, 0, 1)
+    g.take_places(old)
+    assert g.dots[0] == old.dots[1] && g.dots[2] == old.dots[3] && !g.is_resting()
+    assert apart(g, 2, 3) < 60.0 && apart(g, 3, 4) < 60.0
+    assert g.find("x.md") == .Some(3) && g.find("n0.md").is_none()
+
+    // With nothing in common it starts afresh.
+    let other = of_links([Node { note: 0, path: "z.md", title: "" }], [], .None, 0, 1)
+    other.take_places(old)
+    assert other.heat == 1.0
+}
+
+test "the nearest node, and the one an arrow goes to" {
+    let g = whole(5, [])
+    let at: Vec<(f32, f32)> = [(0.0, 0.0), (100.0, 10.0), (60.0, 50.0), (0.0, 80.0), (-30.0, 0.0)]
+    for i in 0..5u64 { g.dots[i] = Dot { x: at[i].0, y: at[i].1 } }
+    assert g.nearest(97.0, 10.0, 5.0) == .Some(1) && g.nearest(50.0, 10.0, 5.0).is_none()
+    assert g.bounds() == (-30.0, 0.0, 100.0, 80.0)
+    assert g.toward(0, 1.0, 0.0) == .Some(1) && g.toward(0, 0.0, 1.0) == .Some(3)
+    assert g.toward(0, -1.0, 0.0) == .Some(4) && g.toward(0, 0.0, -1.0).is_none() && g.toward(9, 1.0, 0.0).is_none()
+}

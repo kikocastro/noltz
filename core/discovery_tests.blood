@@ -1,0 +1,48 @@
+namespace core.vault
+
+test "discovery applies scope before ranking including title matches and reports truncation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v/Area/Code")?
+        std.sys.Fs.make_dir_all("/v/Area2")?
+        std.sys.write_text("/v/Area/Code/Two.md", "two\n")?
+        std.sys.write_text("/v/Area2/Two.md", "two\n")?
+        std.sys.write_text("/v/Area/Body.md", "# Work\ntwo\nTwo again\n")?
+        let v = Vault.open("/v")?
+        let area = SearchArea { folder: "Area/", excluded: ["Area/Code/"] }
+        assert !area.includes("Area2/Two.md") && !area.includes("Area/Code/Two.md")
+        let got = v.search_in("two", 1, area)
+        assert got.more && got.hits.len() == 1 && got.hits[0].note == 0
+        let all = v.search_in("two", 5, area)
+        assert !all.more && all.hits.len() == 2
+        let preview = v.preview("Area/Body.md", .Some(1))
+        assert preview.heading == "Work" && preview.active == .Some(1)
+        assert v.preview("None.md", .None).lines.is_empty()
+    }
+}
+
+test "discovery shows the actual accented spelling in a long match" {
+    let line = "conversa conversa conversa conversa Ação"
+    let got = find_bare(line, "acao")
+    let h = Hit { note: 0, line: 0, text: line, start: got[0].0.to_u32(), end: got[0].1.to_u32() }
+    let x = h.excerpt()
+    assert x.before.starts_with("…") && x.word == "Ação" && x.after == ""
+    let p = note_preview("---\ntitle: Secret\n---\n# **Action**\n\nCook\n", .Some(5))
+    assert p.heading == "Action" && p.lines == ["Action", "Cook"]
+}
+
+test "discovery pages through a thousand matches in an accented note and ranks a two-word line first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        let body = ""
+        for i in 0..1030u64 { body.push("Horta, janeiro $i: ação\n") }
+        body.push("Jardim e ação\n")
+        std.sys.write_text("/v/Notes.md", body)?
+        let v = Vault.open("/v")?
+        let a = v.search_in("acao", 1000, SearchArea {})
+        assert a.more && a.hits.len() == 1000
+        let b = v.search_in("acao jardim", 1100, SearchArea {})
+        assert !b.more && b.hits.len() == 1031
+        assert b.hits[0].line == 1030 && b.hits[0].text == "Jardim e ação" && b.hits[0].excerpt().word == "Jardim"
+        assert b.hits[1030].line == 1029 && b.hits[1030].excerpt().word == "ação"
+    }
+}

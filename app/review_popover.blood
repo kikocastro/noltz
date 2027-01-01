@@ -1,0 +1,123 @@
+namespace app
+
+fn ReviewDesk.popup(d: ReviewDesk) -> bool {
+    match d.menu { "scope" | "advanced" | "modes" | "actions" | "groups" | "kinds" | "recent" | "copy" => true, _ => false }
+}
+
+struct ReviewOption { text: str, action: ReviewMsg, hint: str, on: bool }
+
+fn ReviewOption.item(text: str, move action: ReviewMsg, hint: str = "", on: bool = false) -> ReviewOption {
+    ReviewOption { text: text.clone(), action: move action, hint: hint.clone(), on }
+}
+
+fn review_options(s: State, d: ReviewDesk) -> Vec<ReviewOption> {
+    let scope = d.query.scope
+    let mode = d.options.mode
+    let split = s.review_store.log.split
+    let source = mode == 1 || mode == 5
+    match d.menu {
+        "scope" => [
+            ReviewOption.item("Local changes", .Scope("all"), "Working tree", scope == "working" && d.query.path.is_empty()),
+            ReviewOption.item("Since last review", .LastReview, "Remaining", d.query.last),
+            ReviewOption.item("Branches & worktrees…", .Menu("branches"), "B"),
+            ReviewOption.item("History", .Menu("recent"), "›"),
+            ReviewOption.item("Advanced comparison", .Menu("advanced"), "›"),
+            ReviewOption.item("Resume review", .Resume),
+            ReviewOption.item("Since checkpoint", .Since, "Saved HEAD → disk", scope == "since" && !d.query.last),
+            ReviewOption.item("Save HEAD checkpoint", .Checkpoint)
+        ]
+        "recent" => [
+            ReviewOption.item("File history", .Scope("history"), "H"),
+            ReviewOption.item("Find text in history…", .Menu("trace")),
+            ReviewOption.item("Today", .Scope("today")),
+            ReviewOption.item("Yesterday", .Scope("yesterday")),
+            ReviewOption.item("Last 7 days", .Scope("week")),
+            ReviewOption.item("One commit…", .Menu("commit"))
+        ]
+        "advanced" => [
+            ReviewOption.item("This note", .Scope("note"), "HEAD → disk"),
+            ReviewOption.item("Working tree", .Scope("working"), "HEAD → disk"),
+            ReviewOption.item("Staged", .Scope("staged"), "HEAD → index", scope == "staged"),
+            ReviewOption.item("Unstaged", .Scope("unstaged"), "Index → disk", scope == "unstaged"),
+            ReviewOption.item("Unsaved", .Scope("disk"), "Disk → buffer", scope == "disk"),
+            ReviewOption.item("All worktrees", .Scope("worktrees"), "", scope == "worktrees"),
+            ReviewOption.item("Other checkout…", .Menu("checkout")),
+            ReviewOption.item("Since fork…", .Menu("branch")),
+            ReviewOption.item("Two revisions…", .Menu("tips"))
+        ]
+        "kinds" => [ReviewOption.item(REVIEW_KINDS[i], .Kind(i), "", d.kind == i) for i in 0..REVIEW_KINDS.len()]
+        "groups" => [ReviewOption.item(REVIEW_GROUPS[i], .Group(i), if i == 2 { "G" } else { "" }, d.group == i) for i in 0..REVIEW_GROUPS.len()]
+        "copy" => [
+            ReviewOption.item("Original line", .Copy("before")),
+            ReviewOption.item("New line", .Copy("after")),
+            ReviewOption.item("Change", .Copy("change"), "⌘C"),
+            ReviewOption.item("Reference", .Copy("reference")),
+            ReviewOption.item("Summary", .Copy("summary")),
+            ReviewOption.item("Entire before", .Copy("old file")),
+            ReviewOption.item("Entire after", .Copy("new file")),
+            ReviewOption.item("All feedback", .Copy("feedback"))
+        ]
+        "modes" => {
+            let modes: Vec<ReviewOption> = []
+            if s.win_w < 620.0 {
+                modes.push(ReviewOption.item("Inline", .Mode(if source { 1 } else { 0 }), "", mode == 0 || mode == 1))
+                modes.push(ReviewOption.item("Split", .Mode(if source { 5 } else { 2 }), "", mode == 2 || mode == 5))
+            }
+            let rows = [
+                ReviewOption.item("Rendered Markdown", .Mode(if split { 2 } else { 0 }), if split { "3" } else { "1" }, mode == 0 || mode == 2),
+                ReviewOption.item("Source", .Mode(if split { 5 } else { 1 }), if split { "6" } else { "2" }, source),
+                ReviewOption.item("Before only", .Mode(3), "4", mode == 3),
+                ReviewOption.item("After only", .Mode(4), "5", mode == 4),
+                ReviewOption.item(if d.options.context == 0 { "Full document" } else { "${d.options.context} lines of context" }, .Context, "Cycle"),
+                ReviewOption.item(if d.options.quiet { "Reveal formatting" } else { "Fold formatting" }, .Quiet, "Inline")
+            ]
+            for item in move rows { modes.push(move item) }
+            move modes
+        }
+        _ => [
+            ReviewOption.item("Reading options", .Menu("modes"), "›"),
+            ReviewOption.item("Changed sections", .Menu("outline"), "O"),
+            ReviewOption.item("Feedback (${s.review_store.log.comments.len()})", .Menu("feedback")),
+            ReviewOption.item("Copy", .Menu("copy"), "›"),
+            ReviewOption.item("Open note", .Open),
+            ReviewOption.item("File history", .Scope("history"), "H"),
+            ReviewOption.item("Refresh", .Refresh, "⌘R")
+        ]
+    }
+}
+
+fn review_popover(s: State, p: Palette, d: ReviewDesk, mut v: ui.View<Msg>) {
+    let items = review_options(s, d)
+    let queue = d.menu == "groups" || d.menu == "kinds"
+    let width = if queue { 238.0 } else { 308.0 }
+    let right = d.menu == "modes" || d.menu == "actions" || d.menu == "copy"
+    let x = if queue { 12.0 } else if right { s.win_w - width - 12.0 } else { std.num.min(119.0, s.win_w - width - 12.0) }
+    let y = if queue { 94.0 } else { 46.0 }
+    let height = std.num.min(34.0, (s.win_h - y - 22.0) / items.len().to_f32())
+    let hold = v.style(ui.Style { overlay: true, blocks_input: true, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } })
+    v.col("popup", ui.Box { h: .Fill, style: hold }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Changes(.Escape))
+        let n = items.len()
+        let next = if d.highlight is .Some(i) { (i + 1) % n } else { 0 }
+        let prior = if d.highlight is .Some(i) { (i + n - 1) % n } else { n - 1 }
+        v.key(.Down, ui.Mods {}, .Changes(.Highlight(next)))
+        v.key(.Up, ui.Mods {}, .Changes(.Highlight(prior)))
+        if d.highlight is .Some(i) && i < n { v.key(.Enter, ui.Mods {}, .Changes(items[i].action.clone())) }
+        let card = v.style(ui.Style { bg: .Some(p.raised), radius: 11.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(6.0),
+            shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.25 })
+        v.col("card", ui.Box { w: .Fixed { pt: width }, h: .Hug, style: card }) { mut v =>
+            for k in 0..items.len() {
+                let item = items[k]
+                let st = v.style(ui.Style { bg: .Some(if d.highlight == .Some(k) { p.active } else { p.raised }), hover_bg: .Some(p.active), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
+                v.row_at("entry", k, ui.Box { h: .Fixed { pt: height }, style: st, align: .Center, gap: 6.0 }) { mut v =>
+                    if item.on { v.system_symbol("check", "checkmark", 12.0, 10.0, 2, .Color { color: p.accent }) }
+                    fitted(mut v, "name", item.text, .Fill, 13.0, ui.FACE_MEDIUM, if item.on { p.accent } else { p.text })
+                    label(mut v, "hint", item.hint, 12.0, ui.FACE_REGULAR, p.muted)
+                }
+                v.on_click(.Changes(item.action.clone()))
+                v.describe_label(item.text)
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Wheel)) { move e => if e.kind is .Down { .. } { .Send(.Changes(.Escape)) } else { .Take } }
+}

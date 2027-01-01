@@ -1,0 +1,112 @@
+/// These choices apply only to the versions on screen. A second quit request
+/// always refreshes the list. Only accepting the last row can discard edits.
+namespace app
+
+@derive(Copy)
+pub enum SafetyChoice { Cancel, Copy(u64), Disk(u64), Capture, Discard }
+
+@derive(Eq)
+pub struct Pending {
+    pub notes: Vec<(u64, u64)> = []
+    pub capture: str = ""
+    pub field: str = ""
+}
+
+pub fn State.pending(s: State) -> Pending {
+    let p = Pending {}
+    if s.field is .Some(f) && f.text != f.was { p.field = "${f.prop} ${f.item} ${f.text}" }
+    for i in 0..s.docs.len() {
+        if s.docs[i].dirty() || (i == s.cur && !p.field.is_empty()) { p.notes.push((s.docs[i].id, s.docs[i].buf.rev)) }
+    }
+    if s.capture is .Some(c) && !c.text.trim().is_empty() { p.capture = c.text.clone() }
+    p
+}
+
+pub struct SafetySheet {
+    pub pending: Pending = Pending {}
+    pub rows: Vec<Item> = []
+    pub caption: str = ""
+    pub disk: Option<core.vault.Stamp> = .None
+    pub discard: bool = false
+}
+
+priv fn State.ask_safety(mut s: State, move sheet: SafetySheet) {
+    s.safety = move sheet
+    s.panel = .None
+    s.show_panel(.Safety)
+}
+
+pub fn State.save_pending(mut s: State) -> Pending needs { std.sys.Fs } {
+    for i in 0..s.docs.len() { s.save_doc(i, false) }
+    s.pending()
+}
+
+pub fn State.can_quit(mut s: State) -> bool needs { std.sys.Fs } {
+    let pending = s.save_pending()
+    if pending.notes.is_empty() && pending.capture.is_empty() { return true }
+    let sheet = SafetySheet { caption: "Unsaved changes", pending: move pending }
+    sheet.rows.push(Item { label: "Cancel", detail: "Keep editing", to: .Safety(.Cancel) })
+    if !sheet.pending.capture.is_empty() {
+        sheet.rows.push(Item { label: "Finish Quick Capture", detail: sheet.pending.capture.clone(), to: .Safety(.Capture) })
+    }
+    for d in s.docs {
+        if d.dirty() { sheet.rows.push(Item { label: "Save a copy of ${d.path}", detail: "Keep both", to: .Safety(.Copy(d.id)) }) }
+    }
+    sheet.rows.push(Item { label: "Discard all unsaved changes and quit", detail: "Cannot be undone", to: .Safety(.Discard) })
+    s.ask_safety(move sheet)
+    false
+}
+
+pub fn State.compare_conflict(mut s: State) needs { std.sys.Fs } {
+    if !s.has_doc() { return }
+    let d = s.docs[s.cur]
+    let sheet = SafetySheet { caption: "Compare · ${d.path}", pending: s.pending() }
+    sheet.rows.push(Item { label: "Keep editing", detail: "Cancel", to: .Safety(.Cancel) })
+    sheet.rows.push(Item { label: "Keep both", detail: "Save my copy", to: .Safety(.Copy(d.id)) })
+    if (try s.vault.read(d.path)) is .Ok((theirs, stamp)) {
+        sheet.disk = .Some(stamp)
+        sheet.rows.push(Item { label: "Use the version on disk", detail: "Discard my edits", to: .Safety(.Disk(d.id)) })
+        let mine = d.buf.text()
+        if mine.len() + theirs.len() > 2_000_000 {
+            sheet.rows.push(Item { label: "Too large to preview", detail: "Keep both to compare", to: .Info })
+        } else {
+            let diff = core.checkouts.compare(theirs, mine)
+            for k in 0..diff.lines.len() {
+                if diff.edits[k] is .Kept { continue }
+                if sheet.rows.len() >= 203 {
+                    sheet.rows.push(Item { label: "Showing the first 200 changed lines", detail: "Keep both to see all", to: .Info })
+                    break
+                }
+                let mine = diff.edits[k] is .Added
+                let prefix = if mine { "+" } else { "−" }
+                sheet.rows.push(Item { label: "$prefix ${diff.lines[k]}", detail: if mine { "My edits" } else { "On disk" }, to: .Info })
+            }
+            if sheet.rows.len() == 3 { sheet.rows.push(Item { label: "The text is identical", detail: "", to: .Info }) }
+        }
+    } else { sheet.rows.push(Item { label: "Original unavailable", detail: "Moved or unreadable", to: .Info }) }
+    s.ask_safety(move sheet)
+}
+
+pub fn State.pick_safety(mut s: State, choice: SafetyChoice) needs { ui.WindowHost, std.sys.Fs } {
+    if choice is .Cancel { return }
+    if s.safety.pending != s.pending() { s.say("Your edits changed. Review them again.", true); return }
+    match choice {
+        .Cancel => {}
+        .Discard => s.safety.discard = true
+        .Capture => s.capture_msg(.Open)
+        .Copy(id) => {
+            for i in 0..s.docs.len() {
+                if s.docs[i].id == id { s.show(i); s.after_switch(); s.keep_both(); return }
+            }
+        }
+        .Disk(id) => {
+            if !s.has_doc() || s.docs[s.cur].id != id { return }
+            if (try s.vault.read(s.docs[s.cur].path)) is .Ok((text, stamp)) && s.safety.disk == .Some(stamp) {
+                s.reload(s.cur, text, stamp)
+            } else {
+                s.compare_conflict()
+                s.say("The file changed again. Review the new version.", true)
+            }
+        }
+    }
+}

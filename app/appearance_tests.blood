@@ -1,0 +1,193 @@
+namespace app
+
+// ---- How the page looks
+
+test "the note's name stands above the text, unless the text has a title of its own" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        r.send_tick()
+        assert r.a.s.docs[0].layout.title == ["Ação"]
+        let lead = r.a.s.docs[0].layout.lead
+        assert lead > 0.0 && r.a.s.docs[0].layout.tops[0] == lead
+        // A click on it puts the caret in the text and changes nothing.
+        let page = r.page()
+        r.key(.End, ui.Mods {})
+        r.click(page.x + r.a.s.text_x(r.a.s.focus) + 20.0, page.y + PAGE_TOP + 10.0)
+        assert r.head() == (core.buffer.Pos { line: 0, col: 0 }) && r.text() == "Coração\n"
+        assert r.a.s.docs[0].scroll == 0.0
+        // A heading of level 1 takes its place, and one step of undo brings it back.
+        r.type("# ")
+        assert r.a.s.docs[0].layout.title.is_empty() && r.a.s.docs[0].layout.tops[0] == 0.0
+        r.cmd('z')
+        assert r.a.s.docs[0].layout.lead == lead && r.text() == "Coração\n"
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        assert r.a.s.docs[1].layout.title.is_empty()
+        r.sh.close()
+    }
+}
+
+test "a long name takes several rows and never leaves the page" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let name = "Ações de um projeto com um nome comprido demais para caber numa linha só ${"x".repeat(90)}"
+        std.sys.write_text("${t.path()}/$name.md", "texto\n")?
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("$name.md", .None)
+        r.send_tick()
+        let rows = r.a.s.docs[0].layout.title.clone()
+        assert rows.len() > 2 && std.text.join(rows, "") == name
+        for row in rows { assert r.a.s.ruler.width(row.trim(), ui.FACE_BOLD, 16.0 * TITLE) <= r.a.s.docs[0].layout.width + 0.5 }
+        r.sh.close()
+    }
+}
+
+test "a blank line keeps its height as the caret passes, and is lower below a heading" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        std.sys.write_text("${t.path()}/Air.md", "# A\n\num\n\ndois\n\n```rust\nlet a = 1;\n```\n\nfim\n")?
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Air.md", .None)
+        r.send_tick()
+        let below = r.a.s.docs[0].layout.tops[10]
+        assert r.line(1).h == 16.0 * BLANK_UNDER_HEADING && r.line(3).h == 16.0 * BLANK
+        // Its caret is as high as on a line with text.
+        for _ in 0..10u64 {
+            r.key(.Down, ui.Mods {})
+            assert r.a.s.docs[0].layout.tops[10] == below
+        }
+        assert r.head().line == 10
+        r.a.s.docs[0].buf.set_caret(core.buffer.Pos { line: 3, col: 0 }, false)
+        r.frames(1)
+        assert r.a.s.docs[0].caret.h == 16.0 * LEADING
+        // The marks around code show only on their own line.
+        assert r.shown(6) == "rust" && r.line(8).segs.is_empty()
+        // Without the heading above, the blank line is as high as the others.
+        r.a.s.docs[0].buf.set_caret(core.buffer.Pos { line: 0, col: 2 }, false)
+        r.key(.Backspace, ui.Mods {})
+        r.key(.Backspace, ui.Mods {})
+        assert r.line(1).h == 16.0 * BLANK
+        r.sh.close()
+    }
+}
+
+test "what is around the page steps back while typing, and the mouse brings it back" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("# Um\n\ntexto\n\n## Dois\n\nfim\n")?
+        let page = r.page()
+        let c = r.a.s.cur
+        let y = page.y + PAGE_TOP + r.a.s.docs[c].layout.tops[4] + 20.0
+        assert !r.a.s.typing
+        r.caret(2, 5)
+        r.type("a")
+        assert r.a.s.typing && r.a.s.pointed(c) is .None
+        // Moving the caret or time passing is still writing.
+        r.key(.Right, ui.Mods {})
+        r.frames(30)
+        r.send_tick()
+        assert r.a.s.typing
+        r.send(.Move { x: page.x + 200.0, y })
+        assert !r.a.s.typing && r.a.s.pointed(c) == .Some(4)
+        r.type("b")
+        r.cmd('p')
+        assert !r.a.s.typing
+        r.key(.Escape, ui.Mods {})
+        // Nothing is typed into a vault that is only read.
+        r.a.s.vault.read_only = true
+        r.type("c")
+        assert !r.a.s.typing
+        r.sh.close()
+    }
+}
+
+// ---- Page width
+
+priv fn Rig.chord(mut r: Rig, ch: u32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.key(.Char { ch }, ui.Mods { cmd: true, ctrl: true })
+}
+
+test "the page gets wider and narrower in steps, in every pane, and is remembered" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("texto\n\n| a | b |\n|---|---|\n| c | d |\n\n![[One]]\n")?
+        let c = r.a.s.cur
+        let auto = r.a.s.docs[c].layout.width
+        assert auto == PAGE_MAX_W && r.a.s.session().width is .None
+        let room = r.a.s.pane_box(r.a.s.focus).w - PAGE_PAD * 2.0
+        r.chord('=')
+        assert r.a.s.toast == "Page width 100%" && r.a.s.docs[c].layout.width == room.round()
+        // What sits on the page follows, and there is nothing past the widest.
+        assert r.line(6).embeds[0].w > auto
+        r.chord('=')
+        assert r.a.s.page_width == .Some(100)
+        r.chord('-')
+        assert r.a.s.toast == "Page width 90%"
+        for _ in 0..9u64 { r.chord('-') }
+        assert r.a.s.page_width == .Some(50) && r.a.s.docs[c].layout.width == (room * 0.5).round()
+        assert r.line(6).embeds[0].w <= r.a.s.docs[c].layout.width
+        assert Session.decode(r.a.s.session().encode()).width == .Some(50)
+        // In narrow panes the text keeps a width that can be read, and stays inside.
+        r.a.s.run(.SplitRight)
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        for pane in r.a.s.pane_ids() {
+            let w = r.a.s.text_w(pane)
+            let whole = r.a.s.pane_box(pane).w
+            assert w == std.num.min(PAGE_MIN_W, r.a.s.text_room(pane)) && r.a.s.text_x(pane) + w <= whole
+            assert r.a.s.docs[r.a.s.front(pane) ?? 99].layout.width == w
+        }
+        r.chord('0')
+        assert r.a.s.page_width is .None && r.a.s.toast == "Page width: automatic"
+        assert !r.a.s.docs[c].dirty()
+        r.sh.close()
+    }
+}
+
+test "what is on screen stays still when the page changes width or the text size" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = ""
+        for k in 0..400u64 { text.push("Linha $k, com palavras bastantes para dar a volta quando a página fica estreita, e mais algumas para a ação.\n\n") }
+        r.open_text(text)?
+        let c = r.a.s.cur
+        // The caret's line, if it shows.
+        r.a.s.open_note("Two.md", .Some(300))
+        r.frames(2)
+        let at = r.a.s.docs[c].layout.tops[300] - r.a.s.docs[c].scroll
+        let steps: Vec<u32> = ['-', '-', '-', '=', '0']
+        for ch in steps {
+            r.chord(ch)
+            assert (r.a.s.docs[c].layout.tops[300] - r.a.s.docs[c].scroll - at).abs() < 1.0
+        }
+        r.cmd('=')
+        assert (r.a.s.docs[c].layout.tops[300] - r.a.s.docs[c].scroll - at).abs() < 1.0
+        r.cmd('0')
+        // Otherwise the first line that starts on the page.
+        r.send(.Wheel { x: r.page().x + 100.0, y: r.page().y + 100.0, dy: 0.0 - 6000.0 })
+        r.frames(2)
+        let (n, y) = r.a.s.docs[c].layout.anchor(r.a.s.docs[c].scroll - PAGE_TOP, r.a.s.page_h(r.a.s.focus), .None)
+        assert n > 0 && n < 290
+        let steps: Vec<u32> = ['-', '-', '-', '-', '=', '0']
+        for ch in steps {
+            r.chord(ch)
+            assert (r.a.s.docs[c].layout.tops[n] - (r.a.s.docs[c].scroll - PAGE_TOP) - y).abs() < 1.0
+        }
+        // The top of a note stays the top.
+        r.key(.Up, ui.Mods { cmd: true })
+        let steps: Vec<u32> = ['-', '-', '=']
+        for ch in steps { r.chord(ch); assert r.a.s.docs[c].scroll == 0.0 }
+        r.sh.close()
+    }
+}

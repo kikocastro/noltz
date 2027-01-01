@@ -1,0 +1,239 @@
+namespace app
+
+/// The graph, open, with every note where it ends up.
+priv fn Rig.graph(mut r: Rig) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.key(.Char { ch: 'g' }, ui.Mods { cmd: true, opt: true })
+    r.frames(400)
+}
+
+priv fn Rig.graph_notes(r: Rig) -> str { if r.a.s.graph is .Some(g) { std.text.join([n.path.clone() for n in g.graph.nodes], ",") } else { "closed" } }
+
+priv fn Rig.scale(r: Rig) -> f32 { if r.a.s.graph is .Some(g) { g.cam.k } else { 0.0 } }
+priv fn Rig.dots(r: Rig) -> Vec<core.graph.Dot> { if r.a.s.graph is .Some(g) { g.graph.dots.clone() } else { [] } }
+
+/// Where the note `path` is in the window.
+priv fn Rig.dot_of(r: Rig, path: str) -> (f32, f32) {
+    let .Some(g) = r.a.s.graph else { return (0.0, 0.0) }
+    let .Some(i) = g.graph.find(path) else { return (0.0, 0.0) }
+    let d = g.graph.dots[i.to_u64()]
+    (g.cam.x + d.x * g.cam.k, g.cam.y + d.y * g.cam.k)
+}
+
+priv fn Rig.marked(r: Rig) -> str {
+    let .Some(g) = r.a.s.graph else { return "closed" }
+    if g.mark is .Some(i) { g.graph.nodes[i.to_u64()].path.clone() } else { "none" }
+}
+
+test "the graph starts around the open note, grows to the whole vault and closes with Escape" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.frames(2)
+        r.key(.Char { ch: 'g' }, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.panel is .Graph && r.graph_notes() == "One.md,Two.md" && r.a.s.graph_moves()
+        r.frames(400)
+        assert !r.a.s.graph_moves()
+        r.type("0")
+        assert r.graph_notes() == "One.md,Pasta/Ação.md,Two.md"
+        r.type("2")
+        assert r.graph_notes() == "One.md,Two.md" && r.a.s.graph_depth == 2
+        r.key(.Escape, ui.Mods {})
+        // Nothing is left of it, and the keyboard is in the page again.
+        assert r.a.s.panel is .None && r.graph_notes() == "closed" && !r.a.s.graph_moves()
+        let was = r.text()
+        r.type("x")
+        assert r.text() != was
+        // How far it went is kept, and the same keys close it.
+        r.graph()
+        assert r.a.s.graph is .Some(g) && g.depth == 2
+        r.key(.Char { ch: 'g' }, ui.Mods { cmd: true, opt: true })
+        assert r.graph_notes() == "closed"
+        r.sh.close()
+    }
+}
+
+test "without a note the graph shows the whole vault" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.graph()
+        assert r.graph_notes() == "One.md,Pasta/Ação.md,Two.md"
+        r.type("1")
+        assert r.a.s.graph is .Some(g) && g.depth == 0 && r.a.s.toast.contains("Space")
+        // The arrows start at a note with most links, and Space goes to its neighbourhood.
+        r.key(.Down, ui.Mods {})
+        assert r.marked() == "One.md"
+        r.key(.Space, ui.Mods {})
+        assert r.graph_notes() == "One.md,Two.md" && r.marked() == "One.md"
+        r.sh.close()
+    }
+}
+
+test "the graph works while the note is open for reading" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.frames(2)
+        r.a.s.run(.ReadMode)
+        assert r.a.s.reading() && !Cmd.Graph.edits()
+        r.a.s.toast = ""
+        r.graph()
+        assert r.graph_notes() == "One.md,Two.md" && r.a.s.toast == ""
+        r.type("0")
+        assert r.graph_notes() == "One.md,Pasta/Ação.md,Two.md"
+        r.type("1")
+        r.frames(400)
+        r.key(.Right, ui.Mods {})
+        if r.marked() != "Two.md" { r.key(.Left, ui.Mods {}) }
+        assert r.marked() == "Two.md"
+        r.key(.Enter, ui.Mods {})
+        assert r.graph_notes() == "closed" && r.a.s.docs[r.a.s.cur].path == "Two.md"
+        r.sh.close()
+    }
+}
+
+test "a click opens the note, and Go back returns" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.frames(2)
+        r.graph()
+        let (x, y) = r.dot_of("Two.md")
+        r.send(.Move { x, y })
+        r.frames(1)
+        assert r.a.s.graph is .Some(g) && g.lit() == .Some(1) && g.describe() == "Two, 1 link. Graph around One: 2 notes, 1 link"
+        r.click(x, y)
+        assert r.graph_notes() == "closed" && r.a.s.docs[r.a.s.cur].path == "Two.md"
+        r.key(.Char { ch: '[' }, ui.Mods { cmd: true })
+        assert r.a.s.docs[r.a.s.cur].path == "One.md"
+        r.sh.close()
+    }
+}
+
+test "arrows and Enter open a note without the mouse" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.frames(2)
+        r.graph()
+        r.key(.Right, ui.Mods {})
+        assert r.marked() == "One.md"
+        let (x0, y0) = r.dot_of("One.md")
+        let (x1, y1) = r.dot_of("Two.md")
+        let way: ui.KeyIn = if (x1 - x0).abs() > (y1 - y0).abs() { if x1 > x0 { .Right } else { .Left } } else if y1 > y0 { .Down } else { .Up }
+        r.key(way, ui.Mods {})
+        assert r.marked() == "Two.md"
+        r.key(.Enter, ui.Mods {})
+        assert r.graph_notes() == "closed" && r.a.s.docs[r.a.s.cur].path == "Two.md"
+        r.sh.close()
+    }
+}
+
+test "a dragged note follows the mouse, and dragging beside notes moves the picture" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.frames(2)
+        r.graph()
+        let (x, y) = r.dot_of("Two.md")
+        r.send(.Move { x, y })
+        r.send(.Down { x, y })
+        r.send(.Move { x: 300.0, y: 300.0 })
+        r.frames(30)
+        let (a, b) = r.dot_of("Two.md")
+        assert (a - 300.0).abs() < 0.5 && (b - 300.0).abs() < 0.5 && r.a.s.graph_moves()
+        r.send(.Up { x: 300.0, y: 300.0 })
+        r.frames(400)
+        // Dropped, not opened.
+        assert r.graph_notes() == "One.md,Two.md" && !r.a.s.graph_moves()
+
+        let (c, d) = r.dot_of("One.md")
+        r.send(.Down { x: 20.0, y: 700.0 })
+        r.send(.Move { x: 50.0, y: 690.0 })
+        r.send(.Up { x: 50.0, y: 690.0 })
+        let (e, f) = r.dot_of("One.md")
+        assert (e - c - 30.0).abs() < 0.5 && (f - d + 10.0).abs() < 0.5
+        // ⌘0 brings all of it back.
+        r.cmd('0')
+        assert r.a.s.graph is .Some(g) && !g.cam.moved
+        r.sh.close()
+    }
+}
+
+test "zooming keeps what is under the mouse there" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.frames(2)
+        r.graph()
+        assert !r.a.s.pinch(2.0)
+        let (x, y) = r.dot_of("Two.md")
+        r.send(.Move { x, y })
+        let was = r.scale()
+        assert r.a.s.pinch(1.5)
+        let (a, b) = r.dot_of("Two.md")
+        assert (a - x).abs() < 0.5 && (b - y).abs() < 0.5 && (r.scale() - was * 1.5).abs() < 0.01
+        r.sh.close()
+    }
+}
+
+test "with Reduce Motion nothing is seen moving" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.still = true
+        r.a.s.open_note("One.md", .None)
+        r.frames(2)
+        r.key(.Char { ch: 'g' }, ui.Mods { cmd: true, opt: true })
+        for _ in 0..200 { if !r.a.s.graph_moves() { break }; assert r.a.s.graph is .Some(g) && g.is_hidden(true); r.frames(1) }
+        assert !r.a.s.graph_moves()
+        // Only the note in the hand moves.
+        let (x, y) = r.dot_of("Two.md")
+        let was = r.dot_of("One.md")
+        r.send(.Move { x, y })
+        r.send(.Down { x, y })
+        r.send(.Move { x: 300.0, y: 300.0 })
+        r.frames(5)
+        let (a, _) = r.dot_of("Two.md")
+        assert (a - 300.0).abs() < 0.5 && r.dot_of("One.md") == was && !r.a.s.graph_moves()
+        r.send(.Up { x: 300.0, y: 300.0 })
+        r.sh.close()
+    }
+}
+
+test "a new link shows in the open graph, and notes stay where they were" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.frames(2)
+        r.graph()
+        let was = r.dots()
+        r.frames(100)
+        assert r.dots() == was
+        std.sys.write_text("${r.dir}/Pasta/Ação.md", "Coração [[One]]\n")?
+        r.a.s.reread()
+        r.a.s.settle_graph()
+        assert r.graph_notes() == "One.md,Two.md"
+        for _ in 0..200 { if r.graph_notes() != "One.md,Two.md" { break }; r.frames(1) }
+        assert r.graph_notes() == "One.md,Pasta/Ação.md,Two.md"
+        let d = r.dots()[0]
+        assert std.f32.hypot(d.x - was[0].x, d.y - was[0].y) < 25.0
+        r.sh.close()
+    }
+}

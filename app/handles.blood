@@ -1,0 +1,144 @@
+/// Handles: small grips beside what is on the page, that select it and open its menu. They show for what
+/// is under the mouse, or else around the caret, and never while someone types or in a read-only vault.
+///
+/// To put one on something else, add a `Grip`, list it in `State.handles`, and say in `State.take_grip`
+/// what it selects and which menus it opens. Painting, clicks and the right button need nothing more.
+///
+/// The margin has three columns, from the text outwards: a row of a table or the arrow of a fold, then the
+/// handle of the block. That one is a node of its own, as it can be dragged; see `carry.blood`.
+namespace app
+
+/// What a handle is on: a row of a table by its line, a column by the line of the heading and its number, or
+/// a block by its first line.
+@derive(Copy, Eq, Show)
+pub enum Grip { Row(u64), Column { top: u64, cell: u64 }, Block(u64) }
+
+/// `at` is on the page, from the text column.
+@derive(Copy)
+pub struct Handle { pub on: Grip, pub at: ui.Rect }
+
+priv const GRIP_LONG: f32 = 22.0
+priv const GRIP_SHORT: f32 = 13.0
+/// From a block to the handle in the margin beside it.
+priv const GRIP_GAP: f32 = 5.0
+/// Where the handle of a block ends: left of the arrows of folds, with the room around them that takes clicks.
+priv const BLOCK_AT: f32 = -22.0
+/// How far around a table the mouse still counts as on it, so that a handle can be reached.
+priv const REACH: f32 = 14.0
+
+/// The place in the margin for a handle of line `n`.
+pub fn Layout.beside(l: Layout, n: u64) -> ui.Rect {
+    let h = std.num.min(GRIP_LONG, l.lines[n].h - 4.0)
+    ui.Rect { x: 0.0 - GRIP_GAP - GRIP_SHORT, y: l.tops[n] + (l.lines[n].h - h) / 2.0, w: GRIP_SHORT, h }
+}
+
+/// The place in the margin, `room` wide, for the handle of the block on lines `first..end`: beside its first
+/// row, or as far down as it takes to be in sight below `top`. Where the `##` of a heading that is being
+/// edited hang in a narrow margin, it is above them.
+pub fn Layout.block_place(l: Layout, first: u64, end: u64, room: f32, top: f32) -> ui.Rect {
+    let y = l.tops[first]
+    let tall = l.size * LEADING
+    if !l.lines[first].rows.is_empty() && !(l.lines[first].role is .Shown) {
+        let row = l.lines[first].rows[0]
+        y += row.y
+        if !row.pic { tall = row.h }
+    }
+    let h = std.num.clamp(tall - 4.0, 12.0, GRIP_LONG)
+    y += (tall - h) / 2.0
+    if y < top + 6.0 { y = std.num.max(y, std.num.min(top + 6.0, l.tops[end] - h - 2.0)) }
+    let right = BLOCK_AT
+    if l.arrow(first, room) is .Some(q) { right = std.num.min(right, q.x - 4.0) }
+    if !l.lines[first].segs.is_empty() { right = std.num.min(right, l.lines[first].inset + l.lines[first].segs[0].x - 4.0) }
+    if right < BLOCK_AT && right + room < 6.0 && !l.lines[first].rows.is_empty() {
+        let x = std.num.max(BLOCK_AT - GRIP_SHORT, 1.0 - room)
+        return ui.Rect { x, y: l.tops[first] + l.lines[first].rows[0].y - 14.0, w: BLOCK_AT - x, h: 14.0 }
+    }
+    // A mind map can be wider than the text.
+    if l.drawing_box(first) is .Some(q) { right = std.num.min(right, q.x - 1.0) }
+    let x = std.num.max(right - GRIP_SHORT, 1.0 - room)
+    ui.Rect { x, y, w: right - x, h }
+}
+
+pub fn State.handles_off(s: State, i: u64) -> bool { s.is_shut(i) || s.typing || s.dragging || s.panel != .None || s.field is .Some(_) || s.link is .Some(_) }
+
+/// The handles on the page of tab `i`.
+pub fn State.handles(s: State, i: u64) -> Vec<Handle> {
+    let out: Vec<Handle> = []
+    if s.handles_off(i) || (s.slides(i) && s.carry is .None) { return out }
+    let lay = s.docs[i].layout
+    if s.block_handle(i) is .Some(h) { out.push(h) }
+    if s.carry is .Some(_) { return out }
+    let near: Option<(u64, u64)> = s.cell_near(i)
+    if near is .None && i == s.cur && lay.live is .Some(v) { near = .Some((v.line, v.cell)) }
+    let .Some((n, c)) = near else { return out }
+    if n >= lay.lines.len() || lay.lines[n].away || lay.lines[n].cells.is_empty() { return out }
+    let (top, _) = lay.table_around(n)
+    out.push(Handle { on: .Row(n), at: lay.beside(n) })
+    if c < lay.lines[n].cells.len() && lay.lines[top].cells.len() > c {
+        let q = lay.lines[top].cells[c]
+        let w = std.num.min(GRIP_LONG, q.w - 4.0)
+        out.push(Handle { on: .Column { top, cell: c }, at: ui.Rect { x: q.x + (q.w - w) / 2.0, y: lay.tops[top] - GRIP_SHORT * 0.7, w, h: GRIP_SHORT } })
+    }
+    out
+}
+
+/// The cell under the mouse, or beside it if the mouse is just outside a table.
+priv fn State.cell_near(s: State, i: u64) -> Option<(u64, u64)> {
+    let .Some((pane, py)) = s.pointer else { return .None }
+    if pane != s.docs[i].pane { return .None }
+    let lay = s.docs[i].layout
+    let x = s.pointer_x - s.text_x(pane)
+    let y = py + s.docs[i].scroll - PAGE_TOP
+    if y < 0.0 || y >= lay.height() { return .None }
+    let n = lay.line_at(y)
+    if lay.lines[n].cells.is_empty() && n + 1 < lay.lines.len() && !lay.lines[n + 1].cells.is_empty() && (lay.is_rule_row(n) || y >= lay.tops[n + 1] - REACH) { n += 1 }
+    if lay.lines[n].cells.is_empty() || x < 0.0 - GRIP_GAP - GRIP_SHORT - REACH || x > lay.lines[n].wide + REACH { return .None }
+    let .Some(c) = lay.column_at(n, x) else { return .None }
+    .Some((n, c))
+}
+
+/// The handle at a point of the page of the note in use.
+pub fn State.handle_at(s: State, x: f32, y: f32) -> Option<Grip> {
+    if !s.has_doc() { return .None }
+    let left = x - s.text_x(s.docs[s.cur].pane)
+    let at = y + s.docs[s.cur].scroll - PAGE_TOP
+    for h in s.handles(s.cur) { if holds(h.at, left, at) { return .Some(h.on) } }
+    .None
+}
+
+/// Selects what a handle is on, and says which menus go with it.
+pub fn State.take_grip(mut s: State, on: Grip, mut menus: Vec<Menu>) needs { ui.WindowHost } {
+    let i = s.cur
+    if on is .Block(n) { s.take_block(n); return menus.push(.Block) }
+    let line = match on { .Row(n) | .Block(n) => n, .Column { top, .. } => top }
+    let .Some(t) = s.docs[i].layout.table_at(s.docs[i].buf, line) else { return }
+    match on {
+        .Row(n) => { s.select_cells(t, (n, 0), (n, s.row_width(t, n) - 1)); menus.push(.Row) }
+        .Column { top, cell } => {
+            // With the caret at the top, where the handle is: the end can be far away.
+            s.select_cells(t, (if t.end > top + 2 { t.end - 1 } else { top }, cell), (top, cell))
+            menus.push(.Column)
+        }
+        .Block(_) => {}
+    }
+}
+
+pub fn paint_handles(s: State, p: Palette, d: u64, x0: f32, y0: f32, mut v: ui.View<Msg>) {
+    let mouse: Option<(f32, f32)> = if s.pointer is .Some((pane, y)) && pane == s.docs[d].pane { .Some((s.pointer_x - s.text_x(pane), y + s.docs[d].scroll - PAGE_TOP)) } else { .None }
+    for h in s.handles(d) {
+        if h.on is .Block(_) { continue }
+        let hot = mouse is .Some((x, y)) && holds(h.at, x, y)
+        let at = ui.Rect { x: x0 + h.at.x, y: y0 + h.at.y, w: h.at.w, h: h.at.h }
+        let _ = v.paint_rect(ui.PaintRect { at, fill: if hot { p.active } else { p.raised }, radius: 4.0, border_w: 1.0, border_color: p.line })
+        let tall = h.at.h > h.at.w
+        for a in 0..3u64 {
+            for b in 0..2u64 {
+                let far = (a.to_f32() - 1.0) * 4.5
+                let near = (b.to_f32() - 0.5) * 4.0
+                let x = at.x + at.w / 2.0 + (if tall { near } else { far })
+                let y = at.y + at.h / 2.0 + (if tall { far } else { near })
+                mark(mut v, x - 1.0, y - 1.0, 2.0, 2.0, if hot { p.text } else { p.faint }, 1.0)
+            }
+        }
+    }
+}

@@ -1,0 +1,114 @@
+namespace core.git
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn repo_of(s: Status, trunk: str, folder: str, inside: str) -> Repo {
+    Repo.of(s, Place { top: "/v", store: "/v/.git" }, trunk, (.Nothing, ""), folder, inside)
+}
+
+priv fn doing_in(dir: str) -> (Doing, str) needs { std.sys.Fs } { Place { top: "", store: "$dir/.git" }.doing() }
+
+priv const IDS: str = "N... 100644 100644 100644 1111111 2222222"
+
+test "the branch, how far it is from the remote and every kind of change are read" {
+    let s = parse("# branch.oid 0123456789abcdef\0# branch.head feat/a b\0# branch.upstream origin/x\0# branch.ab +1 -34\01 .M $IDS a note.md\01 A. $IDS new.md\01 .D $IDS gone.md\02 R. $IDS R100 to.md\0from.md\0u UU N... 1 2 3 4 a b c both.md\0? sub/Ação.md\0! skipped.md\0")
+    assert s.branch == "feat/a" && s.commit == "0123456789abcdef"
+    assert s.ahead == 1 && s.behind == 34
+    assert s.files == [("a note.md", .Modified), ("new.md", .Added), ("gone.md", .Deleted), ("to.md", .Renamed), ("both.md", .Conflict), ("sub/Ação.md", .Untracked)]
+}
+
+test "a commit without a branch, a repository without commits, and nonsense" {
+    let s = parse("# branch.oid 0123456789abcdef\0# branch.head (detached)\0")
+    let r = repo_of(s, "main", "", "")
+    assert r.head == "01234567" && !r.on_branch && !r.on_trunk && r.notes() == ["no branch"]
+    let s = parse("# branch.oid (initial)\0# branch.head main\0")
+    assert s.commit.is_empty() && repo_of(s, "", "", "").on_trunk
+    assert parse("") == Status {}
+    assert parse("1 .M\0?\0# x\0fatal: no\0\0") == Status {}
+}
+
+test "the branch that work starts from is the one the remote names, or main and master" {
+    let on = parse("# branch.head dev\0")
+    assert repo_of(on, "dev", "", "").on_trunk && !repo_of(on, "main", "", "").on_trunk && !repo_of(on, "", "", "").on_trunk
+    assert !repo_of(parse("# branch.head main\0"), "dev", "", "").on_trunk
+}
+
+test "files and the folders they are in are marked by their path in the vault" {
+    let s = parse("1 .M $IDS a/b/x.md\0? a/y.md\01 .D $IDS c/z.md\0")
+    let r = repo_of(s, "", "cit/3. product/", "")
+    assert r.mark("cit/3. product/a/b/x.md") == .Some(.Modified) && r.mark("cit/3. product/a/b/") == .Some(.Modified)
+    assert r.mark("cit/3. product/a/") == .Some(.Modified) && r.mark("cit/3. product/a/y.md") == .Some(.Untracked)
+    assert r.mark("cit/3. product/c/").is_none() && r.mark("cit/").is_none() && r.changed == 3
+}
+
+test "a name with accents is found however the disk writes them" {
+    let r = repo_of(parse("? Pasta/A\u{e7}\u{e3}o.md\0"), "", "", "")
+    assert r.mark("Pasta/Ac\u{327}a\u{303}o.md") == .Some(.Untracked) && r.mark("Pasta/Acao.md").is_none()
+}
+
+test "in a vault that is a folder of a repository only its own files are marked, and all are counted" {
+    let r = repo_of(parse("1 .M $IDS docs/x.md\0? src/y.md\0"), "", "", "docs/")
+    assert r.changed == 2 && r.mark("src/y.md").is_none() && r.mark("x.md") == .Some(.Modified)
+}
+
+test "repositories, worktrees and submodules are told apart" {
+    provide { std.sys.MemFs } {
+        put("/v/4. delivery/.git/HEAD", "ref: refs/heads/main\n")?
+        put("/v/4. delivery/.git/refs/remotes/origin/HEAD", "ref: refs/remotes/origin/trunk\n")?
+        put("/v/4. delivery/.git/worktrees/wt/commondir", "../..\n")?
+        put("/v/wt/.git", "gitdir: /v/4. delivery/.git/worktrees/wt\n")?
+        put("/v/near/.git", "gitdir: ../4. delivery/.git/worktrees/wt\n")?
+        put("/v/sub/.git", "gitdir: ../.git/modules/sub\n")?
+        put("/v/odd/.git", "hello")?
+        put("/v/plain/x.md", "")?
+        let main = at("/v/4. delivery")
+        assert main is .Some(p) && p.tree_of.is_empty() && p.trunk() == "trunk"
+        let wt = at("/v/wt")
+        assert wt is .Some(p) && p.tree_of == "4. delivery" && p.store == "/v/4. delivery/.git/worktrees/wt"
+        assert at("/v/near") is .Some(p) && p.tree_of == "4. delivery"
+        assert at("/v/sub") is .Some(p) && p.tree_of.is_empty()
+        assert at("/v/odd").is_none() && at("/v/plain").is_none()
+    }
+}
+
+test "the repository around a folder is found, with the way down to it" {
+    provide { std.sys.MemFs } {
+        put("/r/.git/HEAD", "")?
+        put("/r/docs/notes/x.md", "")?
+        put("/other/x.md", "")?
+        assert around("/r/docs/notes") is .Some(got) && got.0.top == "/r" && got.1 == "docs/notes/"
+        assert around("/r") is .Some(got) && got.1.is_empty()
+        assert around("/other").is_none()
+    }
+}
+
+test "an unfinished merge or rebase is noticed, with the branch that is rebased" {
+    provide { std.sys.MemFs } {
+        put("/a/.git/MERGE_HEAD", "1")?
+        put("/b/.git/rebase-merge/head-name", "refs/heads/feat/x\n")?
+        put("/c/.git/HEAD", "")?
+        assert doing_in("/a") == (.Merging, "") && doing_in("/b") == (.Rebasing, "feat/x") && doing_in("/c") == (.Nothing, "")
+        let s = parse("# branch.oid 0123456789\0# branch.head (detached)\0")
+        let r = Repo.of(s, Place { top: "", store: "" }, "", (.Rebasing, "feat/x"), "", "")
+        assert r.head == "feat/x" && r.on_branch && r.notes() == ["rebasing"]
+    }
+}
+
+test "what is beside the branch is short, and nothing when all is well" {
+    let s = parse("# branch.head x\0# branch.ab +2 -34\0? a.md\0")
+    let r = Repo.of(s, Place { top: "", store: "", tree_of: "hr" }, "", (.Nothing, ""), "", "")
+    assert r.notes() == ["1 changed", "34 behind", "2 ahead", "worktree of hr"]
+    assert repo_of(parse("# branch.head main\0# branch.ab +0 -0\0"), "", "", "").notes().is_empty()
+}
+
+test "every mark has its own letter and name" {
+    let all: Vec<Mark> = [.Deleted, .Renamed, .Added, .Untracked, .Modified, .Conflict]
+    for a in all { for b in all { assert a == b || (a.letter() != b.letter() && a.name() != b.name()) } }
+}
+
+test "Git is asked without its locks" {
+    assert status_args()[0] == "--no-optional-locks" && status_args().contains("-z")
+}

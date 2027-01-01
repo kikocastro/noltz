@@ -1,0 +1,38 @@
+namespace app
+
+/// Opens a note that holds `text`, in the vault of `r`.
+fn Rig.show_note(mut r: Rig, name: str, text: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    std.sys.write_text("${r.dir}/$name", text)?
+    let _ = r.a.s.reread()
+    r.a.s.open_note(name, .None)
+    r.send_tick()
+}
+
+/// Clicks the box of the task on line `n`.
+priv fn Rig.click_box(mut r: Rig, n: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let q = r.page()
+    let s = r.a.s.docs[r.a.s.cur].layout.tops[n] - r.a.s.docs[r.a.s.cur].scroll + PAGE_TOP
+    r.click(q.x + r.a.s.text_x(1) + r.line(n).inset - 14.0, q.y + s + r.line(n).h / 2.0)
+}
+
+test "a click moves a task on to the next status the plugin's settings name" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.show_note("Tasks.md", "top\n\n- [/] a\n- [-] b\n- [!] c\n- [é] d\n- [X] e\n")?
+        for n in 2..7u64 { r.click_box(n) }
+        assert r.text() == "top\n\n- [x] a\n- [ ] b\n- [x] c\n- [x] d\n- [ ] e\n"
+        std.sys.Fs.make_dir_all("${r.dir}/.obsidian/plugins/obsidian-tasks-plugin")?
+        std.sys.write_text("${r.dir}/${core.tasks.FILE}", r#"{"statusSettings": {"coreStatuses": [{"symbol": " ", "name": "Todo", "nextStatusSymbol": "/", "type": "TODO"}]}}"#)?
+        let _ = r.a.s.reread()
+        r.frames(2)
+        r.click_box(3)
+        assert r.text().contains("- [/] b")
+        std.sys.write_text("${r.dir}/${core.tasks.FILE}", "{")?
+        let _ = r.a.s.reread()
+        r.frames(2)
+        assert r.a.s.tasks.trouble.contains("data.json") && r.a.s.tasks.settings.status(' ').next == 'x'
+        r.sh.close()
+    }
+}

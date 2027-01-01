@@ -1,0 +1,133 @@
+/// Causal maps on the page and in the whole window, through real events.
+namespace app
+
+const SYSTEM: str = "top\n\n```causalmap\ntitle: Delivery\nheight: 420\nfolders: [sys/nodes]\nloopFolders: [sys/loops]\nwhere: { status: active }\n```\n\nend é\n"
+
+/// Notes of a vault that lies in `at` of the one that is open, "" for that one itself.
+priv fn Rig.system(dir: str, at: str, text: str) -> Rig needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/${at}sys/nodes")?
+    std.sys.Fs.make_dir_all("$dir/${at}sys/loops")?
+    std.sys.write_text("$dir/${at}sys/nodes/Defects.md", "---\nlabel: Defeitos em produção\ntype: vice\nstatus: active\naffects:\n  - { to: fires, sign: \"+\", loops: [R1] }\n  - { to: fixes }\n---\n")?
+    std.sys.write_text("$dir/${at}sys/nodes/fires.md", "---\nlabel: Firefighting\ntype: vice\nstatus: active\naffects:\n  - { to: capacity, sign: \"-\", loops: [R1] }\n---\n")?
+    std.sys.write_text("$dir/${at}sys/nodes/Time to improve.md", "---\nid: capacity\nlabel: Capacity\ntype: capability\nstatus: active\naffects:\n  - { to: \"[[Defects]]\", sign: \"-\", loops: [R1] }\n---\n")?
+    std.sys.write_text("$dir/${at}sys/nodes/fixes.md", "---\nlabel: Fixes\ntype: virtue\nstatus: active\naffects:\n  - { to: Defects, sign: \"-\" }\n---\n")?
+    std.sys.write_text("$dir/${at}sys/nodes/old.md", "---\nlabel: Old\nstatus: dormant\naffects:\n  - { to: fires }\n---\n")?
+    std.sys.write_text("$dir/${at}sys/loops/R1.md", "---\nid: R1\nlabel: Fire trap\n---\n")?
+    let r = Rig.open(dir)?
+    r.open_text(text)?
+    r.frames(3)
+    r
+}
+
+/// The variables that stand out, and the arrows, as `from>to`.
+priv fn Rig.stands_out(r: Rig) -> str {
+    let v = r.a.s.maps[0]
+    let .Some(on) = v.lit else { return "all" }
+    let out = [v.causes.ids[i].clone() for i in 0..on.len() if on[i]]
+    out.push("|")
+    for k in 0..v.lit_edges.len() { if v.lit_edges[k] { out.push("${v.causes.ids[v.causes.edges[k].from]}>${v.causes.ids[v.causes.edges[k].to]}") } }
+    std.text.join(out, " ")
+}
+
+test "a causal map shows its variables, and pointing, clicking and loops light it up" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.system(t.path(), "", SYSTEM)?
+        assert r.a.s.maps.len() == 1 && r.a.s.maps[0].trouble == "" && r.box().h == 420.0
+        assert r.a.s.maps[0].graph.nodes.len() == 4 && r.a.s.maps[0].causes.edges.len() == 5 && r.stands_out() == "all"
+        // Only what one arrow leads to or from, not all that hangs together.
+        let (x, y) = r.spot_of("Fixes", 0, 20.0, 20.0)
+        r.send(.Move { x, y })
+        r.frames(2)
+        assert r.stands_out() == "Defects fixes | Defects>fixes fixes>Defects"
+        let b = r.box()
+        r.click_card("Firefighting")
+        r.frames(2)
+        assert r.chosen() == "sys/nodes/fires.md"
+        assert [a.text.clone() for a in link_rows(r.a.s.maps[0], r.a.s.maps[0].graph.find(r.chosen()) ?? 0)] == ["Affected by", "+ Defeitos em produção", "Affects", "− Capacity"]
+        r.a.s.maps[0].show_off(true)
+        r.send(.Move { x: b.x + b.w / 2.0, y: b.y - 20.0 })
+        r.frames(2)
+        assert r.rail() == "[Loops] R1 · Fire trap L1 [Types] (vice) (virtue) (capability) Reset"
+        r.press_rail("R1 · Fire trap", 0)
+        r.send(.Move { x: b.x + b.w / 2.0, y: b.y - 20.0 })
+        r.frames(2)
+        assert r.chosen() == "" && r.stands_out() == "Defects fires capacity | Defects>fires fires>capacity capacity>Defects"
+        r.press_rail("R1 · Fire trap", 0)
+        assert r.a.s.maps[0].loop_on == ""
+        r.press_rail("L1", 0)
+        assert r.a.s.maps[0].loop_on == "L1"
+        r.press_rail("Reset", 0)
+        assert r.a.s.maps[0].loop_on == "" && r.a.s.maps[0].causes.loops[0].balancing == false && r.a.s.maps[0].causes.loops[1].balancing
+        // By id too.
+        r.a.s.maps[0].find = "CAPA"
+        r.a.s.maps[0].light()
+        assert r.stands_out() == "capacity |"
+        assert r.text() == SYSTEM && !r.a.s.docs[r.a.s.cur].dirty()
+        assert map_png(r.a.s.maps[0], false) is .Some(_)
+        r.sh.close()
+    }
+}
+
+test "a causal map follows its notes, also those of a vault inside this one, and names a mistake" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = t.path()
+        let r = Rig.system(dir, "in/eng/", "end\n")?
+        std.sys.write_text("$dir/in/eng/Map.md", SYSTEM)?
+        r.a.s.disk_changed()
+        r.frames(30)
+        r.a.s.open_note("in/eng/Map.md", .None)
+        r.frames(30)
+        assert r.a.s.maps.len() == 1 && r.a.s.maps[0].graph.nodes.len() == 4
+        r.a.s.maps[0].loop_on = "R1"
+        std.sys.write_text("$dir/in/eng/sys/nodes/fires.md", "---\nlabel: Firefighting now\nstatus: active\n---\n")?
+        r.a.s.disk_changed()
+        r.frames(30)
+        assert r.a.s.maps[0].causes.edges.len() == 4 && r.a.s.maps[0].causes.loops.len() == 1 && r.a.s.maps[0].loop_on == ""
+        r.open_text("```causalmap\ntitle: x\n```\nend\n")?
+        r.caret(3, 0)
+        assert r.block(0).contains("needs a non-empty `folders:` list")
+        r.sh.close()
+    }
+}
+
+test "a causal map works with keys in the whole window" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.system(t.path(), "", SYSTEM)?
+        r.widen()
+        // The first arrow starts at the top; then each goes where it points, if there is something.
+        let _ = r.go_key(.Down)
+        let v = r.a.s.maps[0].clone()
+        assert r.chosen() == v.graph.nodes[v.placed.shown[0]].path
+        let been: Set<str> = Set.new()
+        let _ = been.insert(r.chosen())
+        for way in [ui.KeyIn.Down, .Left, .Up, .Right, .Down, .Right, .Up, .Left] {
+            let from = v.placed.spots[v.graph.find(r.chosen()) ?? 0]
+            let was = r.chosen()
+            let _ = r.go_key(way)
+            let to = v.placed.spots[v.graph.find(r.chosen()) ?? 0]
+            if r.chosen() != was { assert match way { .Down => to.y + to.h / 2.0 > from.y + from.h / 2.0, .Up => to.y + to.h / 2.0 < from.y + from.h / 2.0, .Left => to.x < from.x, _ => to.x > from.x } }
+            let _ = been.insert(r.chosen())
+        }
+        assert been.len() >= 3
+        // Space has nothing to close, and there is no branch to see alone.
+        r.plain(.Space)
+        assert r.a.s.maps[0].closed.is_empty() && !r.a.s.maps[0].can_focus()
+        r.key(.Tab, ui.Mods { shift: true })
+        r.frames(1)
+        assert r.mark() == "links open"
+        assert r.go_key(.Down).contains(if v.causes.edges.len() > 0 { " " } else { "?" }) && r.mark() != "links focus"
+        r.key(.Escape, ui.Mods {})
+        r.key(.Escape, ui.Mods {})
+        let _ = r.go_key(.Tab)
+        r.down_to("L1")
+        r.plain(.Enter)
+        assert r.a.s.maps[0].loop_on == "L1" && r.stands_out() == "Defects fixes | Defects>fixes fixes>Defects"
+        r.sh.close()
+    }
+}

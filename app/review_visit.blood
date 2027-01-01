@@ -1,0 +1,99 @@
+/// An explicit visit to a branch materializes its committed history in a fresh
+/// private repository. No existing checkout ever receives a write command.
+namespace app
+
+priv fn visit_matches(git: str, c: ReviewChoice) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !core.review_git.oid(c.revision) || c.query.guard.is_empty() { return false }
+    for now in review_choices(.Some(git.clone()), c.query.root) {
+        if now.query == c.query && now.name == c.name && now.revision == c.revision { return true }
+    }
+    false
+}
+
+priv fn visit_tree_ok(git: str, c: ReviewChoice) -> bool needs { std.sys.Process } {
+    let .Some(raw) = run_git(git, c.query.root, ["ls-tree", "--full-tree", "-lrz", c.revision.clone(), "--"], 8_388_608) else { return false }
+    let bytes: u64 = 0
+    let paths: Set<str> = Set.new()
+    for entry in raw.split("\0") {
+        if entry.is_empty() { continue }
+        let .Some(p) = (try std.text.split_once(entry, "\t")).ok() else { return false }
+        let fields = p.before.split_whitespace()
+        if fields.len() != 4 || fields[1] != "blob" || fields[0] != "100644" && fields[0] != "100755" { return false }
+        let .Some(size) = (try std.text.parse_u64(fields[3])).ok() else { return false }
+        if size > 268_435_456 - bytes || paths.len() >= 30_000 || !core.review_git.safe_path(p.after) { return false }
+        if !paths.insert(std.text.lower(p.after)) { return false }
+        bytes += size
+    }
+    true
+}
+
+/// Bundle stdout is binary. Cap the transfer and drop inherited Git configuration,
+/// including alternate object stores, template paths and protocol permissions.
+priv fn visit_bundle(git: str, c: ReviewChoice) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let cmd = std.sys.command(git)
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_TERMINAL_PROMPT=0", "GIT_ATTR_NOSYSTEM=1"])
+    for a in ["--no-pager", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs", "--git-dir=.git", "--work-tree=.",
+        "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false",
+        "-c", "pack.threads=1", "-c", "pack.windowMemory=16m", "bundle", "create", "-", c.query.tip.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, c.query.root)
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let out = (try std.sys.run_bytes(cmd, 67_108_864)).ok()?
+    if out.truncated || out.timed_out || out.status != (std.sys.Exit.Code { code: 0 }) { return .None }
+    .Some(move out.stdout)
+}
+
+priv fn visit_write(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(fd) = (try std.sys.Fs.open(path, .CreateNew)).ok() else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.write_all(fd, bytes)).is_ok()
+}
+
+priv fn visit_unpack(git: str, c: ReviewChoice, dest: str, bundle: [u8]) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let format = if c.revision.len() == 64 { "sha256" } else { "sha1" }
+    if run_git(git, dest, ["init", "-q", "--template=", "--initial-branch=${c.name}", "--object-format=$format"]).is_none() { return false }
+    let at = "$dest/.git/visit.bundle"
+    if !visit_write(at, bundle) { return false }
+    let head = run_git(git, dest, ["-c", "transfer.unpackLimit=1", "bundle", "unbundle", at.clone()])
+    if (try std.sys.Fs.remove(at)).is_err() || head != .Some("${c.revision} ${c.query.tip}\n") { return false }
+    // Never run checkout conversions. Keep the exact blob bytes in the private copy.
+    if (try std.sys.Fs.make_dir_all("$dest/.git/info")).is_err() ||
+       !visit_write("$dest/.git/info/attributes", "* -text -crlf -ident -filter -working-tree-encoding\n") { return false }
+    if run_git(git, dest, ["symbolic-ref", "HEAD"]) != .Some("${c.query.tip}\n") ||
+       run_git(git, dest, ["update-ref", c.query.tip.clone(), c.revision.clone(), ""]).is_none() ||
+       run_git(git, dest, ["read-tree", c.revision.clone()]).is_none() ||
+       run_git(git, dest, ["checkout-index", "--all", "--index"]).is_none() { return false }
+    run_git(git, dest, ["rev-parse", "--verify", "HEAD"]) == .Some("${c.revision}\n")
+}
+
+fn review_visit(program: Option<str>, c: ReviewChoice, support: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(git) = program else { return ("", "Local Git unavailable.") }
+    let stale = "Checkout or branch changed. Choose it again."
+    if !visit_matches(git, c) { return ("", stale) }
+    if c.query.scope == "tree" {
+        if !review_linked(git, c.query.root, c.query.base) || !visit_matches(git, c) { return ("", stale) }
+        return (c.query.base.clone(), "")
+    }
+    if c.query.tip != "refs/heads/${c.name}" || c.name.starts_with("-") { return ("", stale) }
+    let blocked = "Use an isolated private support directory."
+    if !support.starts_with("/") || !core.review_git.safe_path(support[1..]) ||
+       (std.sys.Fs.resolve(support) ?? "") != support { return ("", blocked) }
+    let .Some(raw) = run_git(git, c.query.root, ["worktree", "list", "--porcelain", "-z"]) else { return ("", stale) }
+    for tree in core.checkouts.trees(raw) {
+        if support == tree.root || core.checkouts.within(tree.root, support).is_some() { return ("", blocked) }
+    }
+    let .Some(st) = (try std.sys.Fs.lstat(support)).ok() else { return ("", blocked) }
+    if !(st.kind is .Dir) || st.mode & 0o777 != 0o700 { return ("", blocked) }
+    if run_git(git, c.query.root, ["rev-parse", "--is-shallow-repository"]) != .Some("false\n") || !visit_tree_ok(git, c) {
+        return ("", "Branch unavailable, too large or contains unsafe paths, symlinks or submodules.")
+    }
+    let .Some(bundle) = visit_bundle(git, c) else { return ("", "History unavailable, over 64 MiB or timed out.") }
+    if !visit_matches(git, c) { return ("", stale) }
+    let dest = "$support/Branch-${review_short(c.revision)}-${std.perf.now_ns()}"
+    if (try std.sys.Fs.create_dir_mode(dest, 0o700)).is_err() || (std.sys.Fs.resolve(dest) ?? "") != dest { return ("", blocked) }
+    if !visit_unpack(git, c, dest, bundle) { return ("", "Could not populate the private checkout.") }
+    if !visit_matches(git, c) { return ("", stale) }
+    (dest, "")
+}

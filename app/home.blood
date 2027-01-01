@@ -1,0 +1,328 @@
+/// Home and the file list share the same pins, folder scope and open actions.
+namespace app
+
+priv const HOME_ROW: f32 = 52.0
+priv const HOME_SECTION: f32 = 38.0
+
+priv fn short_name(path: str) -> str {
+    let file = std.text.strip_suffix(path, "/") ?? path
+    let name = std.path.file_name(file) ?? file
+    (std.text.strip_suffix(name, ".md") ?? name).clone()
+}
+
+pub fn State.tab_name(s: State, i: u64) -> str {
+    let d = s.docs[i]
+    let names = [name.clone() for name in d.path.split("/")]
+    let start = names.len() - 1
+    let suffix = names[start].clone()
+    let label = d.title.clone()
+    loop {
+        let clash = for other in s.docs {
+            if other.id == d.id || other.title != d.title { continue }
+            if other.path == suffix || other.path.ends_with("/$suffix") { break true }
+        } else { false }
+        if !clash { break }
+        if start == 0 { return "· / $label" }
+        start -= 1
+        label = "${names[start]} / $label"
+        suffix = "${names[start]}/$suffix"
+    }
+    label
+}
+
+pub struct HomeRow {
+    section: str = ""
+    icon: str
+    name: str
+    detail: str
+    dest: PlaceMsg
+}
+
+pub fn State.home_rows(s: State) -> Vec<HomeRow> {
+    let rows: Vec<HomeRow> = []
+    let group = "Continue"
+    for r in s.places.recent {
+        if !r.path.starts_with(s.top) || s.vault.find(r.path).is_none() { continue }
+        let detail = if r.section.is_empty() { r.path.clone() } else { "${r.path}   ·   ${r.section}" }
+        rows.push(HomeRow { section: move group, name: short_name(r.path), detail, icon: "clock", dest: .Resume(r.path.clone()) })
+        group = ""
+        if rows.len() == 3 { break }
+    }
+    group = "Overviews"
+    for index in s.catalog.overviews(s.top) {
+        let n = s.vault.notes[index.to_u64()]
+        rows.push(HomeRow { section: move group, name: n.title.clone(), detail: n.path.clone(), icon: "book", dest: .Open(n.path.clone()) })
+        group = ""
+    }
+    let overview = s.catalog.overviews(s.top)
+    if overview.len() == 1 {
+        group = "From ${s.vault.notes[overview[0].to_u64()].title}"
+        for id in s.vault.outgoing(overview[0], 5) {
+            let n = s.vault.notes[id.to_u64()]
+            rows.push(HomeRow { section: move group, name: n.title.clone(), detail: n.path.clone(), icon: "link", dest: .Open(n.path.clone()) })
+            group = ""
+        }
+    }
+    group = "Pinned"
+    for path in s.places.pins {
+        rows.push(HomeRow { section: move group, name: short_name(path), detail: path.clone(), icon: if path.ends_with("/") { "folder" } else { "pin" }, dest: .Open(path.clone()) })
+        group = ""
+    }
+    group = "Drafts opened here"
+    for i in 0..std.num.min(3, s.drafts.handoffs.len()) {
+        let d = s.drafts.handoffs[i]
+        rows.push(HomeRow { section: move group, name: short_name(d.path), detail: "${d.branch}   ·   ${d.path}", icon: "arrow.triangle.branch", dest: .Draft(i) })
+        group = ""
+    }
+    group = "Saved searches"
+    for i in 0..s.discovery.saved.len() {
+        let search = s.discovery.saved[i]
+        rows.push(HomeRow { section: move group, name: search.query.clone(), detail: if search.folder.is_empty() { "All folders" } else { search.folder.clone() }, icon: "magnifyingglass", dest: .Saved(i) })
+        group = ""
+    }
+    if rows.is_empty() {
+        let title = "Browse"
+        if s.catalog.children.get_view(s.top) is .Some(dirs) {
+            for dir in dirs {
+                let path = dir.clone()
+                rows.push(HomeRow { section: move title, name: short_name(path), detail: path.clone(), icon: "folder", dest: .Open(move path) })
+                title = ""
+                if rows.len() >= 4 { break }
+            }
+        }
+        if s.catalog.files.get_view(s.top) is .Some(ids) {
+            for id in ids {
+                if rows.len() >= 6 { break }
+                let n = s.vault.notes[id.to_u64()]
+                rows.push(HomeRow { section: move title, name: n.title.clone(), detail: n.path.clone(), icon: "doc.text", dest: .Open(n.path.clone()) })
+                title = ""
+            }
+        }
+    }
+    rows
+}
+
+priv fn State.home_room(s: State) -> f32 { std.num.max(80.0, s.win_h - (if s.home { 165.0 } else { 224.0 })) }
+
+pub fn State.home_max(s: State) -> f32 {
+    home_limit(s.home_rows(), s.home_room())
+}
+
+priv fn home_limit(rows: Vec<HomeRow>, room: f32) -> f32 {
+    let h = 16.0
+    for row in rows { if !row.section.is_empty() { h += HOME_SECTION }; h += HOME_ROW }
+    std.num.max(0.0, h - room)
+}
+
+pub fn State.select_home(mut s: State, down: bool) {
+    let rows = s.home_rows()
+    if rows.is_empty() { return }
+    if down && s.home_pick + 1 < rows.len() { s.home_pick += 1 }
+    if !down && s.home_pick > 0 { s.home_pick -= 1 }
+    s.home_pick = std.num.min(s.home_pick, rows.len() - 1)
+    let y = 0.0
+    for i in 0..s.home_pick + 1 {
+        if !rows[i].section.is_empty() { y += HOME_SECTION }
+        y += HOME_ROW
+    }
+    s.home_scroll = if s.home_pick == 0 { 0.0 } else { over(s.home_scroll, y - HOME_ROW, HOME_ROW, s.home_room()) }
+}
+
+pub fn nav_icon(s: State, p: Palette, mut v: ui.View<Msg>, icon: str, cmd: Cmd) {
+    let st = v.style(ui.Style { hover_bg: .Some(p.hover), radius: ROW_RADIUS })
+    v.row(icon, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 24.0 }, justify: .Center, align: .Center, style: st }) { mut v =>
+        v.on_click(.Run(cmd))
+        v.system_symbol("icon", icon, 16.0, 12.5, 2, .Color { color: p.muted })
+    }
+    v.describe_label(cmd.name())
+    tip_cmd(mut v, s, cmd)
+}
+
+priv fn home_action(s: State, p: Palette, mut v: ui.View<Msg>, icon: str, text: str, cmd: Cmd) {
+    let st = v.style(ui.Style { bg: .Some(p.side), hover_bg: .Some(p.hover), radius: 9.0, pad: ui.Insets.xy(12.0, 0.0) })
+    v.row(icon, ui.Box { w: .Fill, h: .Fixed { pt: 39.0 }, gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.Run(cmd))
+        v.system_symbol("icon", icon, 16.0, 13.0, 2, .Color { color: p.accent })
+        fitted(mut v, "name", text, .Fill, 13.0, ui.FACE_MEDIUM, p.text)
+        if s.win_w - s.side_w() > 568.0 { label(mut v, "keys", cmd.keys(), 12.0, ui.FACE_MEDIUM, p.muted) }
+    }
+    tip_cmd(mut v, s, cmd)
+}
+
+pub fn draw_home(s: State, p: Palette, key: str, mut v: ui.View<Msg>) {
+    let gutter = std.num.max(22.0, (s.win_w - s.side_w() - s.links_w() - 632.0) * 0.5)
+    let wrap = v.style(ui.Style { pad: ui.Insets.xy(gutter, 0.0), clip_children: true })
+    v.col(key, ui.Box { h: .Fill, style: wrap }) { mut v =>
+        if s.home {
+            v.row("bar", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center }) { mut v =>
+                v.space()
+                if s.has_doc() { nav_icon(s, p, mut v, "xmark", .Home) }
+                if s.side_w() == 0.0 { nav_icon(s, p, mut v, "sidebar.left", .ToggleSidebar) }
+            }
+        }
+        v.row("title", ui.Box { h: .Fixed { pt: 62.0 }, align: .Center, gap: 10.0 }) { mut v =>
+            if !s.top.is_empty() { nav_icon(s, p, mut v, "chevron.left", .FolderAbove) }
+            fitted(mut v, "name", if s.top.is_empty() { "Home" } else { short_name(s.top) }, .Fill, 29.0, ui.FACE_BOLD, p.text)
+            label(mut v, "total", count(s.vault.notes.len(), "note"), 13.0, ui.FACE_REGULAR, p.muted)
+        }
+        v.row("tools", ui.Box { h: .Fixed { pt: 47.0 }, gap: 8.0, align: .Center }) { mut v =>
+            home_action(s, p, mut v, "plus", "New note", .NewNote)
+            home_action(s, p, mut v, "doc.text", "Open note", .QuickOpen)
+            home_action(s, p, mut v, "magnifyingglass", "Search", .SearchAll)
+        }
+        let rows = s.home_rows()
+        let box = v.style(ui.Style { clip_children: true })
+        v.stack("list", ui.Box { h: .Fill, style: box }) { mut v =>
+            if rows.is_empty() {
+                v.col("empty", ui.Box { h: .Fill, justify: .Center, align: .Center, gap: 10.0 }) { mut v =>
+                    label(mut v, "name", "Your first note starts here", 18.0, ui.FACE_SEMIBOLD, p.text)
+                    label(mut v, "help", "⌘N creates a note.  ⇧⌘O opens another folder.", 13.0, ui.FACE_REGULAR, p.muted)
+                }
+            }
+            let y = -std.num.min(s.home_scroll, home_limit(rows, s.home_room()))
+            for i in 0..rows.len() {
+                let r = rows[i]
+                if !r.section.is_empty() {
+                    let head = v.style(ui.Style { pad: ui.Insets { top: y + 13.0, left: 3.0, specified: true } })
+                    v.col("head$i", ui.Box { style: head }) { mut v =>
+                        fitted(mut v, "t", r.section, .Fill, 13.0, ui.FACE_SEMIBOLD, p.muted)
+                    }
+                    y += HOME_SECTION
+                }
+                if y + HOME_ROW >= 0.0 && y < s.win_h {
+                    let pos = v.style(ui.Style { pad: ui.Insets { top: y, specified: true } })
+                    v.col("r$i", ui.Box { style: pos }) { mut v =>
+                        let lit = s.home && s.home_pick == i && s.beside.is_none()
+                        let item = v.style(ui.Style { bg: .Some(if lit { p.active } else { p.bg }), hover_bg: .Some(p.hover), radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
+                        v.row("item", ui.Box { h: .Fixed { pt: HOME_ROW - 2.0 }, align: .Center, gap: 12.0, style: item }) { mut v =>
+                            v.on_click(.Places(r.dest.clone()))
+                            v.system_symbol("i", r.icon, 18.0, 15.0, 2, .Color { color: p.accent })
+                            v.col("body", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                fitted(mut v, "name", r.name, .Fill, 14.0, ui.FACE_MEDIUM, p.text)
+                                fitted(mut v, "detail", r.detail, .Fill, 12.0, ui.FACE_REGULAR, p.muted)
+                            }
+                            if (r.icon == "pin" || r.icon == "folder") && s.places.pins.contains(r.detail) {
+                                let remove = v.style(ui.Style { hover_bg: .Some(p.active), radius: 5.0 })
+                                v.row("remove", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: remove }) { mut v =>
+                                    v.on_click(.Places(.Pin(r.detail.clone())))
+                                    v.system_symbol("sym", "pin.slash", 16.0, 12.0, 2, .Color { color: p.muted })
+                                }
+                                v.describe_label("Unpin ${r.name}")
+                                tip(mut v, s, "Unpin ${r.name}", "")
+                            } else if lit { v.system_symbol("enter", "return", 16.0, 12.0, 2, .Color { color: p.muted }) }
+                        }
+                        v.describe_label("${r.name}, ${r.detail}")
+                    }
+                }
+                y += HOME_ROW
+                if y > s.win_h { break }
+            }
+        }
+    }
+    v.on_input_masked(list_keys().with(.Wheel)) { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.Places(.Scroll(dy)))
+        .Key { key: .Down, .. } => .Send(.Places(.Move(true)))
+        .Key { key: .Up, .. } => .Send(.Places(.Move(false)))
+        .Key { key: .Enter, .. } => .Send(.Places(.Choose))
+        _ => list_input(e)
+    } }
+}
+
+priv fn State.pin_count(s: State) -> u64 { std.num.min(s.places.pins.len(), if s.win_h < 470.0 { 0 } else if s.win_h < 610.0 { 1 } else { 3 }) }
+pub fn State.pinned_h(s: State) -> f32 { if s.pin_count() == 0 { 0.0 } else { (1.0 + s.pin_count().to_f32()) * TREE_ROW_H } }
+
+priv fn nav_row(p: Palette, mut v: ui.View<Msg>, key: str, icon: str, on: bool, text: str, hint: str, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(if on { p.active } else { p.side }), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), hover_bg: .Some(p.hover) })
+    v.row(key, ui.Box { h: .Fixed { pt: TREE_ROW_H }, align: .Center, gap: 8.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.system_symbol("icon", icon, 16.0, 13.0, 2, .Color { color: if on { p.accent } else { p.muted } })
+        fitted(mut v, "name", text, .Fill, 13.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, p.text)
+        if !hint.is_empty() { label(mut v, "key", hint, 11.5, ui.FACE_REGULAR, p.muted) }
+    }
+    v.describe_label(text)
+}
+
+pub fn draw_navigation(s: State, p: Palette, quiet: f32, mut v: ui.View<Msg>) {
+    let pad = v.style(ui.Style { bg: .Some(p.side), pad: ui.Insets { left: 8.0, top: 40.0, right: 8.0, bottom: 0.0, specified: true } })
+    v.col("nav", ui.Box { w: .Fill, h: .Fixed { pt: TREE_TOP + s.pinned_h() - 6.0 }, style: pad }) { mut v =>
+        let st = v.style(ui.Style { opacity: quiet })
+        v.col("links", ui.Box { style: st }) { mut v =>
+            nav_row(p, mut v, "home", "house", s.on_home(), "Home", "", .Run(.Home))
+            nav_row(p, mut v, "open", "magnifyingglass", false, "Find a note or folder", "⌘O", .Run(.QuickOpen))
+            nav_row(p, mut v, "changes", "text.badge.checkmark", false, "Changes", "⌃⌘R", .Run(.Changes))
+            nav_row(p, mut v, "drafts", "arrow.triangle.branch", false, "Worktrees", "⌃⌘G", .Run(.Worktrees))
+            if s.pin_count() > 0 {
+                v.row("pins", ui.Box { h: .Fixed { pt: TREE_ROW_H }, align: .Center }) { mut v =>
+                    v.on_click(.Run(.Home))
+                    label(mut v, "t", "   Pinned", 11.5, ui.FACE_SEMIBOLD, p.muted)
+                    v.space()
+                    if s.pin_count() < s.places.pins.len() { label(mut v, "all", "See all   ", 11.5, ui.FACE_MEDIUM, p.accent) }
+                }
+                for i in 0..s.pin_count() {
+                    let path = s.places.pins[i]
+                    nav_row(p, mut v, "pin$i", if path.ends_with("/") { "folder" } else { "pin" }, !s.home && path == s.here(), short_name(path), "", .Places(.Open(path.clone())))
+                    tip(mut v, s, path, "")
+                }
+            }
+            v.row("tree", ui.Box { h: .Fixed { pt: TREE_ROW_H }, align: .Center }) { mut v =>
+                label(mut v, "t", "   Folders", 11.5, ui.FACE_SEMIBOLD, p.muted)
+                v.space()
+                if !s.top.is_empty() { nav_icon(s, p, mut v, "arrow.up.left.and.arrow.down.right", .AllFolders) }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Take }
+}
+
+/// Only the ancestors that fit. Revealing a parent never closes the note.
+pub fn draw_location(s: State, p: Palette, pane: u64, quiet: f32, mut v: ui.View<Msg>) {
+    let w = s.pane_box(pane).w
+    let st = v.style(ui.Style { opacity: quiet, pad: ui.Insets.xy(12.0, 0.0), clip_children: true })
+    v.row("location", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 2.0, style: st }) { mut v =>
+        if s.focus == pane {
+            nav_icon(s, p, mut v, "chevron.left", .GoBack)
+            nav_icon(s, p, mut v, "chevron.right", .GoForward)
+            nav_icon(s, p, mut v, "house", .Home)
+        }
+        if s.front(pane) is .Some(i) {
+            let path = s.docs[i].path
+            let names = [name.clone() for name in path.split("/")]
+            let start = names.len() - 1
+            let heading = s.sticky_heading(i)
+            let compact = heading.is_some() && w < 500.0
+            let reserve = if heading.is_some() { std.num.min(320.0, w * 0.42) } else { 0.0 }
+            let budget = std.num.max(0.0, w - 260.0 - reserve)
+            while start > 0 {
+                let need = count_letters(names[start - 1]).to_f32() * 7.5 + 24.0
+                if need > budget { break }
+                budget -= need
+                start -= 1
+            }
+            if start > 0 && !compact { label(mut v, "trim", "…  /", 12.0, ui.FACE_REGULAR, p.muted) }
+            let at = ""
+            for k in 0..names.len() - 1 {
+                at.push("${names[k]}/")
+                if k < start { continue }
+                let folder = at.clone()
+                let small = v.style(ui.Style { radius: 5.0, hover_bg: .Some(p.hover), pad: ui.Insets.xy(5.0, 3.0) })
+                v.row("dir$k", ui.Box { w: .Hug, style: small }) { mut v =>
+                    v.on_click(.ShowOnly(folder))
+                    label(mut v, "name", names[k], 12.0, ui.FACE_MEDIUM, p.muted)
+                }
+                tip(mut v, s, "Show only $at", "")
+                label(mut v, "slash$k", "/", 12.0, ui.FACE_REGULAR, p.faint)
+            }
+            if !compact {
+                fitted(mut v, "name", " ${s.docs[i].title}", .Fill, 12.0, ui.FACE_MEDIUM, p.muted)
+                tip(mut v, s, s.vault.disk_path(path), "")
+            }
+            if heading is .Some(k) {
+                draw_sticky(s, p, i, k, if compact { .Fill } else { .Fixed { pt: reserve } }, mut v)
+            }
+            if s.focus == pane {
+                nav_icon(s, p, mut v, if s.places.pins.contains(path) { "pin.fill" } else { "pin" }, .Pin)
+                nav_icon(s, p, mut v, "magnifyingglass", .SearchAll)
+            }
+        }
+    }
+}

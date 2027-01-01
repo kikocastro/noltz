@@ -1,0 +1,380 @@
+/// Real events from macOS on throwaway folders. Waits end as soon as what they wait for is true.
+namespace app
+
+priv layer Quiet = { ui.WindowHost, std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, MacFolder }
+
+priv const MS: u64 = 1_000_000
+
+/// An app on `dir`, holding `One.md`, with a clock of its own.
+priv fn app_on(dir: str) -> State needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/Sub")?
+    std.sys.write_text("$dir/One.md", "one\n")?
+    let s = State.new(core.vault.Vault.open(dir)?)
+    s.now_ns = 100_000 * MS
+    s
+}
+
+/// One turn of the main loop, `ms` after the last by the app's clock.
+priv fn turn(mut w: Watcher, mut s: State, ms: u64, front: bool = true) needs { ui.WindowHost, MacFolder, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    s.now_ns += ms * MS
+    w.turn(mut s, front, s.now_ns.to_i64())
+}
+
+/// Turns, in real time, until `done`. Gives up after 10 s, long before the safety scan at 60 s.
+priv fn wait(mut w: Watcher, mut s: State, done: (State, Watcher) -> bool) -> bool needs { ui.WindowHost, MacFolder, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    for _ in 0..500u64 {
+        turn(mut w, mut s, 20)
+        if done(s, w) { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// 20 turns, `ms` apart by the app's clock and 20 ms in real time.
+priv fn pass(mut w: Watcher, mut s: State, ms: u64) needs { ui.WindowHost, MacFolder, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    for _ in 0..20u64 {
+        turn(mut w, mut s, ms)
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Lets events of the past arrive: nothing has been looked at for half a second.
+priv fn rest(mut w: Watcher, mut s: State) -> bool needs { ui.WindowHost, MacFolder, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let last = w.scans
+    let still: u64 = 0
+    for _ in 0..500u64 {
+        turn(mut w, mut s, 20)
+        if w.scans == last { still += 1 } else { still = 0; last = w.scans }
+        if still == 25 { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn has(s: State, path: str) -> bool { s.vault.find(path) is .Some(_) }
+
+/// How many files this process has open.
+priv fn open_files() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list_lossless("/dev/fd")?.entries.len() }
+
+test "changes by other apps show without polling" {
+    provide { Quiet } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = t.path().clone()
+        let s = app_on(dir)?
+        let w = Watcher {}
+        defer Watcher.close(move w)
+        s.open_note("One.md", .None)
+        assert rest(mut w, mut s)
+        assert w.live is .Some(_)
+
+        std.sys.write_text("$dir/New.md", "new\n")?
+        assert wait(mut w, mut s) { s, _ => has(s, "New.md") }
+        std.sys.write_text("$dir/Sub/Deep.md", "deep\n")?
+        assert wait(mut w, mut s) { s, _ => has(s, "Sub/Deep.md") }
+        std.sys.Fs.make_dir_all("$dir/Sub/Later")?
+        std.sys.write_text("$dir/Sub/Later/Ação.md", "x\n")?
+        assert wait(mut w, mut s) { s, _ => has(s, "Sub/Later/Ação.md") }
+
+        std.sys.write_text("$dir/One.md", "one, edited\n")?
+        assert wait(mut w, mut s) { s, _ => s.docs[0].buf.text() == "one, edited\n" }
+        std.sys.write_text("$dir/.One.tmp", "one, replaced\n")?
+        std.sys.Fs.rename("$dir/.One.tmp", "$dir/One.md")?
+        assert wait(mut w, mut s) { s, _ => s.docs[0].buf.text() == "one, replaced\n" }
+        assert !s.docs[0].conflict
+
+        std.sys.Fs.rename("$dir/New.md", "$dir/Renamed.md")?
+        assert wait(mut w, mut s) { s, _ => has(s, "Renamed.md") && !has(s, "New.md") }
+        std.sys.Fs.rename("$dir/Sub", "$dir/Moved")?
+        assert wait(mut w, mut s) { s, _ => has(s, "Moved/Deep.md") && !has(s, "Sub/Deep.md") }
+        std.sys.Fs.remove("$dir/Renamed.md")?
+        assert wait(mut w, mut s) { s, _ => !has(s, "Renamed.md") }
+        assert !w.deaf && w.live is .Some(_)
+    }
+}
+
+test "a burst of changes takes few looks, and quiet takes none" {
+    provide { Quiet } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = t.path().clone()
+        let s = app_on(dir)?
+        let w = Watcher {}
+        defer Watcher.close(move w)
+        assert rest(mut w, mut s)
+        let before = w.scans
+        for i in 0..300u64 {
+            std.sys.write_text("$dir/Sub/n$i.md", "$i\n")?
+            if i % 10 == 0 { turn(mut w, mut s, 20) }
+        }
+        assert wait(mut w, mut s) { s, _ => s.vault.notes.len() == 301 }
+        assert rest(mut w, mut s)
+        assert w.scans - before <= 8
+        // Nearly a minute with nothing going on, then the safety scan.
+        let still = w.scans
+        for _ in 0..200u64 { turn(mut w, mut s, 250) }
+        assert w.scans == still
+        for _ in 0..60u64 { turn(mut w, mut s, 250) }
+        assert w.scans == still + 1 && !w.deaf
+    }
+}
+
+test "the app's own saves cause no conflict and no loop" {
+    provide { Quiet } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let s = app_on(t.path())?
+        let w = Watcher {}
+        defer Watcher.close(move w)
+        s.open_note("One.md", .None)
+        assert rest(mut w, mut s)
+        for n in 0..3u64 {
+            let before = w.scans
+            s.edited(s.docs[0].buf.insert("mine $n "))
+            let typed = s.docs[0].buf.text()
+            s.save_doc(0, false)
+            assert !s.docs[0].dirty()
+            assert wait(mut w, mut s) { _, w => w.scans > before }
+            assert rest(mut w, mut s)
+            assert w.scans - before <= 3
+            assert !s.docs[0].conflict && !s.docs[0].dirty() && s.docs[0].buf.text() == typed
+        }
+    }
+}
+
+test "an event about a note with edits asks, and writes nothing" {
+    provide { Quiet } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = t.path().clone()
+        let s = app_on(dir)?
+        let w = Watcher {}
+        defer Watcher.close(move w)
+        s.open_note("One.md", .None)
+        assert rest(mut w, mut s)
+        s.edited(s.docs[0].buf.insert("mine "))
+        std.sys.write_text("$dir/One.md", "theirs\n")?
+        // Never looks mid-word.
+        let before = w.scans
+        pass(mut w, mut s, 40)
+        assert w.scans == before
+        assert wait(mut w, mut s) { s, _ => s.docs[0].conflict }
+        s.save_doc(0, false)
+        assert s.docs[0].buf.text() == "mine one\n"
+        assert std.sys.Fs.read_text("$dir/One.md")? == "theirs\n"
+    }
+}
+
+test "a note gone for a moment is no conflict once it is back" {
+    provide { Quiet } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = t.path().clone()
+        let s = app_on(dir)?
+        s.open_note("One.md", .None)
+        std.sys.Fs.rename("$dir/One.md", "$dir/.away")?
+        s.disk_changed()
+        assert s.docs[0].conflict
+        std.sys.Fs.rename("$dir/.away", "$dir/One.md")?
+        s.disk_changed()
+        assert !s.docs[0].conflict
+    }
+}
+
+test "without events the folder is polled" {
+    provide { Quiet } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = t.path().clone()
+        let s = app_on(dir)?
+        let w = Watcher { events: false }
+        defer Watcher.close(move w)
+        turn(mut w, mut s, 20)
+        assert w.live is .None && w.scans == 1
+        std.sys.write_text("$dir/New.md", "new\n")?
+        turn(mut w, mut s, 2_900)
+        assert w.scans == 1
+        turn(mut w, mut s, 200)
+        assert w.scans == 2 && has(s, "New.md")
+        // Behind, more rarely; coming to the front looks at once.
+        turn(mut w, mut s, 14_000, false)
+        assert w.scans == 2
+        turn(mut w, mut s, 20)
+        assert w.scans == 3
+        turn(mut w, mut s, 15_100, false)
+        assert w.scans == 4
+        // The clock on the wall ran on while the Mac slept.
+        s.now_ns += 20 * MS
+        w.turn(mut s, false, (s.now_ns + 3_600_000 * MS).to_i64())
+        assert w.scans == 5
+    }
+}
+
+test "a folder whose events miss a change is polled from then on" {
+    provide { Quiet } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let other = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try other.close()).ok() }
+        let dir = t.path().clone()
+        let s = app_on(dir)?
+        let w = Watcher {}
+        defer Watcher.close(move w)
+        assert rest(mut w, mut s)
+        // Events from somewhere else stand in for a disk that sends none.
+        let far = watch.Watch.open(watch.Config.new())?
+        let _ = far.attach(other.path())
+        w.put(.Some(move far))
+        std.sys.write_text("$dir/New.md", "new\n")?
+        turn(mut w, mut s, 59_000)
+        assert !has(s, "New.md")
+        turn(mut w, mut s, 2_000)
+        assert has(s, "New.md") && w.deaf
+        std.sys.write_text("$dir/Newer.md", "new\n")?
+        turn(mut w, mut s, 3_100)
+        assert has(s, "Newer.md")
+    }
+}
+
+test "a folder that is moved away is polled, and watched again when it is back" {
+    provide { Quiet } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = "${t.path()}/vault"
+        let s = app_on(dir)?
+        let w = Watcher {}
+        defer Watcher.close(move w)
+        s.open_note("One.md", .None)
+        assert rest(mut w, mut s)
+        std.sys.Fs.rename(dir, "$dir away")?
+        assert wait(mut w, mut s) { _, w => w.live is .None }
+        assert s.vault.notes.len() == 1 && !s.docs[0].conflict
+        std.sys.Fs.rename("$dir away", dir)?
+        std.sys.write_text("$dir/New.md", "new\n")?
+        turn(mut w, mut s, 3_100)
+        assert has(s, "New.md")
+        turn(mut w, mut s, 30_100)
+        assert w.live is .Some(_)
+        assert rest(mut w, mut s)
+        std.sys.write_text("$dir/Newer.md", "new\n")?
+        assert wait(mut w, mut s) { s, _ => has(s, "Newer.md") }
+    }
+}
+
+test "switching folders moves the events and leaks nothing" {
+    provide { Quiet } {
+        let a = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try a.close()).ok() }
+        let b = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try b.close()).ok() }
+        let s = app_on(a.path())?
+        let other = app_on(b.path())?
+        let start = open_files()?
+        switch_about(mut s, mut other, a.path(), b.path(), "New")?
+        // Tests running beside this one have a few files open too. A leak would leave 80 or more.
+        assert open_files()? < start + 40
+    }
+}
+
+priv fn switch_about(mut s: State, mut other: State, a: str, b: str, name: str) needs { ui.WindowHost, MacFolder, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let w = Watcher {}
+    defer Watcher.close(move w)
+    assert rest(mut w, mut s)
+    for _ in 0..40u64 {
+        let now = s.now_ns
+        let was = std.mem.replace(mut s, move other)
+        other = move was
+        s.now_ns = now
+        turn(mut w, mut s, 20)
+        assert w.live is .Some(_) && w.dir == s.vault.folder()
+    }
+    // `s` is on `a` again after an even number of switches.
+    assert rest(mut w, mut s)
+    // The folder left behind is no longer heard.
+    let before = w.scans
+    std.sys.write_text("$b/$name.md", "x\n")?
+    pass(mut w, mut s, 20)
+    assert w.scans == before
+    std.sys.write_text("$a/$name.md", "x\n")?
+    assert wait(mut w, mut s) { s, _ => has(s, "$name.md") }
+}
+
+test "only a folder that exists can have events" {
+    provide { Quiet } {
+        assert MacFolder.is_local("/tmp/")
+        assert !MacFolder.is_local("/tmp/no such folder")
+    }
+}
+
+/// The main loop's turns, with its decoder beside it, until `done`. Gives up after 10 s.
+priv fn loop_until(mut r: ui.app.Runner<Win, Msg>, mut w: Watcher, mut s: State, jobs: std.sync.Channel<Job>, ready: std.sync.Channel<Decoded>, done: State -> bool) -> bool needs { ui.WindowHost, MacFolder, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, ui.desktop.Host } {
+    for _ in 0..500u64 {
+        s.use_host(r.window_handle(Win.Main))
+        turn(mut w, mut s, 20)
+        trade_images(mut s, mut r, jobs, ready)
+        let _ = r.next(mut s, { _, mut sh =>
+            sh.window(Win.Main, "test", 900.0, 600.0)
+            sh.every("tick", std.time.millis(20), .Tick)
+        }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds => s.update(move msg, mut cmds); s.settle() })
+        if done(s) { return true }
+    }
+    false
+}
+
+/// Whether the image on line 1 is decoded, and `h` high.
+priv fn shows(s: State, h: f32) -> bool {
+    let l: view LineBox = s.docs[0].layout.lines[1]
+    l.pics.len() == 1 && l.pics[0].h == h && !s.pics.items[l.pics[0].id].image.is_none()
+}
+
+test "events bring in new and replaced images, and end cleanly beside the decoder" {
+    provide { Quiet, std.sys.Process.Test, ui.desktop.Host.Memory, std.tasks.PoolTasks } {
+        let a = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try a.close()).ok() }
+        let b = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try b.close()).ok() }
+        let dir = a.path().clone()
+        let s = app_on(dir)?
+        let other = app_on(b.path())?
+        std.sys.write_text("$dir/One.md", "top\n![[p.png]]\n")?
+        s.disk_changed()
+        s.open_note("One.md", .None)
+        let first = image.png_encode(flat(100, 50))?
+        let second = image.png_encode(flat(100, 80))?
+        let jobs = std.sync.Channel.new<Job>(4)
+        let ready = std.sync.Channel.new<Decoded>(4)
+        let r = ui.app.Runner.open_headless<Win, Msg>()
+        let ok: Vec<bool> = []
+        scope {
+            let k = fork { decode_all(jobs, ready) }
+            {
+                let w = Watcher {}
+                defer Watcher.close(move w)
+                ok.push(loop_until(mut r, mut w, mut s, jobs, ready) { s => s.docs[0].layout.lines.len() > 1 })
+                let _ = try std.sys.Fs.write("$dir/p.png", first)
+                ok.push(loop_until(mut r, mut w, mut s, jobs, ready) { s => shows(s, 50.0) })
+                // In place: neither the notes nor the list of images change.
+                let _ = try std.sys.Fs.write("$dir/p.png", second)
+                ok.push(loop_until(mut r, mut w, mut s, jobs, ready) { s => shows(s, 80.0) })
+                let _ = try std.sys.Fs.remove("$dir/p.png")
+                ok.push(loop_until(mut r, mut w, mut s, jobs, ready) { s => s.docs[0].layout.lines[1].pics.is_empty() })
+                // Another folder while an image is still being decoded.
+                let _ = try std.sys.Fs.write("$dir/p.png", first)
+                ok.push(loop_until(mut r, mut w, mut s, jobs, ready) { s => s.docs[0].layout.lines[1].pics.len() == 1 })
+                let pics = s.pics.emptied()
+                let now = s.now_ns
+                s = move other
+                s.pics = move pics
+                s.now_ns = now
+                ok.push(loop_until(mut r, mut w, mut s, jobs, ready) { s => s.pics.busy == 0 })
+                ok.push(w.live is .Some(_) && w.dir == s.vault.folder() && !w.deaf)
+            }
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move k)
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move ready)
+        r.close()
+        assert ok == [true, true, true, true, true, true, true]
+    }
+}

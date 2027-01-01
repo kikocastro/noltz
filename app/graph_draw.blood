@@ -1,0 +1,284 @@
+/// Paints the graph. Links are thin triangles and notes are round boxes, so that all of a vault is two kinds of
+/// instances for the graphics card and no paths. Only what is in sight is painted.
+namespace app
+
+/// The buttons at the top: what they say, their key, and how many links away the graph goes then.
+priv struct DepthButton { key: str, text: str, name: str, keys: str, depth: u32 }
+
+priv const DEPTHS: [DepthButton; 4] = [
+    DepthButton { key: "d1", text: "1 link", name: "Notes one link away", keys: "1", depth: 1 }, DepthButton { key: "d2", text: "2 links", name: "Notes up to two links away", keys: "2", depth: 2 }
+    DepthButton { key: "d3", text: "3 links", name: "Notes up to three links away", keys: "3", depth: 3 }, DepthButton { key: "all", text: "Whole vault", name: "All notes", keys: "0", depth: 0 }
+]
+
+/// The graphics card fills the box around a triangle to draw it, so a slanting line is cut in pieces whose box is
+/// at most this wide or high.
+priv const PIECE: f32 = 12.0
+/// How much it is given to fill for links, in square points. Beyond that the longest links fade out: thousands of
+/// lines across the window are a grey field, and took most of the time.
+priv const MOST_FILL: f32 = 4.0e6
+priv const BINS: u64 = 64
+priv const NAME_SIZE: f32 = 11.5
+priv const MOST_NAMES: u64 = 90
+priv const HUBS: u64 = 24
+/// Side of a square of the grid that says where there is room for a name.
+priv const SLOT: f32 = 8.0
+
+pub fn draw_graph(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(g) = s.graph else { return }
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.bg), fade_enter: true, fade_exit: true, clip_children: true })
+    v.stack("viewer", ui.Box { h: .Fill, style: shade }) { mut v =>
+        // The overlay hides the keys declared behind it.
+        capture_key(mut v)
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        let cmd = ui.Mods { cmd: true }
+        v.key(.Char { ch: '0' }, cmd, .Graph(.Fit))
+        v.key(.Char { ch: '=' }, cmd, .Graph(.Closer(true)))
+        v.key(.Char { ch: '+' }, ui.Mods { cmd: true, shift: true }, .Graph(.Closer(true)))
+        v.key(.Char { ch: '-' }, cmd, .Graph(.Closer(false)))
+        for c in [Cmd.Graph, .ToggleTheme] { let b = parse_keys(c.keys()); v.key(b.key(), b.mods, .Run(c)) }
+        let whole = ui.Box { w: .Fixed { pt: s.win_w }, h: .Fixed { pt: s.win_h } }
+        if g.is_hidden(s.still) {
+            v.col("wait", ui.Box { w: .Fixed { pt: s.win_w }, h: .Fixed { pt: s.win_h }, align: .Center, justify: .Center }) { mut v => label(mut v, "t", "Laying out ${count(g.graph.nodes.len(), "note")}…", 13.0, ui.FACE_REGULAR, p.muted) }
+        } else {
+            v.stack("links", whole) { mut v => paint_links(g, p, mut v) }
+            v.stack("notes", whole) { mut v => paint_notes(g, p, mut v) }
+        }
+        draw_graph_bar(s, p, g, mut v)
+    }
+    v.describe_label(g.describe())
+    v.on_input { move e => graph_input(e) }
+}
+
+/// Which nodes stand out, if not all do.
+priv fn GraphView.shine(g: GraphView) -> Option<Vec<bool>> {
+    let .Some(i) = g.lit() else { return .None }
+    let on = Vec.filled(g.graph.nodes.len(), false)
+    on[i.to_u64()] = true
+    for n in g.graph.neighbours(i.to_u64()) { on[n.to_u64()] = true }
+    .Some(on)
+}
+
+/// A link on screen, cut off at the sides of the window. `long`: with what is beyond them.
+@derive(Copy)
+priv struct Line { x0: f32, y0: f32, x1: f32, y1: f32, long: f32 }
+
+/// From node `i` to node `j`; `.None` if none of it shows.
+priv fn GraphView.line(g: GraphView, i: u32, j: u32) -> Option<Line> {
+    let c = g.cam
+    let (a, b) = (g.graph.dots[i.to_u64()], g.graph.dots[j.to_u64()])
+    let (x0, y0) = (c.x + a.x * c.k, c.y + a.y * c.k)
+    let (x1, y1) = (c.x + b.x * c.k, c.y + b.y * c.k)
+    if std.num.max(x0, x1) < 0.0 || std.num.min(x0, x1) > c.w || std.num.max(y0, y1) < 0.0 || std.num.min(y0, y1) > c.h { return .None }
+    let (dx, dy) = (x1 - x0, y1 - y0)
+    let long = std.f32.sqrt(dx * dx + dy * dy)
+    if long < 0.5 { return .None }
+    // The part between `from` and `to`, 0 being the start and 1 the end, that is inside all four sides.
+    let (from, to): (f32, f32) = (0.0, 1.0)
+    if x0 < 0.0 || x1 < 0.0 || x0 > c.w || x1 > c.w || y0 < 0.0 || y1 < 0.0 || y0 > c.h || y1 > c.h {
+        for side in [(0.0 - dx, x0), (dx, c.w - x0), (0.0 - dy, y0), (dy, c.h - y0)] {
+            let (by, room) = side
+            if by == 0.0 { continue }
+            let at = room / by
+            if by < 0.0 { from = std.num.max(from, at) } else { to = std.num.min(to, at) }
+        }
+        if from >= to { return .None }
+    }
+    .Some(Line { x0: x0 + dx * from, y0: y0 + dy * from, x1: x0 + dx * to, y1: y0 + dy * to, long })
+}
+
+priv fn Line.pieces(l: Line) -> f32 { std.num.max(1.0, std.f32.ceil(std.num.min((l.x1 - l.x0).abs(), (l.y1 - l.y0).abs()) / PIECE)) }
+
+/// What the graphics card fills for it: two triangles for each piece, with a margin.
+priv fn Line.fill(l: Line) -> f32 {
+    let n = l.pieces()
+    2.0 * ((l.x1 - l.x0).abs() + 3.0 * n) * ((l.y1 - l.y0).abs() / n + 3.0)
+}
+
+/// How long a link can be on screen before it is left out, so that all others together take `most` to fill.
+priv fn longest(lines: Vec<Line>, most: f32) -> f32 {
+    let (sum, far): (f32, f32) = (0.0, 1.0)
+    for l in lines { sum += l.fill(); far = std.num.max(far, l.long) }
+    if sum <= most { return std.f32.INFINITY }
+    let bins: [f32; 64] = [0.0; 64]
+    for l in lines { bins[std.num.min((l.long / far * BINS.to_f32()).to_u64(), BINS - 1)] += l.fill() }
+    let left = most
+    for k in 0..BINS {
+        if bins[k] > left { return (k.to_f32() + left / bins[k]) * far / BINS.to_f32() }
+        left -= bins[k]
+    }
+    far
+}
+
+priv fn paint_links(g: GraphView, p: Palette, mut v: ui.View<Msg>) {
+    let c = g.cam
+    let lit = g.lit()
+    let lines: Vec<Line> = Vec.with_capacity(g.graph.edges.len())
+    for e in g.graph.edges {
+        // Those of the lit node go on top.
+        if lit is .Some(i) && (e.0 == i || e.1 == i) { continue }
+        if g.line(e.0, e.1) is .Some(l) { lines.push(l) }
+    }
+    // Many lines over each other add up.
+    let clear = std.num.clamp(0.62 - 0.05 * std.f32.ln(lines.len().to_f32() + 1.0), 0.16, 0.5) * (if lit is .Some(_) { 0.35 } else { 1.0 })
+    let wide = std.num.clamp(0.5 * std.f32.sqrt(c.k), 0.35, 0.75)
+    let most = longest(lines, MOST_FILL)
+    let plain = p.muted.with_alpha(clear)
+    for l in lines {
+        if l.long >= most { continue }
+        // Not all at once where they end.
+        let left = (most - l.long) / most * 5.0
+        paint_link(l, wide, if left < 1.0 { p.muted.with_alpha(clear * left) } else { plain }, mut v)
+    }
+    if lit is .Some(i) {
+        for n in g.graph.neighbours(i.to_u64()) { if g.line(i, n) is .Some(l) { paint_link(l, std.num.max(wide, 0.6), p.accent.with_alpha(0.8), mut v) } }
+    }
+}
+
+/// `half` is half as wide as the line.
+priv fn paint_link(l: Line, half: f32, ink: ui.Color, mut v: ui.View<Msg>) {
+    let (dx, dy) = (l.x1 - l.x0, l.y1 - l.y0)
+    let long = std.f32.sqrt(dx * dx + dy * dy)
+    if long < 0.1 { return }
+    let (nx, ny) = (0.0 - dy / long * half, dx / long * half)
+    let n = l.pieces()
+    let (sx, sy) = (dx / n, dy / n)
+    let (ax, ay) = (l.x0, l.y0)
+    for _ in 0..n.to_u64() {
+        let (bx, by) = (ax + sx, ay + sy)
+        // Only the long sides are smoothed, or the pieces would show.
+        v.tri(ui.engine.tri_solid(ax - nx, ay - ny, bx - nx, by - ny, bx + nx, by + ny, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
+        v.tri(ui.engine.tri_solid(ax - nx, ay - ny, bx + nx, by + ny, ax + nx, ay + ny, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA))
+        ax = bx
+        ay = by
+    }
+}
+
+priv fn paint_notes(g: GraphView, p: Palette, mut v: ui.View<Msg>) {
+    let c = g.cam
+    let on = g.shine()
+    let dim = p.bg.over_srgb(p.muted, 0.3)
+    let n = g.graph.nodes.len()
+    // The centre last, over all others.
+    let centre = if g.graph.find(g.centre) is .Some(i) { i.to_u64() } else { n }
+    for at in 0..n + 1 {
+        let i = if at == n { centre } else { at }
+        if i == n || at == centre { continue }
+        let d = g.graph.dots[i]
+        let r = g.radius(i)
+        let (x, y) = (c.x + d.x * c.k, c.y + d.y * c.k)
+        if x + r < 0.0 || x - r > c.w || y + r < 0.0 || y - r > c.h { continue }
+        let out = if on is .Some(o) { !o[i] } else { false }
+        let ink = if g.is_centre(i) { p.accent } else if out { dim } else if g.graph.nodes[i].links == 0 { p.faint } else { p.muted }
+        // An edge in the colour of the page parts it from its links and from notes it touches.
+        let gap = if r > 3.0 { 1.5 } else { 0.0 }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - r - gap, y: y - r - gap, w: (r + gap) * 2.0, h: (r + gap) * 2.0 }, fill: ink, radius: r + gap, border_w: gap, border_color: p.bg })
+    }
+    if g.lit() is .Some(i) {
+        let d = g.graph.dots[i.to_u64()]
+        let r = g.radius(i.to_u64())
+        ring(ui.Rect { x: c.x + d.x * c.k - r, y: c.y + d.y * c.k - r, w: r * 2.0, h: r * 2.0 }, r, p, mut v)
+    }
+    paint_names(g, p, on, mut v)
+}
+
+/// Which squares of the window have something in them.
+priv struct Slots { w: u64, h: u64, taken: Vec<bool> }
+
+/// Takes the squares of `r`, unless one is taken and it doesn't have to.
+priv fn Slots.take(mut m: Slots, r: ui.Rect, must: bool) -> bool {
+    if r.x + r.w <= 0.0 || r.y + r.h <= 0.0 { return false }
+    let (x0, y0) = ((std.num.max(0.0, r.x) / SLOT).to_u64(), (std.num.max(0.0, r.y) / SLOT).to_u64())
+    let x1 = std.num.min(m.w, ((r.x + r.w) / SLOT).to_u64() + 1)
+    let y1 = std.num.min(m.h, ((r.y + r.h) / SLOT).to_u64() + 1)
+    if x0 >= x1 || y0 >= y1 { return false }
+    if !must { for y in y0..y1 { for x in x0..x1 { if m.taken[y * m.w + x] { return false } } } }
+    for y in y0..y1 { for x in x0..x1 { m.taken[y * m.w + x] = true } }
+    true
+}
+
+/// Names below or above the notes: always of the one that is lit and of the centre. Then of the notes with most
+/// links, `HUBS` of them also over other notes, and the rest as long as there is room between notes and names.
+priv fn paint_names(g: GraphView, p: Palette, on: Option<Vec<bool>>, mut v: ui.View<Msg>) {
+    let c = g.cam
+    let names = Slots { w: (c.w / SLOT).to_u64() + 1, h: (c.h / SLOT).to_u64() + 1, taken: [] }
+    names.taken = Vec.filled(names.w * names.h, false)
+    // Under the buttons.
+    let _ = names.take(ui.Rect { x: 0.0, y: 0.0, w: c.w, h: TOPBAR_H }, true)
+    let all = Slots { w: names.w, h: names.h, taken: names.taken.clone() }
+    for i in 0..g.graph.nodes.len() {
+        let d = g.graph.dots[i]
+        let r = g.radius(i) * 0.7
+        let _ = all.take(ui.Rect { x: c.x + d.x * c.k - r, y: c.y + d.y * c.k - r, w: r * 2.0, h: r * 2.0 }, true)
+    }
+    let first: Vec<u32> = []
+    if g.lit() is .Some(i) { first.push(i) }
+    if g.graph.find(g.centre) is .Some(i) && !first.contains(i) { first.push(i) }
+    let must = first.len()
+    let shown: u64 = 0
+    for n in 0..must + g.order.len() {
+        if shown == MOST_NAMES { break }
+        let k = if n < must { first[n] } else { g.order[n - must] }
+        if n >= must && first.contains(k) { continue }
+        let i = k.to_u64()
+        // Beside the one that is lit, only its neighbours matter.
+        if n >= must && on is .Some(o) && !o[i] { continue }
+        let d = g.graph.dots[i]
+        let (x, y) = (c.x + d.x * c.k, c.y + d.y * c.k)
+        if x < 0.0 || x > c.w || y < 0.0 || y > c.h { continue }
+        let text = clip(g.graph.nodes[i].title, if n < must { 60 } else { 28 })
+        let w = core.mindmap.units(text).to_f32() * NAME_SIZE * 0.56 + 8.0
+        let r = g.radius(i)
+        let over = n < must + HUBS && g.graph.nodes[i].links > 0
+        // Clear of the ring around the one that is lit.
+        let r = if g.lit() == .Some(k) { r + 5.0 } else { r }
+        let at = ui.Rect { x: x - w / 2.0, y: y + r + 3.0, w, h: 15.0 }
+        // `all` holds the names as well.
+        let there = n < must || (if over { names.take(at, false) } else { all.take(at, false) })
+        if !there {
+            at.y = y - r - 18.0
+            there = if over { names.take(at, false) } else { all.take(at, false) }
+            if !there { continue }
+        }
+        let _ = names.take(at, true)
+        let _ = all.take(at, true)
+        shown += 1
+        if over { mark(mut v, at.x, at.y, at.w, at.h, p.bg.with_alpha(0.82), 4.0) }
+        line_of(mut v, text, at.x - 20.0, at.y, at.w + 40.0, 15.0, NAME_SIZE, if n < must { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if over || on is .Some(_) { p.text } else { p.muted }, .Center)
+    }
+}
+
+priv fn draw_graph_bar(s: State, p: Palette, g: GraphView, mut v: ui.View<Msg>) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: LIGHTS_W + 12.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true } })
+    v.row("bar", ui.Box { w: .Fixed { pt: s.win_w }, h: .Fixed { pt: TOPBAR_H }, gap: 4.0, align: .Center, style: pad }) { mut v =>
+        if s.win_w > 620.0 { label(mut v, "count", "${count(g.graph.nodes.len(), "note")}, ${count(g.graph.edges.len(), "link")}", 11.5, ui.FACE_REGULAR, p.muted) }
+        v.space()
+        for d in DEPTHS {
+            let now = d.depth == g.depth
+            let st = v.style(ui.Style { bg: .Some(if now { p.active } else { p.bg }), hover_bg: .Some(if now { p.active } else { p.hover }), radius: ROW_RADIUS, pad: ui.Insets.xy(9.0, 0.0) })
+            v.row(d.key, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, style: st }) { mut v => label(mut v, "t", d.text, 12.0, ui.FACE_MEDIUM, if now { p.text } else { p.muted }) }
+            on_press_named(mut v, s, .Graph(.Depth(d.depth)), d.name, d.keys)
+            v.describe_label(d.name)
+        }
+        map_button(s, p, "fit", "arrow.up.left.and.down.right.and.arrow.up.right.and.down.left", "Fit the graph", .Graph(.Fit), mut v)
+        map_button(s, p, "close", "xmark", "Close", .Dismiss, mut v)
+    }
+}
+
+test "links are cut off at the sides of the window, and the longest are left out if there is too much" {
+    let nodes = [core.graph.Node { note: i, path: "$i", title: "" } for i in 0u32..3]
+    let g = GraphView { graph: core.graph.of_links(move nodes, [(0, 1), (1, 2)], .None, 0, 1), centre: "", depth: 0 }
+    g.cam = Camera { w: 100.0, h: 100.0 }
+    g.graph.hold(0, -50.0, 50.0)
+    g.graph.hold(1, 150.0, 50.0)
+    g.graph.hold(2, 150.0, 90.0)
+    assert g.line(0, 1) is .Some(l) && l.x0 == 0.0 && l.x1 == 100.0 && l.y0 == 50.0 && l.long == 200.0
+    assert g.line(1, 2) is .None
+    // Its box reaches into the window, but the line passes by the corner.
+    g.graph.hold(0, -50.0, 40.0)
+    g.graph.hold(1, 40.0, -50.0)
+    assert g.line(0, 1) is .None
+    let lines = [Line { x0: 0.0, y0: 0.0, x1: 10.0 * n.to_f32(), y1: 0.0, long: 10.0 * n.to_f32() } for n in 1u64..11]
+    assert longest(lines, 1.0e6) == std.f32.INFINITY
+    let most = longest(lines, 1000.0)
+    assert most > 40.0 && most < 80.0
+}

@@ -1,0 +1,497 @@
+/// Mind maps: ```` ```mindmap ```` blocks that draw the notes of some folders as a tree, a time line or a
+/// board. This is the logic of the Obsidian plugin Markdown Mindmap, kept so close that a block gives the
+/// same picture in both; its odd corners (how text wraps, how names are ordered) are kept on purpose.
+///
+/// This file reads the block and the properties of notes. `mindmap_graph.blood` finds the notes and
+/// how they hang together, `mindmap_layout.blood` says where each goes, and `mindmap_edit.blood`
+/// writes a key back into a block. `causalmap.blood` does the first three for causal maps.
+namespace core.mindmap
+
+// ---- YAML
+
+/// What a piece of YAML holds, whatever way it is written.
+@derive(Eq, Show)
+pub enum Value { Null, Bool(bool), Num(f64), Text(str), List(Vec<Value>), Map(Vec<Pair>) }
+
+@derive(Eq, Show)
+pub struct Pair { pub key: str, pub value: Value }
+
+/// `line` counts from 1; 0 if no line is to blame.
+@derive(Eq, Show)
+pub struct Bad { pub why: str, pub line: u64 = 0 }
+
+/// An alias can name a lot of YAML many times over.
+priv const MOST_VALUES: u64 = 50_000
+
+/// Reads YAML 1.2, as Obsidian does: dates stay text, and a key can't be there twice.
+pub fn parse(text: str) -> Value fails { Bad } {
+    let doc = yaml.parse_with(text, yaml.Options { allow_duplicate_keys: false, max_depth: 60 }) catch {
+        yaml.Error { line, msg, .. } => fail Bad { why: msg.clone(), line }
+    }
+    let .Some(root) = doc.root_id() else { return .Null }
+    let left = MOST_VALUES
+    value_of(doc, root, mut left, 0)?
+}
+
+priv fn value_of(doc: yaml.Doc, at: yaml.NodeId, mut left: u64, depth: u64) -> Value fails { Bad } {
+    if left == 0 || depth > 60 { fail Bad { why: "too much to read" } }
+    left -= 1
+    let .Some(id) = doc.resolve(at) else { return .Null }
+    match doc.kind(id) {
+        .Seq => {
+            let out: Vec<Value> = []
+            let k = doc.first_child(id)
+            while k is .Some(c) {
+                out.push(value_of(doc, c, mut left, depth + 1)?)
+                k = doc.next_child(id, c)
+            }
+            .List(move out)
+        }
+        .Map => {
+            let out: Vec<Pair> = []
+            let k = doc.first_child(id)
+            while k is .Some(c) {
+                let key = match value_of(doc, c, mut left, depth + 1)? { .Null => "null", v => v.text() }
+                let .Some(z) = doc.next_child(id, c) else { break }
+                out.push(Pair { key: move key, value: value_of(doc, z, mut left, depth + 1)? })
+                k = doc.next_child(id, z)
+            }
+            .Map(move out)
+        }
+        .Scalar => {
+            if doc.is_null(id) { return .Null }
+            if doc.as_bool(id) is .Some(b) { return .Bool(b) }
+            if doc.as_f64(id) is .Some(n) { return .Num(n) }
+            .Text(std.text.from_utf8_lossy(doc.as_bytes(id)))
+        }
+        _ => .Null
+    }
+}
+
+/// The properties of a note: what is between the `---` lines it starts with. Nothing if they can't be
+/// read, as in Obsidian.
+pub fn fields_of(text: str) -> Value {
+    let end = front_end(text)
+    if end == 0 { return .Map([]) }
+    let from = std.text.find_byte_in(text, 0, end, '\n') + 1
+    let got = try parse(text[std.num.min(from, end)..end].clone())
+    if move got is .Ok(v) && v is .Map(_) { v } else { .Map([]) }
+}
+
+/// Where the closing `---` starts; 0 if there are no properties.
+priv fn front_end(text: str) -> u64 {
+    let at: u64 = 0
+    let first = true
+    while at < text.len() {
+        let nl = std.text.find_byte_in(text, at, text.len(), '\n')
+        let line: view str = text[at..nl]
+        let fence = line.starts_with("---") && line[3..].trim_view().is_empty()
+        if first && !fence { return 0 }
+        if !first && fence { return at }
+        first = false
+        at = nl + 1
+    }
+    0
+}
+
+/// A plain value as text; lists, maps and nothing are empty.
+pub fn Value.text(v: Value) -> str {
+    match v {
+        .Text(t) => t.clone(), .Num(n) => number_text(n), .Bool(b) => if b { "true" } else { "false" }
+        _ => ""
+    }
+}
+
+/// As JavaScript writes numbers: `7`, not `7.0`.
+priv fn number_text(n: f64) -> str {
+    if n == std.f64.trunc(n) && std.f64.max(n, 0.0 - n) < 9.0e15 { return "${n.to_i64()}" }
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, n)
+    out
+}
+
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+/// The value under `key` itself.
+pub fn Value.get(v: Value, key: str) -> Value {
+    if v is .Map(pairs) { for i in 0..pairs.len() { if pairs[i].key == key { return pairs[i].value.clone() } } }
+    .Null
+}
+
+/// The value at `a.b.c`, one step for each name.
+pub fn Value.at(v: Value, path: str) -> Value {
+    if !path.contains(".") { return v.get(path) }
+    let here = v.clone()
+    for name in path.split(".") {
+        here = match here {
+            .List(items) => {
+                let n: Option<u64> = try std.num.parse_u64(name)
+                if n is .Some(i) && i < items.len() { items[i].clone() } else { .Null }
+            }
+            _ => here.get(name)
+        }
+    }
+    here
+}
+
+/// The items of a list, or a value by itself as one; nothing and empty text have none.
+pub fn Value.items(v: Value) -> Vec<Value> {
+    match v {
+        .List(items) => items.clone(), .Null => [], .Text(t) => if t.is_empty() { [] } else { [v.clone()] }
+        _ => [v.clone()]
+    }
+}
+
+/// `[[Note|alias]]`, `[[Note#Heading]]` or `Title` to the name to look up.
+pub fn link_name(v: Value) -> str {
+    let s = v.text().trim().clone()
+    let b: [u8] = s
+    let i: u64 = 0
+    while i + 2 < b.len() {
+        if b[i] == '[' && b[i + 1] == '[' {
+            let to = i + 2
+            while to < b.len() && b[to] != ']' && b[to] != '|' && b[to] != '#' { to += 1 }
+            if to > i + 2 { return s[i + 2..to].trim().clone() }
+        }
+        i += 1
+    }
+    s
+}
+
+/// The field at `path` as one text, its links as names.
+pub fn field_text(fields: Value, path: str) -> str {
+    if path.is_empty() { return "" }
+    std.text.join([link_name(x) for x in fields.at(path).items()], ", ")
+}
+
+/// The same as a list, without what is empty.
+pub fn field_list(fields: Value, path: str) -> Vec<str> {
+    if path.is_empty() { return [] }
+    let out: Vec<str> = []
+    for x in fields.at(path).items() { let t = link_name(x); if !t.is_empty() { out.push(move t) } }
+    out
+}
+
+pub fn number(v: Value) -> Option<f64> {
+    match v {
+        .Num(n) => .Some(n)
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 })
+        .Text(t) => if t.trim().is_empty() { .None } else { { let n: Option<f64> = try std.num.parse_f64(t.trim()); n } }
+        _ => .None
+    }
+}
+
+// ---- The block
+
+@derive(Copy, Eq, Show) pub enum Mode { Map, Gantt, Kanban, Causal }
+@derive(Copy, Eq, Show) pub enum Scale { Week, Month, Quarter, Year }
+
+/// Which fields a card shows. All are names of properties, with dots to go inside one.
+@derive(Eq, Show)
+pub struct CardFields {
+    pub title: str = "", pub sub: str = "", pub progress: str = ""
+    pub meta: Vec<str> = [], pub labels: Vec<str> = []
+    pub bars: Option<Bars> = .None
+}
+
+/// A list counted by kind: the text in brackets at the end of each item, or all of it if `whole`.
+@derive(Eq, Show)
+pub struct Bars { pub field: str, pub whole: bool = false, pub colors: Option<Vec<(str, str)>> = .None }
+
+/// A column. `keep`: what its notes must hold; nothing matches what is missing or empty.
+@derive(Eq, Show)
+pub struct Level { pub id: str, pub label: str, pub from: str, pub color: str, pub card: CardFields, pub keep: Vec<Pair> }
+
+/// `via` is on the notes of `to` and names one of `from`, or the other way round if `reverse`.
+@derive(Eq, Show)
+pub struct Link { pub from: str, pub to: str, pub via: str, pub reverse: bool, pub secondary: bool }
+
+/// Sizes, in points of the map.
+@derive(Copy, Eq, Show)
+pub struct Sizes {
+    pub card_w: f64 = 270.0, pub least_h: f64 = 44.0, pub col_gap: f64 = 150.0, pub row_gap: f64 = 12.0, pub top: f64 = 64.0
+    pub title_lines: u64 = 2, pub sub_lines: u64 = 1
+}
+
+@derive(Eq, Show)
+pub struct Gantt {
+    pub start: str, pub end: str, pub progress: str, pub status: str
+    pub scale: Scale, pub large: bool, pub grouped: bool, pub by_start: bool, pub labels: bool
+}
+
+@derive(Eq, Show)
+pub struct Kanban { pub by: str, pub columns: Vec<str>, pub colors: Vec<(str, str)> }
+
+/// The values picked for a property.
+@derive(Eq, Show)
+pub struct Picked { pub prop: str, pub values: Vec<str> }
+
+/// Filters, closed branches and the kind of picture under a name.
+@derive(Eq, Show)
+pub struct View { pub name: str, pub filters: Vec<Picked> = [], pub closed: Vec<str> = [], pub mode: Option<Mode> = .None
+    /// Keys that this does not know, kept for when the views are written again.
+    pub rest: Vec<Pair> = []
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub title: str
+    /// Points of the page. `width` is a share of the text's: 1.0 is as wide.
+    pub height: f64, pub width: f64
+    pub mode: Mode
+    pub levels: Vec<Level>, pub links: Vec<Link>
+    /// Properties to filter by, and what to call them.
+    pub filter: Vec<str>, pub names: Vec<(str, str)>
+    pub in_context: bool
+    pub sizes: Sizes
+    pub gantt: Option<Gantt>, pub kanban: Option<Kanban>
+    pub all_fields: bool
+    pub views: Vec<View>, pub active: str
+    /// Of a causal map, which is no mind map; see `causalmap.blood`.
+    pub causal: Option<Causal> = .None
+}
+
+pub const HEIGHT: f64 = 900.0
+
+/// flatuicolors.com/palette/defo
+pub const COLORS: [str; 10] = ["#1abc9c", "#3498db", "#9b59b6", "#e67e22", "#e74c3c", "#f1c40f", "#16a085", "#2980b9", "#8e44ad", "#d35400"]
+
+pub fn color_at(i: u64) -> str { COLORS[i % COLORS.len()] }
+
+/// Reads the text of a block. Keys it does not know are left alone, and so is their meaning.
+pub fn read(text: str) -> Config fails { Bad } {
+    let v = parse(text)?
+    let levels: Vec<Level> = []
+    if v.get("levels") is .List(items) {
+        for i in 0..items.len() {
+            let id = items[i].get("id").text()
+            let from = items[i].get("from")
+            if from is .Null { fail Bad { why: "level ${i + 1} needs a `from:` folder" } }
+            let label = items[i].get("label").text()
+            levels.push(Level {
+                label: move label, from: from.text(), color: items[i].get("color").text(), id
+                card: card_fields(items[i].get("card")), keep: if items[i].get("where") is .Map(pairs) { pairs.clone() } else { [] }
+            })
+        }
+    }
+    if levels.is_empty() { fail Bad { why: "config needs a non-empty `levels:` list." } }
+    let links: Vec<Link> = []
+    if v.get("edges") is .List(items) {
+        for e in items { links.push(Link { from: e.get("from").text(), to: e.get("to").text(), via: e.get("via").text(), reverse: is_on(e.get("reverse")), secondary: is_on(e.get("secondary")) }) }
+    }
+    let height = number(v.get("height")) ?? HEIGHT
+    Config {
+        title: v.get("title").text()
+        height: if height > 0.0 { height } else { HEIGHT }, width: share(v.get("width"))
+        mode: mode_of(v.get("view")) ?? .Map
+        levels: move levels, links: move links
+        filter: texts(v.get("filter")), names: text_pairs(v.get("filterLabels"))
+        in_context: is_on(v.get("filterKeepsHierarchy")), sizes: sizes_of(v.get("layout"))
+        gantt: gantt_of(v.get("gantt")), kanban: kanban_of(v.get("kanban"))
+        all_fields: v.get("properties") is .Bool(true)
+        views: views_of(v.get("views")), active: v.get("activeView").text()
+    }
+}
+
+/// Whether JavaScript would call it true.
+priv fn is_on(v: Value) -> bool {
+    match v { .Null => false, .Bool(b) => b, .Num(n) => n != 0.0, .Text(t) => !t.is_empty(), _ => true }
+}
+
+/// Every plain value in it, or the one it is.
+priv fn texts(v: Value) -> Vec<str> { [x.text() for x in v.items()] }
+
+priv fn text_pairs(v: Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if v is .Map(pairs) { for p in pairs { out.push((p.key.clone(), p.value.text())) } }
+    out
+}
+
+/// `80%`, `"80%"` or `80`; anything else is as wide as the text.
+priv fn share(v: Value) -> f64 {
+    let n = match v { .Text(t) => { let whole = t.trim().clone(); number(.Text(std.text.strip_suffix(whole, "%") ?? whole)) }, _ => number(v) }
+    if n is .Some(p) && p > 0.0 && p < 10_000.0 { p / 100.0 } else { 1.0 }
+}
+
+priv fn mode_of(v: Value) -> Option<Mode> {
+    match v.text() { "map" => .Some(.Map), "gantt" => .Some(.Gantt), "kanban" => .Some(.Kanban), _ => .None }
+}
+
+pub fn Mode.name(m: Mode) -> str { match m { .Map => "map", .Gantt => "gantt", .Kanban => "kanban", .Causal => "causal" } }
+
+priv fn card_fields(v: Value) -> CardFields {
+    let bars: Option<Bars> = match v.get("bars") {
+        .Map(pairs) => {
+            let b: Value = .Map(pairs.clone())
+            let field = b.get("field").text()
+            let colors: Option<Vec<(str, str)>> = if b.get("colors") is .Null { .None } else { .Some(text_pairs(b.get("colors"))) }
+            if field.is_empty() { .None } else { .Some(Bars { field, whole: b.get("category").text() == "value", colors }) }
+        }
+        f => { let field = f.text(); if field.is_empty() { .None } else { .Some(Bars { field }) } }
+    }
+    CardFields {
+        title: v.get("title").text(), sub: v.get("sub").text(), progress: v.get("progress").text()
+        meta: texts(v.get("meta")), labels: texts(v.get("labels")), bars: move bars
+    }
+}
+
+priv fn sizes_of(v: Value) -> Sizes {
+    let d = Sizes {}
+    Sizes {
+        card_w: number(v.get("cardWidth")) ?? d.card_w, least_h: number(v.get("cardHeight")) ?? d.least_h
+        col_gap: number(v.get("columnGap")) ?? d.col_gap, row_gap: number(v.get("rowGap")) ?? d.row_gap, top: number(v.get("top")) ?? d.top
+        title_lines: some_lines(number(v.get("titleLines")) ?? 2.0), sub_lines: some_lines(number(v.get("subLines")) ?? 1.0)
+    }
+}
+
+priv fn some_lines(n: f64) -> u64 { std.f64.clamp(n, 0.0, 100.0).to_u64() }
+
+priv fn gantt_of(v: Value) -> Option<Gantt> {
+    if !(v is .Map(_)) { return .None }
+    let status = v.get("status").text()
+    .Some(Gantt {
+        start: v.get("start").text(), end: v.get("end").text(), progress: v.get("progress").text(), status: if status.is_empty() { "status" } else { status }
+        scale: match v.get("scale").text() { "week" => .Week, "quarter" => .Quarter, "year" => .Year, _ => .Month }
+        large: v.get("density").text() == "comfortable"
+        grouped: v.get("groupRows") != .Bool(false), by_start: v.get("sortByStart") != .Bool(false), labels: v.get("showLabels") != .Bool(false)
+    })
+}
+
+priv fn kanban_of(v: Value) -> Option<Kanban> {
+    if !(v is .Map(_)) { return .None }
+    .Some(Kanban { by: v.get("groupBy").text(), columns: texts(v.get("columns")), colors: text_pairs(v.get("colors")) })
+}
+
+// ---- Saved views
+
+priv fn views_of(v: Value) -> Vec<View> {
+    let out: Vec<View> = []
+    if v is .List(items) {
+        for x in items {
+            let filters: Vec<Picked> = []
+            if x.get("filters") is .Map(pairs) { for p in pairs { filters.push(Picked { prop: p.key.clone(), values: texts(p.value) }) } }
+            let rest: Vec<Pair> = []
+            if x is .Map(pairs) { for p in pairs { if p.key != "name" && p.key != "filters" && p.key != "view" && p.key != "collapsed" { rest.push(p.clone()) } } }
+            out.push(View { name: x.get("name").text(), filters: move filters, closed: texts(x.get("collapsed")), mode: mode_of(x.get("view")), rest: move rest })
+        }
+    }
+    out
+}
+
+/// Puts `view` in the place of the one with its name, else at the end.
+pub fn put_view(views: Vec<View>, view: View) -> Vec<View> {
+    let out: Vec<View> = []
+    let done = false
+    for v in views { if v.name == view.name { out.push(view.clone()); done = true } else { out.push(v.clone()) } }
+    if !done { out.push(view.clone()) }
+    out
+}
+
+/// Whether a view other than `except` has this name.
+pub fn is_taken(views: Vec<View>, name: str, except: str) -> bool {
+    for v in views { if v.name == name && v.name != except { return true } }
+    false
+}
+
+/// The view to start with, if the block names one that is there.
+pub fn Config.first_view(c: Config) -> Option<View> {
+    if c.active.is_empty() { return .None }
+    for v in c.views { if v.name == c.active { return .Some(v.clone()) } }
+    .None
+}
+
+// ---- Text
+
+/// The bytes at `i` that JavaScript's `\s` stands for; 0 if none.
+priv fn blank_at(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c == ' ' || (c >= 9 && c <= 13) { return 1 }
+    if c == 0xC2 && i + 1 < b.len() && b[i + 1] == 0xA0 { return 2 }
+    if c == 0xE2 && i + 2 < b.len() && b[i + 1] == 0x80 && (b[i + 2] <= 0x8A || b[i + 2] == 0xA8 || b[i + 2] == 0xA9 || b[i + 2] == 0xAF) { return 3 }
+    0
+}
+
+priv fn split_blanks(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let n = blank_at(b, i)
+        if n == 0 { i += 1; continue }
+        out.push(text[from..i].clone())
+        while i < b.len() && blank_at(b, i) > 0 { i += blank_at(b, i) }
+        from = i
+    }
+    out.push(text[from..].clone())
+    out
+}
+
+/// How long JavaScript says `text` is: in UTF-16.
+pub fn units(text: str) -> u64 {
+    let n: u64 = 0
+    let b: [u8] = text
+    for i in 0..b.len() { if (b[i] & 0xC0) != 0x80 { n += if b[i] >= 0xF0 { 2 } else { 1 } } }
+    n
+}
+
+/// Breaks `text` into lines for a card, going by the number of letters. A first word too long for a line leaves
+/// an empty one above itself.
+pub fn wrap(text: str, width: f64, size: f64, most: u64) -> Vec<str> {
+    let fits = std.f64.max(8.0, std.f64.floor(width / (size * 0.55))).to_u64()
+    let out: Vec<str> = []
+    let line = ""
+    for w in split_blanks(text) {
+        let gap: u64 = if line.is_empty() || w.is_empty() { 0 } else { 1 }
+        if units(line) + gap + units(w) > fits {
+            out.push(std.mem.replace(mut line, w.clone()))
+        } else {
+            if gap == 1 { line.push(" ") }
+            line.push(w)
+        }
+    }
+    if !line.is_empty() { out.push(move line) }
+    out.truncate(most)
+    out
+}
+
+/// Whether lines from `wrap` leave out some of `text`.
+pub fn is_clipped(text: str, lines: Vec<str>) -> bool {
+    units(std.text.join(lines, " ")) < units(std.text.join([w.clone() for w in split_blanks(text) if !w.is_empty()], " "))
+}
+
+/// Where punctuation comes in the order of names, before digits and letters.
+priv const MARKS: str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+
+/// Orders names nearly as `localeCompare` does: punctuation, digits, letters whatever their case or
+/// accents; then accents, then small letters first.
+pub struct Order { priv main: Vec<u32>, priv low: str, priv text: str }
+
+pub fn order_of(text: str) -> Order {
+    let main: Vec<u32> = []
+    let plain = core.vault.bare(text)
+    for ch in plain.chars() {
+        let u: u32 = ch
+        let at = if u < 128 { std.bytes.find_byte(MARKS, 0, MARKS.len(), u.to_u8()) } else { MARKS.len() }
+        main.push(if at < MARKS.len() { at.to_u32() + 1 } else { u + 100 })
+    }
+    Order { main: move main, low: std.text.lower(text), text: text.clone() }
+}
+
+impl std.Eq for Order { fn eq(a: Self, b: Self) -> bool { a.text == b.text } }
+
+impl std.Ord for Order {
+    fn unordered(v: Self) -> bool { false }
+    fn cmp(a: Self, b: Self) -> Ordering {
+        for i in 0..std.num.min(a.main.len(), b.main.len()) {
+            if a.main[i] != b.main[i] { return if a.main[i] < b.main[i] { .Less } else { .Greater } }
+        }
+        if a.main.len() != b.main.len() { return if a.main.len() < b.main.len() { .Less } else { .Greater } }
+        let low = std.text.cmp(a.low, b.low)
+        if low != .Equal { return low }
+        // Capitals come before small letters in UTF-8, and after them here.
+        std.text.cmp(b.text, a.text)
+    }
+}
+
+pub fn sort_names(mut names: Vec<str>) { names.sort_by_key { n => order_of(n) } }

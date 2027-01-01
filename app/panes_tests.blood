@@ -1,0 +1,171 @@
+namespace app
+
+// ---- Panes
+
+test "panes split in columns and rows, each with its own tabs" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.key(.Char { ch: '\\' }, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.cols.len() == 2 && r.a.s.panel is .Files && !r.a.s.has_doc()
+        r.type("two")
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.docs[r.a.s.cur].path == "Two.md"
+        r.key(.Char { ch: '-' }, ui.Mods { cmd: true, opt: true })
+        r.type("acao")
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.cols[1].panes.len() == 2 && r.a.s.docs[r.a.s.cur].path == "Pasta/Ação.md"
+        r.type("x")
+        assert r.text().starts_with("x")
+        let low = r.page()
+        let at = r.a.s.pane_box(r.a.s.focus)
+        assert low.x == at.x + SIDEBAR_W && low.y == at.y + TOPBAR_H && low.w == at.w
+        // Typing goes to the pane that was clicked, and the others keep their note.
+        r.key(.Left, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.docs[r.a.s.cur].path == "Two.md"
+        r.click(low.x + 60.0, low.y + 60.0)
+        assert r.a.s.docs[r.a.s.cur].path == "Pasta/Ação.md"
+        r.type("y")
+        assert r.text().contains("y")
+        r.key(.Right, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.docs[r.a.s.cur].path == "One.md"
+        r.type("z")
+        assert r.text().starts_with("# zOne")
+        // A wheel scrolls what is under it without moving the keyboard there.
+        r.send(.Wheel { x: low.x + 60.0, y: low.y + 60.0, dy: 5.0 })
+        assert r.a.s.docs[r.a.s.cur].path == "One.md"
+        // Opening a note that is open elsewhere goes there.
+        r.a.s.open_note("Two.md", .None)
+        assert r.a.s.docs.len() == 3 && r.a.s.focus == r.a.s.cols[1].panes[0].id
+        let saved = r.a.s.session()
+        assert saved.tabs.len() == 3 && saved.tabs[saved.cur].path == "Two.md"
+        // Closing the last tab of a pane closes the pane.
+        r.cmd('w')
+        assert r.a.s.cols.len() == 2 && r.a.s.cols[1].panes.len() == 1 && r.a.s.has_doc()
+        r.frames(60)
+        r.cmd('w')
+        r.cmd('w')
+        assert r.a.s.docs.is_empty() && r.a.s.pane_ids().len() == 1
+        r.a.s.restore(saved)
+        r.frames(2)
+        assert r.a.s.cols.len() == 2 && r.a.s.cols[1].panes.len() == 2 && r.a.s.docs[r.a.s.cur].path == "Two.md"
+        for pane in r.a.s.pane_ids() { assert r.a.s.tabs(pane).len() == 1 && r.a.s.front(pane) is .Some(_) }
+        r.sh.close()
+    }
+}
+
+test "a tab moves to the next pane, and empty panes close" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.key(.Char { ch: 'm' }, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.cols.len() == 2 && r.a.s.docs[r.a.s.cur].path == "Two.md"
+        assert r.a.s.tabs(r.a.s.cols[0].panes[0].id).len() == 1 && r.a.s.focus == r.a.s.cols[1].panes[0].id
+        r.type("q")
+        assert r.text().starts_with("q")
+        r.key(.Char { ch: 'm' }, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.cols.len() == 1 && r.a.s.tabs(r.a.s.focus).len() == 2
+        r.key(.Char { ch: '\\' }, ui.Mods { cmd: true, opt: true })
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.cols.len() == 2 && !r.a.s.has_doc()
+        r.cmd('w')
+        assert r.a.s.cols.len() == 1 && r.a.s.docs[r.a.s.cur].path == "Two.md"
+        // Panes stop where they would be too narrow.
+        for _ in 0..9u64 { let _ = r.a.s.split(false) }
+        assert r.a.s.pane_box(r.a.s.focus).w >= 260.0
+        r.sh.close()
+    }
+}
+
+test "double-clicking an empty title bar zooms the window, a tab does not" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.click(900.0, 20.0)
+        assert !r.a.s.want_zoom
+        r.click(900.0, 20.0)
+        assert r.a.s.want_zoom
+        r.a.s.want_zoom = false
+        r.frames(60)
+        r.click(SIDEBAR_W + 30.0, 20.0)
+        r.click(SIDEBAR_W + 30.0, 20.0)
+        assert !r.a.s.want_zoom
+        r.frames(60)
+        // Beside the name of the workspace.
+        r.click(SIDEBAR_W - 6.0, 16.0)
+        r.click(SIDEBAR_W - 6.0, 16.0)
+        assert r.a.s.want_zoom
+        r.sh.close()
+    }
+}
+
+test "quick open finds folders, and a slash asks for them" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        std.sys.Fs.make_dir_all("${r.dir}/Projects/Old")?
+        for p in ["Projects/Garden plan", "Projects/Old/Shed", "Gardening", "Other/x"] {
+            if p == "Other/x" { std.sys.Fs.make_dir_all("${r.dir}/Other")? }
+            std.sys.write_text("${r.dir}/$p.md", "")?
+        }
+        r.a.s.disk_changed()
+        r.cmd('o')
+        let cases: Vec<(str, str, u64)> = [
+            ("proj/gar", "Garden plan", 1), ("projects/", "", 2), ("PROJ/old/", "Shed", 1), ("/gard", "", 2)
+            ("pasta", "Ação", 1), ("garden", "", 2), ("past/acao", "Ação", 1)
+        ]
+        for c in cases {
+            r.a.s.query = c.0.clone()
+            r.a.s.fill_items()
+            // The folder itself can now precede its descendant notes.
+            let notes = [it.label.clone() for it in r.a.s.items if it.to is .Note(_)]
+            assert notes.len() == c.2
+            if !c.1.is_empty() { assert notes[0] == c.1 }
+            if c.0 == "pasta" || c.0.ends_with("/") { assert r.a.s.items[0].to is .SearchIn }
+        }
+        r.sh.close()
+    }
+}
+
+test "the theme follows the system until someone picks one, and can go back" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let switch = ui.Mods { cmd: true, shift: true }
+        // As the main loop does when macOS changes.
+        for dark in [false, true] {
+            r.a.s.system_dark = dark
+            assert r.a.s.is_dark() == dark && r.a.s.session().look == .System
+        }
+        r.key(.Char { ch: 'l' }, switch)
+        assert !r.a.s.is_dark()
+        // Picking the theme the system already has is a choice too.
+        r.key(.Char { ch: 'l' }, switch)
+        assert r.a.s.is_dark() && r.a.s.session().look == .Dark
+        r.a.s.system_dark = false
+        r.frames(2)
+        assert r.a.s.is_dark()
+        r.key(.Char { ch: 'l' }, ui.Mods { cmd: true, opt: true })
+        assert !r.a.s.is_dark() && r.a.s.session().look == .System
+        // The same from the palette.
+        r.key(.Char { ch: 'l' }, switch)
+        assert r.a.s.is_dark()
+        r.cmd('p')
+        r.type("follow system")
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.panel is .None && r.a.s.look == .System && !r.a.s.is_dark()
+        r.sh.close()
+    }
+}

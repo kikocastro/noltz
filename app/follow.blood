@@ -1,0 +1,52 @@
+namespace app
+
+pub fn State.link_at(s: State, p: core.buffer.Pos) -> Option<str> {
+    let line = s.docs[s.cur].buf.line(p.line)
+    let out: Vec<core.md.Span> = []
+    core.md.spans(line, s.docs[s.cur].layout.lines[p.line].kind.content, mut out)
+    for k in 0..out.len() {
+        let sp = out[k]
+        if sp.target_end > sp.target_start && p.col >= sp.start.to_u64() && p.col < sp.end.to_u64() {
+            return .Some(line[sp.target_start.to_u64()..sp.target_end.to_u64()].clone())
+        }
+    }
+    .None
+}
+
+pub fn State.follow(mut s: State, target: str) needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    if core.vault.is_picture(target) && !target.contains("://") {
+        let .Some(path) = s.vault.picture(target, s.docs[s.cur].path) else { return s.say("Could not find $target", true) }
+        if (try ui.desktop.reveal_file(s.vault.disk_path(path))).is_err() { s.say("Could not show $path", true) }
+        return
+    }
+    if target.starts_with("http://") || target.starts_with("https://") || target.starts_with("mailto:") {
+        if (try ui.desktop.open_url(target)).ok() is .None { s.say("Could not open that link", true) }
+        return
+    }
+    let from = s.docs[s.cur].path.clone()
+    if s.vault.resolve(target, from) is .Some(id) {
+        let path = s.vault.notes[id.to_u64()].path.clone()
+        // Open first. A tab with unsaved edits takes precedence over the disk index.
+        s.visit(path, .None)
+        if !s.has_doc() || s.docs[s.cur].path != path { return }
+        match core.sections.place(target) {
+            .Whole => {}
+            .Heading(h) => {
+                if core.sections.find(s.docs[s.cur].buf.text(), h) is .Some(p) { s.jump(p.line) }
+                else { s.say("Could not find heading “$h” in $path", true) }
+            }
+            .Block => s.say("Block links are not supported yet", true)
+        }
+        return
+    }
+    let b: [u8] = target
+    let cut = std.bytes.find_byte2(b, 0, b.len(), '|', '#')
+    let name = target[..cut].trim().clone()
+    if name.is_empty() { return }
+    if s.vault.read_only || s.reading() || name.contains("://") { return s.say("Could not find $name", true) }
+    // A missing destination may be a typo, an external link or an unpublished draft.
+    // Reuse the normal creation prompt so the path is visible before a write.
+    s.show_panel(.NewNote)
+    s.query = name
+    s.fill_items()
+}

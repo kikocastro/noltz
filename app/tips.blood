@@ -1,0 +1,87 @@
+/// The name and shortcut of a button, shown once the mouse rests on it.
+namespace app
+
+/// `at` is the button, in the window.
+pub struct Tip { pub name: str, pub keys: str, pub at: ui.Rect, pub cursor: ui.PointerCursor = .Default, pub since_ns: u64 = 0, pub shown: bool = false }
+
+pub enum TipMsg { On(Tip), Off }
+
+priv const WAIT_NS: u64 = 500_000_000
+/// After one was read, the next shows at once.
+priv const WARM_NS: u64 = 400_000_000
+priv const TIP_W: f32 = 320.0
+
+pub fn State.tip_msg(mut s: State, move m: TipMsg) {
+    match move m {
+        .On(t) => { t.since_ns = s.now_ns; t.shown = s.now_ns < s.tips_warm; s.tip = .Some(move t) }
+        .Off => s.drop_tip()
+    }
+}
+
+pub fn State.drop_tip(mut s: State) {
+    if s.tip.clone() is .Some(t) && t.shown { s.tips_warm = s.now_ns + WARM_NS }
+    s.tip = .None
+}
+
+/// Whether the tip stays after `m`. Keys, clicks and scrolling take it away. The page hears of the mouse also over
+/// a button on it.
+pub fn Msg.keeps_tip(m: Msg) -> bool { m is .Tick | .Tip(_) | .Grab(.Move { .. }) | .Drag { .. } }
+
+pub fn State.settle_tip(mut s: State) {
+    let .Some(t) = s.tip.clone() else { return }
+    if s.carry is .Some(_) { s.tip = .None; return }
+    if s.panel != .None && !s.panel.is_whole() || s.context is .Some(_) { s.tip = .None; return }
+    if !t.shown && s.now_ns >= t.since_ns + WAIT_NS { t.shown = true; s.tip = .Some(move t) }
+}
+
+pub fn State.has_tip(s: State, name: str, keys: str) -> bool { s.tip is .Some(t) && t.name == name && t.keys == keys }
+
+/// For the handler of a button: what the mouse over it means. It stops there, so that what is around the
+/// button does not answer too. `mine`: its name is the one of `State.tip`.
+pub fn tip_input(mine: bool, name: str, keys: str, e: ui.InputEvent, cursor: ui.PointerCursor = .Default) -> ui.Reply<Msg> {
+    match e.kind {
+        .Move => if mine { .Take } else { .Send(.Tip(.On(Tip { name: name.clone(), keys: keys.clone(), at: e.rect, cursor }))) }
+        .Leave => if mine { .Send(.Tip(.Off)) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+pub fn tip_mask() -> ui.InputMask { ui.InputMask.of(.Move).with(.Leave) }
+
+/// Names the button that was just closed, if it has no other handler than a click.
+pub fn tip(mut v: ui.View<Msg>, s: State, name: str, keys: str) {
+    let mine = s.has_tip(name, keys)
+    v.on_input_masked(tip_mask()) { move e => tip_input(mine, name, keys, e) }
+}
+
+pub fn tip_cmd(mut v: ui.View<Msg>, s: State, c: Cmd) { tip(mut v, s, c.name(), c.keys()) }
+
+/// `on_press` with a name.
+pub fn on_press_named(mut v: ui.View<Msg>, s: State, msg: Msg, name: str, keys: str) {
+    let mine = s.has_tip(name, keys)
+    v.on_input_masked(tip_mask().with(.Down)) { move e =>
+        if e.kind is .Down { button, .. } { if button is .Left { .Send(msg.clone()) } else { .Take } } else { tip_input(mine, name, keys, e) }
+    }
+}
+
+pub fn draw_name(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(t) = s.tip else { return }
+    if !t.shown { return }
+    let below = t.at.y + t.at.h + 34.0 < s.win_h
+    let mid = t.at.x + t.at.w / 2.0
+    let left = std.num.clamp(mid - TIP_W / 2.0, 6.0, std.num.max(6.0, s.win_w - TIP_W - 6.0))
+    // Against the edge of the window when there is no room to centre it.
+    let side: ui.Align = if left > mid - TIP_W / 2.0 { .Start } else if left < mid - TIP_W / 2.0 { .End } else { .Center }
+    let hold = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left, top: if below { t.at.y + t.at.h + 6.0 } else { std.num.max(4.0, t.at.y - 30.0) }, right: 0.0, bottom: 0.0, specified: true } })
+    v.col("tip", ui.Box { w: .Fixed { pt: left + TIP_W }, h: .Hug, align: side, style: hold }) { mut v =>
+        let card = v.style(ui.Style {
+            bg: .Some(p.raised), radius: ROW_RADIUS, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(8.0, 4.0)
+            shadow_blur: 12.0, shadow_dy: 3.0, shadow_alpha: 0.24, fade_enter: true
+        })
+        v.row("card", ui.Box { w: .Hug, h: .Hug, max_w: TIP_W, gap: 8.0, align: .Center, style: card }) { mut v =>
+            label(mut v, "t", t.name, 11.5, ui.FACE_MEDIUM, p.text)
+            if !t.keys.is_empty() { label(mut v, "k", t.keys, 11.5, ui.FACE_REGULAR, p.faint) }
+        }
+        v.decorative()
+    }
+}

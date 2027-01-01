@@ -1,0 +1,22 @@
+namespace core.review_git
+
+priv const A: str = "0123456789012345678901234567890123456789"
+priv const B: str = "9876543210987654321098765432109876543210"
+
+test "review plumbing preserves literal paths and separates raw renames from revision headers" {
+    let raw = ":100644 100755 $A $B R077\0old\t plan.md\0-:\n新.md\0"
+    let assert .Some(ds) = deltas("$B\0$A\0Rene\02026-12-31\0A note\0\n$raw", true)
+    assert ds.len() == 1 && ds[0].path == "-:\n新.md" && ds[0].old == "old\t plan.md"
+    assert ds[0].rev.parent == A && ds[0].rev.subject == "A note" && ds[0].mode == "100644 → 100755"
+    assert oid(A) && !oid("42") && nonzero("00000") == "" && nonzero(B) == B
+    assert safe_path(":literal") && !safe_path("../x") && !safe_path("Notes/.GiT/config")
+    assert deltas(":100644 100644 $A $B R100\0x\0", false).is_none()
+    assert deltas(":100644 100644 $A $B M\0..\0", false).is_none()
+}
+
+test "review index parsing rejects unknown debug framing" {
+    let entry = "100644 $A 0\tNote\n.md\0  ctime: 1:0\n  mtime: 1:0\n  dev: 1\tino: 1\n  uid: 1\tgid: 1\n  size: 2\tflags: 40004000\n"
+    let assert .Some(rows) = entries("$entry$entry")
+    assert rows.len() == 2 && rows[0].path == "Note\n.md" && rows[1].skipped
+    assert entries("${entry}100644 $A 0\tmalformed\0").is_none()
+}

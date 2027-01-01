@@ -1,0 +1,277 @@
+/// A full-window temporary reader. It reuses page typography but has no editing widgets or caret.
+namespace app
+
+priv const DRAFT_ROW: f32 = 56.0
+priv const DRAFT_BAR: f32 = 54.0
+priv const DRAFT_META: f32 = 38.0
+
+fn State.draft_count(s: State) -> u64 { std.num.max(1, (std.num.max(0.0, s.win_h - 218.0) / DRAFT_ROW).to_u64()) }
+
+fn State.scroll_draft(mut s: State, dy: f32) {
+    if std.mem.replace(mut s.drafts.page, .None) is .Some(page) {
+        page.scroll = std.num.max(0.0, page.scroll + dy)
+        s.drafts.page = .Some(move page)
+        return
+    }
+    let count = s.draft_count()
+    let max = s.drafts.matched.len() - std.num.min(s.drafts.matched.len(), count)
+    let by = std.num.clamp(s.drafts.first.to_f32() * DRAFT_ROW + s.drafts.wheel + dy, 0.0, max.to_f32() * DRAFT_ROW)
+    s.drafts.first = (by / DRAFT_ROW).to_u64()
+    s.drafts.wheel = by - s.drafts.first.to_f32() * DRAFT_ROW
+    s.drafts.selected = std.num.clamp(s.drafts.selected, s.drafts.first, s.drafts.first + count - 1)
+}
+
+fn State.draft_target(mut s: State, x: f32, y: f32) -> Option<str> needs { ui.WindowHost } {
+    let .Some(page) = s.drafts.page else { return .None }
+    if page.compare || page.missing { return .None }
+    let at = y + page.scroll - PAGE_TOP
+    let n = page.layout.line_at(at)
+    if n >= page.layout.lines.len() || at < page.layout.tops[n] || at >= page.layout.tops[n+1] { return .None }
+    let line = page.buf.line(n)
+    let col = page.layout.hit(line, n, x - (s.win_w - page.layout.width) / 2.0 - page.layout.lines[n].inset, at - page.layout.tops[n], mut s.ruler)
+    let spans: Vec<core.md.Span> = []
+    core.md.spans(line, page.layout.lines[n].kind.content, mut spans)
+    for sp in spans {
+        if sp.target_end > sp.target_start && col >= sp.start.to_u64() && col < sp.end.to_u64() {
+            return .Some(line[sp.target_start.to_u64()..sp.target_end.to_u64()].clone())
+        }
+    }
+    .None
+}
+
+fn State.settle_draft(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+    if !(s.panel is .Worktrees) { s.drafts.page = .None; return }
+    let .Some(page) = std.mem.replace(mut s.drafts.page, .None) else { s.scroll_draft(0.0); return }
+    if page.missing { s.drafts.page = .Some(move page); return }
+    if s.now_ns >= page.check_at {
+        page.check_at = s.now_ns + 1_000_000_000
+        if !page.file.valid() || (page.home_exists && !page.file.same_home()) || !(std.sys.Fs.exists(page.file.full()) ?? false) { return s.read_draft(page.file, false) }
+    }
+    let lay = std.mem.replace(mut page.layout, Layout {})
+    let width = std.num.max(200.0, std.num.min(s.win_w - 96.0, if page.compare { 920.0 } else { 760.0 }))
+    let height = s.win_h - DRAFT_BAR - DRAFT_META
+    let resized = lay.resize(width, s.zoom)
+    if lay.set_font(s.font) || resized { lay.restack() }
+    lay.show_markdown(page.compare)
+    lay.show_source(0, if page.compare { lay.lines.len() } else { 0 })
+    lay.recolour(s.is_dark())
+    lay.rest(true)
+    if !page.compare {
+        let name = std.path.file_name(page.file.path) ?? page.file.path.clone()
+        lay.set_title(std.text.strip_suffix(name, ".md") ?? name.clone(), mut s.ruler)
+    }
+    for _ in 0..4 {
+        if page.aim is .Some(i) && i < lay.lines.len() { page.scroll = std.num.max(0.0, lay.tops[i] - 18.0) }
+        let top = page.scroll - PAGE_TOP
+        let (shift, _, _) = lay.place(page.buf, mut s.ruler, top, top + height + 80.0)
+        page.scroll += shift
+        if lay.unknown.is_empty() || page.compare { break }
+        for (n, target) in std.mem.replace(mut lay.unknown, []) {
+            let found: Option<Found> = .None
+            for path in core.vault.preview_links(target, page.file.path) {
+                if !core.vault.is_picture(path) { continue }
+                found = s.pics.open(page.file.root, path)
+                if found.is_some() { break }
+            }
+            lay.know_picture(n, target, found)
+        }
+    }
+    page.aim = .None
+    page.scroll = std.num.clamp(page.scroll, 0.0, std.num.max(0.0, lay.height() + 2.0 * PAGE_TOP - height))
+    let start = page.scroll - PAGE_TOP
+    page.scroll += lay.settle(page.buf, mut s.ruler, start, start + height + 80.0)
+    let end = std.num.min(lay.lines.len(), lay.line_at(start + height) + 1)
+    for n in lay.line_at(std.num.max(0.0, start))..end { for pic in lay.lines[n].pics { s.pics.want(pic.id, pic.w) } }
+    page.layout = move lay
+    s.drafts.page = .Some(move page)
+}
+
+priv fn worktree_input(e: ui.InputEvent) -> ui.Reply<Msg> {
+    let act: DraftMsg = match e.kind {
+        .Wheel { dy, .. } => .Scroll(dy)
+        .Key { key, .. } => {
+            if e.mods.cmd || e.mods.ctrl || e.mods.opt { return .Pass }
+            match key {
+                .Up => .By(-1), .Down => .By(1), .PageUp => .By(-9), .PageDown => .By(9)
+                .Escape | .Left => .Back, .Enter | .Right => .Accept, .Backspace => .Erase
+                _ => return .Take
+            }
+        }
+        .Text { text } => .Type(text.clone())
+        .Composing { .. } => return .Take
+        _ => return .Pass
+    }
+    .Send(.Draft(move act))
+}
+
+pub fn draw_worktrees(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.bg), fade_enter: true, fade_exit: true, clip_children: true })
+    v.col("viewer", ui.Box { h: .Fill, style: shade }) { mut v =>
+        capture_key(mut v)
+        v.key(.Escape, ui.Mods {}, .Draft(.Back))
+        let cmd = ui.Mods { cmd: true }
+        v.key(.Char { ch: 'w' }, cmd, .Draft(.Close))
+        v.key(.Char { ch: '[' }, cmd, .Draft(.Back))
+        v.key(.Char { ch: 'r' }, cmd, .Draft(.Refresh))
+        v.key(.Char { ch: 'v' }, cmd, .Draft(.PastePath))
+        if s.drafts.page is .Some(open) && open.home_exists { v.key(.Char { ch: 'd' }, cmd, .Draft(.Compare)) }
+        for c in [Cmd.Worktrees, .QuickOpen, .Palette, .ToggleTheme] { let b = parse_keys(c.keys()); v.key(b.key(), b.mods, .Run(c)) }
+        let pad = v.style(ui.Style { pad: ui.Insets { left: 90.0, top: 0.0, right: 16.0, bottom: 0.0, specified: true } })
+        v.row("bar", ui.Box { h: .Fixed { pt: DRAFT_BAR }, gap: 8.0, align: .Center, style: pad }) { mut v =>
+            if s.drafts.page is .Some(page) {
+                map_button(s, p, "back", "chevron.left", "Back", .Draft(.Back), mut v)
+                v.system_symbol("branch", "arrow.triangle.branch", 16.0, 13.0, 2, .Color { color: p.accent })
+                fitted(mut v, "name", page.file.branch, .Fill, 13.0, ui.FACE_SEMIBOLD, p.accent)
+                if page.home_exists {
+                    if !page.missing {
+                        let name = if page.compare { "Read draft" } else if s.win_w < 760.0 { "Compare" } else { "Compare with ${clip(page.file.home_branch, 18)}" }
+                        button(p, "diff", name, .Draft(.Compare), mut v)
+                    }
+                    button(p, "main", if s.win_w < 760.0 { "Home" } else { "Open ${clip(page.file.home_branch, 18)}" }, .Draft(.Main), mut v)
+                }
+                if s.win_w >= 700.0 { button(p, "review", "Changes", .Changes(.Start(ReviewQuery { root: page.file.root.clone(), path: page.file.full() })), mut v) }
+                map_button(s, p, "copy", "doc.on.doc", "Copy exact path", .Draft(.CopyPath), mut v)
+            } else {
+                v.system_symbol("branch", "arrow.triangle.branch", 18.0, 15.0, 2, .Color { color: p.accent })
+                label(mut v, "title", "Worktrees", 14.0, ui.FACE_SEMIBOLD, p.text)
+                v.space()
+                if s.drafts.list.choices.len() > 1 && !s.drafts.picking_repo { button(p, "repos", "Projects", .Draft(.Projects), mut v) }
+                if s.win_w >= 640.0 { button(p, "changes", "Review all", .Changes(.Start(ReviewQuery { root: if s.drafts.list.repo.is_empty() { s.vault.folder() } else { s.drafts.list.repo.clone() }, scope: "worktrees" })), mut v) }
+                button(p, "path", "Open copied path", .Draft(.PastePath), mut v)
+            }
+            map_button(s, p, "refresh", "arrow.clockwise", "Refresh", .Draft(.Refresh), mut v)
+            map_button(s, p, "close", "xmark", "Close", .Draft(.Close), mut v)
+        }
+        if s.drafts.page is .Some(page) { draft_reader(s, p, page, mut v) }
+        else { changes_list(s, p, s.drafts, mut v) }
+    }
+    v.describe_label("Worktrees and changed files")
+    v.on_input { move e => worktree_input(e) }
+}
+
+priv fn changes_list(s: State, p: Palette, d: Drafts, mut v: ui.View<Msg>) {
+    let width = std.num.max(320.0, std.num.min(880.0, s.win_w - 56.0))
+    let name = std.path.file_name(d.list.repo) ?? ""
+    v.col("list", ui.Box { h: .Fill, align: .Center }) { mut v =>
+        v.spacer("air", .Fill, .Fixed { pt: 18.0 })
+        v.row("heading", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 40.0 }, align: .Center, gap: 12.0 }) { mut v =>
+            fitted(mut v, "project", if d.picking_repo { "Choose a project" } else if name.is_empty() { "Changes" } else { name.clone() }, .Fill, 20.0, ui.FACE_SEMIBOLD, p.text)
+            if !d.picking_repo && !d.busy { label(mut v, "count", "${count(d.list.branches.len(), "checkout")}   ·   ${count(d.list.rows.len(), "change")}", 12.5, ui.FACE_MEDIUM, p.muted) }
+        }
+        let search = v.style(ui.Style { bg: .Some(p.raised), radius: 10.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(14.0, 4.0) })
+        v.row("find", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 42.0 }, align: .Center, gap: 10.0, style: search }) { mut v =>
+            v.system_symbol("glass", "magnifyingglass", 16.0, 13.0, 2, .Color { color: p.muted })
+            let hint = if d.picking_repo { "Type to filter projects" } else { "Type to filter by path or branch" }
+            fitted(mut v, "filter", if d.filter.is_empty() { hint } else { d.filter.clone() }, .Fill, 14.0, ui.FACE_REGULAR, if d.filter.is_empty() { p.muted } else { p.text })
+            if !d.filter.is_empty() { label(mut v, "found", "${d.matched.len()}", 12.0, ui.FACE_MEDIUM, p.accent) }
+        }
+        v.spacer("under", .Fill, .Fixed { pt: 14.0 })
+        let n = d.matched.len()
+        if n == 0 {
+            let message = if d.busy { "Reading local changes…" } else if !d.filter.is_empty() { "No matches" } else if d.picking_repo { "No projects with Git here" } else { "No changes in these checkouts" }
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                v.system_symbol("icon", if d.busy { "clock" } else { "doc.text.magnifyingglass" }, 36.0, 29.0, 1, .Color { color: p.accent })
+                label(mut v, "message", message, 17.0, ui.FACE_MEDIUM, p.text)
+                if !d.busy { label(mut v, "tip", "Paste an absolute Markdown path with ⌘V to preview it.", 13.0, ui.FACE_REGULAR, p.muted) }
+            }
+        } else {
+            for k in d.first..std.num.min(n, d.first + s.draft_count()) {
+                let i = d.matched[k]
+                let active = k == d.selected
+                let style = v.style(ui.Style { bg: .Some(if active { p.bg.over_srgb(p.accent, 0.15) } else { p.bg }), hover_bg: .Some(if active { p.bg.over_srgb(p.accent, 0.15) } else { p.hover }), radius: 10.0, pad: ui.Insets.xy(14.0, 0.0) })
+                v.row_at("change", k, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: DRAFT_ROW }, gap: 12.0, align: .Center, style }) { mut v =>
+                    if d.picking_repo {
+                        v.system_symbol("project", "folder", 22.0, 15.0, 1, .Color { color: p.accent })
+                        let rel = core.checkouts.within(s.vault.folder(), d.list.choices[i]) ?? (std.path.file_name(s.vault.folder()) ?? "Vault")
+                        fitted(mut v, "path", rel, .Fill, 14.0, ui.FACE_MEDIUM, p.text)
+                    } else { change_content(s, p, d.list.rows[i], mut v) }
+                    if active { v.system_symbol("return", "return", 16.0, 11.0, 2, .Color { color: p.accent }) }
+                }
+                let description = if d.picking_repo { d.list.choices[i].clone() } else { d.list.rows[i].file.full() }
+                on_press_named(mut v, s, .Draft(.Choose(k)), description, "")
+                v.describe_label(description)
+            }
+            v.space()
+        }
+        v.row("help", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 46.0 }, align: .Center }) { mut v =>
+            if !d.list.notes.is_empty() { fitted(mut v, "notes", std.text.join(d.list.notes, " · "), .Fill, 12.0, ui.FACE_MEDIUM, p.warning) }
+            else { fitted(mut v, "keys", "↑ ↓  Select      ↵  Open      ⌘R  Refresh      Esc  Back", .Fill, 12.0, ui.FACE_REGULAR, p.muted) }
+            if n > 0 { label(mut v, "position", "${d.selected + 1} of $n", 12.0, ui.FACE_MEDIUM, p.muted) }
+        }
+    }
+}
+
+priv fn change_content(s: State, p: Palette, row: DraftChange, mut v: ui.View<Msg>) {
+    let color = mark_color(p, row.kind)
+    let style = v.style(ui.Style { bg: .Some(color.with_alpha(0.12)), radius: 7.0 })
+    v.row("status", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, style, align: .Center, justify: .Center }) { mut v =>
+        label(mut v, "mark", row.kind.letter(), 12.0, ui.FACE_SEMIBOLD, color)
+    }
+    let path = row.file.path
+    v.col("name", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        fitted(mut v, "title", std.path.file_name(path) ?? path.clone(), .Fill, 14.0, ui.FACE_MEDIUM, if row.readable() { p.text } else { p.muted })
+        let origin = if row.committed { "Committed" } else if row.kind is .Untracked { "Untracked" } else { row.kind.name() }
+        let folder = std.path.parent(path) ?? ""
+        fitted(mut v, "meta", if folder.is_empty() { origin.clone() } else { "$origin   ·   $folder" }, .Fill, 12.0, ui.FACE_REGULAR, p.muted)
+    }
+    let home = row.file.home == row.file.root
+    let tint = if home { p.muted } else { p.accent }
+    v.system_symbol("branch", if home { "house" } else { "arrow.triangle.branch" }, 14.0, 11.0, 2, .Color { color: tint })
+    fitted(mut v, "ref", clip(row.file.branch, if s.win_w < 720.0 { 14 } else { 32 }), .Hug, 12.0, ui.FACE_MEDIUM, tint)
+}
+
+priv fn draft_reader(s: State, p: Palette, page: DraftPage, mut v: ui.View<Msg>) {
+    let meta = v.style(ui.Style { bg: .Some(p.side), pad: ui.Insets.xy(20.0, 0.0) })
+    v.row("meta", ui.Box { h: .Fixed { pt: DRAFT_META }, gap: 10.0, style: meta, align: .Center }) { mut v =>
+        v.system_symbol("lock", "lock.fill", 14.0, 10.0, 2, .Color { color: p.muted })
+        label(mut v, "read", "Read only", 11.5, ui.FACE_SEMIBOLD, p.muted)
+        fitted(mut v, "path", page.file.path, .Fill, 12.5, ui.FACE_MEDIUM, p.text)
+        if !page.origin.is_empty() { label(mut v, "origin", clip(page.origin, 34), 12.0, ui.FACE_REGULAR, p.muted) }
+        if page.compare {
+            label(mut v, "plus", "+${page.added}", 12.0, ui.FACE_SEMIBOLD, p.good)
+            label(mut v, "minus", "−${page.removed}", 12.0, ui.FACE_SEMIBOLD, p.bad)
+        }
+    }
+    if page.missing {
+        v.col("gone", ui.Box { h: .Fill, justify: .Center, align: .Center, gap: 16.0 }) { mut v =>
+            v.system_symbol("icon", "folder.badge.questionmark", 42.0, 32.0, 1, .Color { color: p.warning })
+            label(mut v, "heading", page.message, 20.0, ui.FACE_SEMIBOLD, p.text)
+            label(mut v, "detail", "Nothing has been opened in its place.", 13.0, ui.FACE_REGULAR, p.muted)
+            button(p, "back", "Go back", .Draft(.Back), mut v)
+        }
+        return
+    }
+    let style = v.style(ui.Style { clip_children: true })
+    v.stack("draft", ui.Box { h: .Fill, style }) { mut v =>
+        let x = (s.win_w - page.layout.width) / 2.0
+        let y = PAGE_TOP - page.scroll
+        let bottom = s.win_h - DRAFT_BAR - DRAFT_META
+        let from = page.layout.line_at(std.num.max(0.0, 0.0 - y))
+        let end = std.num.min(page.layout.lines.len(), page.layout.line_at(bottom - y) + 1)
+        if !page.compare {
+            paint_title(p, page.layout, x, y, mut v)
+            paint_blocks(p, page.layout, from, end, false, x, y, mut v)
+        }
+        for i in from..end {
+            if page.layout.lines[i].away { continue }
+            if !page.compare { paint_back(s, p, page.layout, i, x, y, mut v) }
+            if i < page.edits.len() && !(page.edits[i] is .Kept) {
+                let added = page.edits[i] is .Added
+                let tint = if added { p.good } else { p.bad }
+                let top = y + page.layout.tops[i]
+                mark(mut v, x - 30.0, top, page.layout.width + 42.0, page.layout.lines[i].h, tint.with_alpha(0.12), 2.0)
+                words(mut v, if added { "+" } else { "−" }, x - 21.0, top + 2.0, 18.0, 20.0, 14.0, ui.FACE_SEMIBOLD, tint)
+            }
+            paint_line(s, p, page.layout, page.buf, i, x, y, mut v)
+        }
+        // Views attach to the latest drawing node. Paint all lines before adding image and callout nodes.
+        if !page.compare {
+            for i in from..end {
+                draw_pictures(s, page.layout, "draft", i, x, y, mut v)
+                draw_callout_icon(s, p, page.layout, "draft", i, x, y, mut v)
+                draw_drawing(s, p, page.layout, "draft", i, x, y, bottom, mut v)
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e => .Send(.Draft(.Click(e.x, e.y))) }
+}

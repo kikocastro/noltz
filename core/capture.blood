@@ -1,0 +1,30 @@
+/// A route is local to the workspace. An explicit empty string selects daily
+/// notes. The absence of a route never implies a write at the vault root.
+namespace core.capture
+
+pub fn valid(folder: str) -> bool {
+    if folder.is_empty() { return true }
+    if folder.contains("\\") || folder.contains(":") { return false }
+    for part in folder.split("/") {
+        if part.trim() != part || part.is_empty() || part.starts_with(".") { return false }
+        let b: [u8] = part
+        for c in b { if c < 32 || c == 127 { return false } }
+    }
+    true
+}
+
+pub fn path(folder: str, now: std.time.DateTime, n: u64) -> str {
+    let when = core.daily.format_date(now, "YYYY-MM-DD HHmmss")
+    let suffix = if n == 1 { "" } else { " $n" }
+    "$folder/$when$suffix.md"
+}
+
+pub fn note(now: std.time.DateTime, extra: Vec<str>, line: str) -> str {
+    let date = core.daily.format_date(now, "YYYY-MM-DD")
+    let out = "---\ncreated: $date\naudience: private\nsource: quick-capture\n"
+    for field in extra {
+        if field.contains(": ") && !field.contains("\n") && !field.contains("\r") { out.push("$field\n") }
+    }
+    out.push("---\n\n$line\n")
+    out
+}

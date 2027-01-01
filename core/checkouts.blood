@@ -1,0 +1,97 @@
+/// Pure adapters for machine-readable Git output. No shell, subprocess or working-directory dependency.
+namespace core.checkouts
+
+@derive(Eq, Show)
+pub struct Tree { pub root: str = "", pub branch: str = "", pub revision: str = "" }
+
+/// Validate object names before using them as command arguments or slicing short labels.
+pub fn revision_id(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    let bytes: [u8] = name
+    for b in bytes { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+/// NUL fields and empty records from git worktree list --porcelain -z. Paths may contain newlines.
+pub fn trees(output: str) -> Vec<Tree> {
+    let found: Vec<Tree> = []
+    let t = Tree {}
+    let unavailable = false
+    for part in output.split("\0") {
+        if part.is_empty() {
+            if !unavailable && !t.root.is_empty() && revision_id(t.revision) {
+                if t.branch.is_empty() { t.branch = t.revision[..std.num.min(8, t.revision.len())].clone() }
+                found.push(t.clone())
+            }
+            t = Tree {}
+            unavailable = false
+        } else if part.starts_with("worktree ") { t.root = part[9..].clone() }
+        else if part.starts_with("HEAD ") { t.revision = part[5..].clone() }
+        else if part.starts_with("branch refs/heads/") { t.branch = part[18..].clone() }
+        else if part == "bare" || part.starts_with("prunable") { unavailable = true }
+    }
+    found
+}
+
+/// `file` relative to `root`, never a prefix match against a similarly named folder.
+pub fn within(root: str, file: str) -> Option<str> {
+    if root.is_empty() || file.len() <= root.len() || !file.starts_with(root) { return .None }
+    let at = if root.ends_with("/") { root.len() } else if file.byte(root.len()) == '/' { root.len() + 1 } else { return .None }
+    let path = file[at..].clone()
+    for part in path.split("/") { if part.is_empty() || part == ".." || part == "." || part.contains("\0") { return .None } }
+    .Some(path)
+}
+
+/// Worktree path projected onto the open vault. The vault can itself be a folder inside the repo.
+pub fn counterpart(vault: str, home: str, file: str) -> Option<str> { within(vault, "$home/$file") }
+
+/// Changes from the merge base. A rename appears as removed + added via --no-renames.
+pub fn committed(output: str) -> Vec<(str, core.git.Mark)> {
+    let parts = output.split("\0")
+    let out: Vec<(str, core.git.Mark)> = []
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let mark: core.git.Mark = match parts[i] { "D" => .Deleted, "A" => .Added, _ => .Modified }
+        if !parts[i + 1].is_empty() { out.push((parts[i + 1].clone(), mark)) }
+        i += 2
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Edit { Kept, Removed, Added }
+pub struct Comparison {
+    pub lines: Vec<str> = []
+    pub edits: Vec<Edit> = []
+    pub added: u64 = 0
+    pub removed: u64 = 0
+}
+
+priv fn Comparison.put(mut c: Comparison, line: str, edit: Edit) {
+    if edit is .Added { c.added += 1 }
+    if edit is .Removed { c.removed += 1 }
+    c.lines.push(line.clone())
+    c.edits.push(edit)
+}
+
+/// Text-only projection for legacy readers and the conflict sheet. Keep removal
+/// runs before insertion runs, sharing the bounded matching engine with Changes.
+pub fn compare(home: str, draft: str) -> Comparison {
+    let a = home.split("\n")
+    let b = draft.split("\n")
+    let out = Comparison {}
+    let matches = core.review.matching_lines(a, b)
+    matches.push((a.len(), b.len()))
+    let i: u64 = 0
+    let j: u64 = 0
+    for (m, n) in matches {
+        while i < m { out.put(a[i], .Removed); i += 1 }
+        while j < n { out.put(b[j], .Added); j += 1 }
+        if i < a.len() {
+            out.put(a[i], .Kept)
+            i += 1
+            j += 1
+        }
+    }
+    out
+}

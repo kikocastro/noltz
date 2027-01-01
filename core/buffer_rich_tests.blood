@@ -1,0 +1,148 @@
+namespace core.buffer
+
+priv fn kinds_of(b: Buffer) -> Vec<core.md.Line> {
+    let carry: core.md.Carry = .Start
+    [core.md.scan_line(b.rows[i].text, mut carry) for i in 0..b.rows.len()]
+}
+
+/// A cell of a table is the whole row here.
+priv fn range(b: Buffer, lo: Pos, hi: Pos) -> (Range, Vec<core.md.Line>) {
+    let all = kinds_of(b)
+    let first = core.rich.area_at(b.rows[lo.line].text, all[lo.line], lo.col)
+    let last = core.rich.area_at(b.rows[hi.line].text, all[hi.line], hi.col)
+    (Range { lo, hi, first, last }, [all[i] for i in lo.line..hi.line + 1])
+}
+
+/// `marked` has `^` and `|` at the ends of a selection, or only `|`.
+priv fn after(marked: str, op: |Buffer, Range, Vec<core.md.Line>| -> Buffer) -> str {
+    let b = doc(marked)
+    let was = b.text()
+    let (r, kinds) = range(b, low(b.sel), high(b.sel))
+    let n = op(b, r, kinds)
+    let now = shown_of(n)
+    if n.undo() is .Some(_) { assert n.text() == was }
+    now
+}
+
+priv fn shown_of(b: Buffer) -> str {
+    let out = ""
+    for i in 0..b.rows.len() {
+        if i > 0 { out.push("\n") }
+        let t = b.rows[i].text
+        if b.sel.head.line == i { out.push(t[..b.sel.head.col]); out.push("|"); out.push(t[b.sel.head.col..]) } else { out.push(t) }
+    }
+    out
+}
+
+priv fn typed(marked: str, text: str) -> str { after(marked, { b, r, k => let c = b.clone(); let _ = c.put(r, k, text, .None, .Typing); c }) }
+priv fn entered(marked: str) -> str { after(marked, { b, r, k => let c = b.clone(); let _ = c.enter(r, k); c }) }
+
+test "deleting a selection joins text and keeps marks in pairs" {
+    assert typed("a **b^c** d\n- e *f|g* h", "") == "a **b|***g* h" || typed("a **b^c** d\n- e *f|g* h", "") == "a **b**|*g* h"
+    assert typed("# a^b\n\n- c|d", "") == "# a|d" && typed("# a^b\n\n- c|d", "x") == "# ax|d"
+    assert typed("a^b\nc\n|d", "") == "a|d"
+}
+
+test "whole lines go with their markers" {
+    assert typed("^- a\n|- b", "") == "|- b" && typed("^- a\n- b|", "") == "|"
+    assert typed("^- a\n|- b", "x") == "- x|\n- b" && typed("^- a\n|- b", "1\n2") == "1\n2|\n- b"
+    assert typed("^- a|", "") == "|"
+}
+
+test "half a block of code stays a block" {
+    assert typed("a^b\n```js\nc|d\ne\n```", "") == "a|\n```js\nd\ne\n```"
+    assert typed("```js\na^b\nc\n```\nd|e", "") == "```js\na|\n```\ne"
+    assert typed("a^b\n```js\nc\n```\nd|e", "") == "a|e"
+    assert typed("```j^s\na\n```\nb|c", "") == "```j|\n```\nc"
+    assert typed("```\na^b\nc|d\n```", "x") == "```\nax|d\n```"
+}
+
+test "a table or a rule at the end of a selection" {
+    let b = Buffer.from_text("ab\n| c | d |\n|---|---|\n| e | f |\nz")
+    // The page takes rows whole.
+    let (r, k) = range(b, Pos { line: 0, col: 1 }, Pos { line: 3, col: 9 })
+    let _ = b.put(r, k, "", .None, .Once)
+    assert b.text() == "a\nz"
+    assert typed("a^b\n---|\nc", "") == "a|\nc" && typed("a\n---|\nb", "x") == "a\n---\nx|\nb"
+    assert typed("\n---^\nab|c", "") == "\n---|\nc"
+}
+
+test "Enter splits what shows" {
+    assert entered("- a **b|c** d") == "- a **b**\n- |**c** d" && entered("# |a") == "\n# |a" && entered("- |") == "|"
+    assert entered("a |b") == "a \n|b" && entered("---|\na") == "---\n|\na"
+    assert entered("- [[N|]]") == "- [[N]]\n- |" || entered("- [[N|]] x") == "- [[N]]\n- |x"
+    assert entered("a^b\nc|d") == "a\n|d" && entered("```\na^b\nc|d\n```") == "```\na\n|d\n```"
+}
+
+priv fn copied(marked: str) -> str {
+    let b = doc(marked)
+    let (r, k) = range(b, low(b.sel), high(b.sel))
+    b.copied(r, k)
+}
+
+test "a copy is Markdown of its own" {
+    assert copied("a **b^c d|e**") == "**c d**" && copied("- a^b\n- **c|d**") == "b\n- **c**"
+    assert copied("^- a\n|b") == "- a\n" && copied("- ^a\n- b|") == "- a\n- b" && copied("- ^a|") == "a"
+    assert copied("```\na^b\n```\nc|d") == "b\nc"
+}
+
+test "styles for several lines keep the selection" {
+    let b = doc("- a^b\n\n# c|d")
+    let (r, k) = range(b, low(b.sel), high(b.sel))
+    assert !b.is_painted(r, k, core.rich.BOLD)
+    let _ = b.paint(r, k, core.rich.BOLD, true)
+    assert b.text() == "- a**b**\n\n# **c**d"
+    let (r2, k2) = range(b, low(b.sel), high(b.sel))
+    assert b.is_painted(r2, k2, core.rich.BOLD) && b.selected_text().contains("b")
+    let _ = b.paint(r2, k2, core.rich.BOLD, false)
+    assert b.text() == "- ab\n\n# cd"
+}
+
+const NOTES: [str; 14] = ["one **two** three", "- *a* b", "- [ ] t\u{E9}st", "# head", "> [!note] title", "> quote", "", "```js", "let a = 1", "```", "---", "| a | b |", "|---|---|", "[[N]] ~~x~~ \u{1F44D}"]
+
+priv fn fences(b: Buffer) -> u64 { let n: u64 = 0; for r in b.rows { if r.text.starts_with("```") { n += 1 } }; n }
+
+priv fn place(b: Buffer, line: u64, n: u64) -> Pos {
+    let f = core.rich.read(b.rows[line].text, core.rich.area(b.rows[line].text, kinds_of(b)[line]))
+    Pos { line, col: f.stops[n % f.stops.len()].rest }
+}
+
+test "random edits of what shows can be undone and keep code in its block" (seed: u64, mut t: std.Tape) {
+    for _ in 0..8 {
+        // A rule in the first line would start properties.
+        let text = "a"
+        for n in 1..2 + t.pick(8) {
+            if n > 0 { text.push(if t.pick(4) == 0 { "\r\n" } else { "\n" }) }
+            let k = t.pick(14)
+            text.push(if k == 7 || k == 9 { "```js\ncode\n```" } else { NOTES[k] })
+        }
+        let b = Buffer.from_text(text)
+        for _ in 0..12 {
+            let all = kinds_of(b)
+            let p = place(b, t.pick(all.len()), t.pick(20))
+            let q = if t.bool() { p } else { place(b, t.pick(all.len()), t.pick(20)) }
+            b.set_caret(p, false)
+            b.set_caret(q, true)
+            let (r, kinds) = range(b, low(b.sel), high(b.sel))
+            let was = b.text()
+            let odd = fences(b) % 2
+            let change = match t.pick(6) {
+                0 => b.enter(r, kinds)
+                1 => b.paint(r, kinds, core.rich.BOLD, t.bool())
+                2 | 3 => b.put(r, kinds, "", .None, .Once).change
+                4 => b.put(r, kinds, "x\ny", .None, .Once).change
+                _ => b.put(r, kinds, "z", .None, .Typing).change
+            }
+            assert "$was -> ${b.text()} ${fences(b) % 2}" == "$was -> ${b.text()} $odd"
+            assert on_boundary(b, b.sel.head) && on_boundary(b, b.sel.anchor)
+            if change is .Some(_) && t.pick(3) == 0 {
+                let now = b.text()
+                let _ = b.undo()
+                let _ = b.redo()
+                assert b.text() == now
+            }
+        }
+        while b.undo() is .Some(_) {}
+        assert b.text() == text
+    }
+}

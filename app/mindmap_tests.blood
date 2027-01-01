@@ -1,0 +1,672 @@
+/// Mind maps on the page, through real events.
+namespace app
+
+const PLAN: str = "top\n\n```mindmap\ntitle: Plan # kept\nheight: 400\nlevels:\n  - { id: goal, label: GOALS, from: plan/goals, color: \"#1abc9c\" }\n  - { id: task, label: TASKS, from: plan/tasks, color: \"#3498db\", card: { title: title, sub: about, progress: done } }\nedges:\n  - { from: goal, to: task, via: goal }\n  - { from: goal, to: task, via: also, secondary: true }\nfilter: [kind]\n```\n\nend é\n"
+
+fn Rig.plan(dir: str, text: str) -> Rig needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/plan/goals")?
+    std.sys.Fs.make_dir_all("$dir/plan/tasks")?
+    std.sys.write_text("$dir/plan/goals/Grow.md", "---\ntitle: Grow\n---\n")?
+    std.sys.write_text("$dir/plan/goals/Rest.md", "---\ntitle: Rest\n---\n")?
+    std.sys.write_text("$dir/plan/tasks/Água.md", "---\r\ntitle: Água\r\nabout: water\r\ngoal: \"[[Grow]]\"\r\nkind: home\r\ndone: 40\r\n---\r\n")?
+    std.sys.write_text("$dir/plan/tasks/Run.md", "---\ntitle: Run\ngoal: \"[[Grow]]\"\nalso: \"[[Rest]]\"\nkind: sport\n---\n")?
+    std.sys.write_text("$dir/plan/tasks/Sleep.md", "---\ntitle: Sleep\ngoal: \"[[Rest]]\"\nkind: home\n---\n")?
+    let r = Rig.open(dir)?
+    r.open_text(text)?
+    r.frames(3)
+    r
+}
+
+/// The titles of the cards that show, from top to bottom in each column.
+fn Rig.cards(r: Rig) -> str { std.text.join([r.a.s.maps[0].graph.nodes[i].title.clone() for i in r.a.s.maps[0].placed.shown], " ") }
+
+fn Rig.box(r: Rig) -> ui.Rect {
+    let page = r.page()
+    let d = r.a.s.cur
+    let q = r.layout().drawing_box(2) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    ui.Rect { x: page.x + r.a.s.text_x(r.a.s.focus) + q.x, y: page.y + PAGE_TOP + r.layout().tops[2] - r.a.s.docs[d].scroll + q.y, w: q.w, h: q.h }
+}
+
+/// A point of a card in the window; `dx` from its left, or from its right if negative.
+fn Rig.spot_of(r: Rig, title: str, cam: u64, dx: f32, dy: f32) -> (f32, f32) {
+    let v = r.a.s.maps[0]
+    let c = v.cams[cam]
+    let at = if cam == 0 { r.box() } else { ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    for i in v.placed.shown {
+        if v.graph.nodes[i].title != title { continue }
+        let q = v.placed.spots[i]
+        let x = if dx < 0.0 { q.x.to_f32() + q.w.to_f32() + dx } else { q.x.to_f32() + dx }
+        return (at.x + c.x + x * c.k, at.y + c.y + (q.y.to_f32() + dy) * c.k)
+    }
+    (-1.0, -1.0)
+}
+
+fn Rig.click_card(mut r: Rig, title: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let (x, y) = r.spot_of(title, 0, 20.0, 20.0)
+    r.click(x, y)
+}
+
+fn Rig.click_sign(mut r: Rig, title: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let (x, y) = r.spot_of(title, 0, -16.0, 15.0)
+    r.click(x, y)
+}
+
+fn Rig.drag(mut r: Rig, x: f32, y: f32, dx: f32, dy: f32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.send(.Move { x, y })
+    r.send(.Down { x, y })
+    for k in 1..5u64 { r.send(.Move { x: x + dx * k.to_f32() / 4.0, y: y + dy * k.to_f32() / 4.0 }); r.frames(1) }
+    r.send(.Up { x: x + dx, y: y + dy })
+    r.frames(2)
+}
+
+fn Rig.chosen(r: Rig) -> str { r.a.s.maps[0].chosen.clone() }
+
+test "a block shows its notes as cards, and a sign closes and opens a branch" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        assert r.a.s.maps.len() == 1 && r.a.s.maps[0].trouble == ""
+        assert r.cards() == "Grow Rest Água Run Sleep"
+        assert r.box().h == 400.0 && r.box().w == r.layout().width
+        r.click_sign("Grow")
+        // A secondary link does not keep a card in sight.
+        assert r.cards() == "Grow Rest Sleep"
+        assert r.chosen() == ""
+        r.click_sign("Rest")
+        assert r.cards() == "Grow Rest"
+        r.click_sign("Grow")
+        assert r.cards() == "Grow Rest Água Run"
+        // Nothing is written, here or in the notes.
+        r.frames(60)
+        assert r.text() == PLAN && !r.a.s.docs[r.a.s.cur].dirty()
+        assert std.sys.Fs.read_text("${r.dir}/plan/tasks/Água.md")?.starts_with("---\r\ntitle: Água\r\n")
+        r.sh.close()
+    }
+}
+
+test "a drag moves the map, a plain scroll the page, and a scroll with ⌘ or a pinch the size" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), "$PLAN${"more\n\n".repeat(60)}")?
+        let b = r.box()
+        let c = r.a.s.maps[0].cams[0]
+        r.drag(b.x + b.w / 2.0, b.y + b.h - 60.0, 40.0, -30.0)
+        assert r.a.s.maps[0].cams[0].x == c.x + 40.0 && r.a.s.maps[0].cams[0].y == c.y - 30.0
+        // By a card too, and that is no click.
+        let (x, y) = r.spot_of("Grow", 0, 20.0, 20.0)
+        r.drag(x, y, -40.0, 30.0)
+        assert r.a.s.maps[0].cams[0].x == c.x && r.a.s.maps[0].cams[0].y == c.y && r.chosen() == ""
+        r.send(.Wheel { x: b.x + 100.0, y: b.y + 100.0, dy: 50.0 })
+        r.frames(2)
+        assert r.a.s.docs[r.a.s.cur].scroll == 50.0 && r.a.s.maps[0].cams[0].k == c.k
+        // The point under the mouse stays.
+        r.send(.Move { x: b.x + 100.0, y: b.y + 100.0 })
+        let v = r.a.s.maps[0].cams[0]
+        let px = (100.0 - v.x) / v.k
+        assert r.a.s.pinch(0.5)
+        let w = r.a.s.maps[0].cams[0]
+        assert (w.k - v.k * 0.5).abs() < 0.001 && ((100.0 - w.x) / w.k - px).abs() < 0.5
+        let id = r.a.s.maps[0].id
+        assert map_input(id, 0, ui.InputEvent { kind: .Wheel { dx: 0.0, dy: -40.0, precise: true }, x: 5.0, y: 6.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, mods: ui.Mods { cmd: true }, time_ns: 0 }) is .Send(.Map { act: .Zoom { by, .. }, .. }) && by > 1.1
+        r.sh.close()
+    }
+}
+
+test "hovering lights up all that a card is linked to, and clicking lists it" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        let (x, y) = r.spot_of("Run", 0, 20.0, 20.0)
+        r.send(.Move { x, y })
+        r.frames(2)
+        let .Some(on) = r.a.s.maps[0].lit else { assert false; return }
+        assert std.text.join([r.a.s.maps[0].graph.nodes[i].title.clone() for i in 0..on.len() if on[i]], " ") == "Grow Rest Run"
+        r.click_card("Run")
+        assert r.chosen() == "plan/tasks/Run.md"
+        assert std.text.join(["${x.text}${if x.note.is_empty() { "" } else { "*" }}" for x in link_rows(r.a.s.maps[0], r.a.s.maps[0].graph.find(r.chosen()) ?? 0)], " ") == "Parents Grow Rest* Siblings Água Sleep"
+        // A row of the list goes on to that card.
+        let links = r.a.s.map_id(r.a.s.maps[0].id, 0).child("over").child("right").child("top").child("links")
+        let (lx, ly) = middle(r.w.rect_of(links.child("r").index(1)))
+        r.click(lx, ly)
+        assert r.chosen() == "plan/goals/Grow.md"
+        let (ox, oy) = middle(r.w.rect_of(links.child("does").child("focus")))
+        r.click(ox, oy)
+        assert r.cards() == "Grow Água Run" && r.chosen() == ""
+        let (cx, cy) = middle(r.w.rect_of(r.a.s.map_id(r.a.s.maps[0].id, 0).child("over").child("right").child("buttons").child("wide")))
+        r.click(cx, cy)
+        assert r.a.s.panel is .Drawing
+        r.key(.Escape, ui.Mods {})
+        r.apply(.Map { id: r.a.s.maps[0].id, cam: 0, act: .Focus("") })
+        r.frames(2)
+        r.click_card("Run")
+        // Escape closes the list, and then does what it does.
+        r.key(.Escape, ui.Mods {})
+        assert r.chosen() == ""
+        r.click_card("Grow")
+        let b = r.box()
+        r.apply(.Map { id: r.a.s.maps[0].id, cam: 0, act: .Focus("plan/goals/Rest.md") })
+        r.frames(2)
+        assert r.cards() == "Rest Sleep"
+        r.apply(.Map { id: r.a.s.maps[0].id, cam: 0, act: .Focus("") })
+        r.frames(2)
+        r.click_card("Sleep")
+        r.click(b.x + 10.0, b.y + b.h - 60.0)
+        assert r.chosen() == ""
+        r.apply(.Map { id: r.a.s.maps[0].id, cam: 0, act: .OpenNote("plan/tasks/Sleep.md") })
+        r.frames(2)
+        assert r.a.s.docs[r.a.s.cur].path == "plan/tasks/Sleep.md"
+        r.sh.close()
+    }
+}
+
+test "a map follows its notes after a pause, and keeps what was closed" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        r.click_sign("Rest")
+        assert r.cards() == "Grow Rest Água Run"
+        let was = r.a.s.maps[0].read_no
+        // Text below the properties changes nothing.
+        std.sys.write_text("${r.dir}/plan/tasks/Run.md", "---\ntitle: Run\ngoal: \"[[Grow]]\"\nalso: \"[[Rest]]\"\nkind: sport\n---\nmore\n")?
+        r.a.s.disk_changed()
+        r.frames(30)
+        assert r.a.s.maps[0].read_no == was
+        std.sys.write_text("${r.dir}/plan/tasks/Swim.md", "---\ntitle: Swim\ngoal: Grow\n---\n")?
+        r.a.s.disk_changed()
+        r.frames(30)
+        assert r.cards() == "Grow Rest Água Run Swim"
+        // The block's own text too, at once.
+        let d = r.a.s.cur
+        r.a.s.edited(r.a.s.docs[d].buf.splice(core.buffer.Pos { line: 4, col: 8 }, core.buffer.Pos { line: 4, col: 11 }, "300"))
+        r.frames(30)
+        assert r.box().h == 300.0 && r.cards() == "Grow Rest Água Run Swim"
+        r.sh.close()
+    }
+}
+
+test "a branch closes and opens over a short while, also when interrupted, and at once with Reduce Motion" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        let i = r.a.s.maps[0].graph.find("plan/tasks/Sleep.md") ?? 0
+        let g = r.a.s.maps[0].graph.find("plan/goals/Rest.md") ?? 0
+        let end = r.a.s.maps[0].placed.spots[i]
+        r.a.s.maps[0].toggle(g, false, r.now)
+        assert r.a.s.maps[0].shuffle is .Some(m) && m.gone.len() == 1
+        assert r.a.s.maps[0].card(i, 0.0).0 == end && r.a.s.maps[0].card(i, 1.0).0.x != end.x || r.a.s.maps[0].card(i, 0.0).1 == 1.0
+        // Half way, and back: it goes on from where it is.
+        r.frames(5)
+        let p = if r.a.s.maps[0].shuffle is .Some(m) { m.progress(r.now) } else { 1.0 }
+        assert p > 0.1 && p < 0.99
+        let half = r.a.s.maps[0].card(i, p)
+        r.a.s.maps[0].toggle(g, false, r.now)
+        assert r.a.s.maps[0].card(i, 0.0) == half
+        r.frames(40)
+        assert r.a.s.maps[0].shuffle is .None && r.a.s.maps[0].placed.spots[i] == end
+        r.a.s.still = true
+        r.click_sign("Rest")
+        assert r.a.s.maps[0].shuffle is .None && r.cards() == "Grow Rest Água Run"
+        r.sh.close()
+    }
+}
+
+test "the larger view has a camera of its own, and closes with Escape" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        r.apply(.Map { id: r.a.s.maps[0].id, cam: 0, act: .Enlarge })
+        r.frames(3)
+        assert r.a.s.panel is .Drawing && r.a.s.maps[0].cams[1].w == r.a.s.win_w
+        let page = r.a.s.maps[0].cams[0]
+        let (x, y) = r.spot_of("Sleep", 1, 20.0, 20.0)
+        r.click(x, y)
+        assert r.chosen() == "plan/tasks/Sleep.md"
+        r.send(.Wheel { x: 600.0, y: 600.0, dy: 30.0 })
+        r.frames(1)
+        assert r.a.s.maps[0].cams[0] .k == page.k && r.a.s.maps[0].cams[1].moved && !r.a.s.maps[0].cams[0].moved
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.panel is .Drawing && r.chosen() == ""
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.panel is .None && r.a.s.viewer is .None
+        r.type("x")
+        assert r.text().contains("x")
+        r.sh.close()
+    }
+}
+
+test "dragging a side writes the size as one step, and keeps every other byte" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        for crlf in [false, true] {
+            let text = if crlf { PLAN.replace("\n", "\r\n") } else { PLAN }
+            let r = Rig.plan(t.path(), text)?
+            let b = r.box()
+            // From the right side: the map stays in the middle, so half of it on each side.
+            r.drag(b.x + b.w - 2.0, b.y + 200.0, 0.0 - b.w / 10.0, 5.0)
+            assert (r.box().w / r.layout().width - 0.8).abs() < 0.01
+            assert r.text() == text.replace("height: 400", if crlf { "height: 400\r\nwidth: 80%" } else { "height: 400\nwidth: 80%" })
+            let c = r.box()
+            r.drag(c.x + c.w - 4.0, c.y + c.h - 2.0, 0.0, 60.0)
+            assert r.text() == text.replace("height: 400", if crlf { "height: 460\r\nwidth: 80%" } else { "height: 460\nwidth: 80%" }) && r.box().h == 460.0
+            r.cmd('z')
+            r.cmd('z')
+            assert r.text() == text && r.box() == b
+            // A key in the way of nothing: wider than the text.
+            r.drag(b.x + 2.0, b.y + 200.0, -40.0, 0.0)
+            assert r.box().w > r.layout().width && r.box().x < b.x
+            r.cmd('z')
+            r.a.s.vault.read_only = true
+            r.drag(b.x + b.w - 2.0, b.y + 200.0, -60.0, 0.0)
+            assert r.text() == text && r.box().w == b.w
+            r.sh.close()
+        }
+    }
+}
+
+test "a block with a mistake says which line, and one without notes says so" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), "```mindmap\ntitle: x\nlevels: [\n```\nend\n")?
+        r.caret(4, 0)
+        assert r.block(0).starts_with("sssF Line ")
+        r.open_text("```mindmap\nlevels:\n  - { id: a, from: nowhere }\n```\nend\n")?
+        r.caret(4, 0)
+        r.frames(2)
+        assert r.a.s.maps.len() == 1 && r.a.s.maps[0].graph.nodes.is_empty()
+        r.sh.close()
+    }
+}
+
+test "a map in a vault inside this one finds its notes, on its page and in an embed" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = t.path()
+        std.sys.Fs.make_dir_all("$dir/in/eng/sys/goals")?
+        std.sys.Fs.make_dir_all("$dir/in/eng/sys/tasks")?
+        std.sys.write_text("$dir/in/eng/sys/goals/Far.md", "---\ntitle: Far\n---\n")?
+        std.sys.write_text("$dir/in/eng/sys/tasks/Near.md", "---\ntitle: Near\ngoal: Far\n---\n")?
+        std.sys.write_text("$dir/in/eng/sys/Map.md", "```mindmap\nheight: 300\nlevels:\n  - { id: g, from: sys/goals }\n  - { id: t, from: sys/tasks }\nedges:\n  - { from: g, to: t, via: goal }\n```\nend\n")?
+        let r = Rig.plan(dir, "top\n\n![[Map]]\n\nend\n")?
+        r.frames(30)
+        assert r.a.s.maps.len() == 1 && r.cards() == "Far Near"
+        r.a.s.open_note("in/eng/sys/Map.md", .None)
+        r.frames(30)
+        let last = r.a.s.maps.len() - 1
+        assert [n.title.clone() for n in r.a.s.maps[last].graph.nodes] == ["Far", "Near"]
+        assert r.a.s.maps[last].placed.wires.len() == 1
+        // Folders of that name that come up in the vault itself are the ones meant.
+        std.sys.Fs.make_dir_all("$dir/sys/goals")?
+        std.sys.Fs.make_dir_all("$dir/sys/tasks")?
+        std.sys.write_text("$dir/sys/goals/Top.md", "---\ntitle: Top\n---\n")?
+        std.sys.write_text("$dir/sys/tasks/Low.md", "---\ntitle: Low\n---\n")?
+        r.a.s.disk_changed()
+        r.frames(30)
+        assert [n.title.clone() for n in r.a.s.maps[last].graph.nodes] == ["Top", "Low"]
+        r.sh.close()
+    }
+}
+
+test "a map goes up with the page when its top is out of sight" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), "$PLAN${"more\n\n".repeat(60)}")?
+        for _ in 0..7u64 {
+            let b = r.box()
+            let shown = r.w.rect_of(r.a.s.map_id(r.a.s.maps[0].id, 0)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            assert (shown.y - b.y).abs() < 1.0 && shown.h == b.h
+            r.send(.Wheel { x: b.x + 100.0, y: r.page().y + 20.0, dy: 60.0 })
+            r.frames(3)
+        }
+        assert r.box().y < r.page().y - 200.0
+        r.sh.close()
+    }
+}
+
+/// Where a node of the page is.
+priv fn Rig.node(r: Rig, name: str, n: u64, inner: str) -> ui.Rect { r.w.rect_of(r.a.s.page_id().child(name).index(n).child(inner)) ?? ui.Rect { x: 0.0, y: -999.0, w: 0.0, h: 0.0 } }
+
+test "an image and a diagram go up with the page too" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        put_image("${t.path()}/p.png", 400, 300)?
+        let r = Rig.open(t.path())?
+        r.open_text("top\n\n![[p.png]]\n\n```mermaid\ngraph TD\nA-->B\nB-->C\n```\n\n${"more\n\n".repeat(60)}")?
+        r.frames(3)
+        r.decode()
+        let (x, y) = (r.page().x + 200.0, r.page().y + 200.0)
+        for (name, n, inner) in [("pic0", 2u64, "r"), ("art", 4u64, "d")] {
+            // Until its top is just below that of the page.
+            r.send(.Wheel { x, y, dy: PAGE_TOP + r.layout().tops[n] - 20.0 - r.a.s.docs[r.a.s.cur].scroll })
+            r.frames(3)
+            let was = r.node(name, n, inner)
+            assert was.y > r.page().y && was.h > 100.0
+            r.send(.Wheel { x, y, dy: 80.0 })
+            r.frames(3)
+            let now = r.node(name, n, inner)
+            assert (was.y - now.y - 80.0).abs() < 1.0 && now.h == was.h
+        }
+        r.sh.close()
+    }
+}
+
+/// Clicks what the panel calls `text`.
+fn Rig.press_rail(mut r: Rig, text: str, cam: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let items = r.a.s.maps[0].rail_items(r.a.s.vault.read_only)
+    let line: u64 = 0
+    for k in 0..items.len() {
+        if items[k].x == 0.0 { line = k }
+        if !(items[k].what is .Do { text: t, .. } && t == text) { continue }
+        let (x, y) = middle(r.w.rect_of(r.a.s.map_id(r.a.s.maps[0].id, cam).child("over").child("rail").child("items").child("line").index(line).child("b").index(k)))
+        assert x > 0.0
+        return r.click(x, y)
+    }
+    r.a.s.toast = "no $text in the panel"
+    assert false
+}
+
+fn Rig.rail(r: Rig) -> str {
+    let out: Vec<str> = []
+    for t in r.a.s.maps[0].rail_items(r.a.s.vault.read_only) {
+        out.push(match t.what { .Heading(a) => "[$a]", .Note(a) => "!$a", .Key(a) => "($a)", .Name => "field", .Do { text, on, .. } => if on { "$text*" } else { text.clone() } })
+    }
+    std.text.join(out, " ")
+}
+
+test "the panel filters, searches and shows titles, in clicks and keys" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        let id = r.a.s.maps[0].id
+        // Closed on a map this narrow: the button opens it, and the map makes room.
+        assert !r.a.s.maps[0].has_rail(0)
+        let (x, y) = middle(r.w.rect_of(r.a.s.map_id(id, 0).child("over").child("closed").child("row").child("open")))
+        r.click(x, y)
+        assert r.a.s.maps[0].has_rail(0) && r.a.s.maps[0].cams[0].x == RAIL_W + 28.0
+        assert r.rail() == "[kind] home sport [Saved views] Save current as… Titles only Reset"
+        r.press_rail("sport", 0)
+        assert r.cards() == "Grow Rest Run" || r.cards() == "Grow Run"
+        r.press_rail("sport", 0)
+        assert r.cards() == "Grow Rest Água Run Sleep"
+        let field = r.w.rect_of(r.a.s.map_id(id, 0).child("over").child("rail").child("find").child("field"))
+        let (fx, fy) = middle(field)
+        r.click(fx, fy)
+        r.type("águ")
+        assert r.a.s.maps[0].find == "águ" && r.text() == PLAN
+        assert r.a.s.maps[0].lit is .Some(on) && on[r.a.s.maps[0].graph.find("plan/tasks/Água.md") ?? 0] && !on[0]
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.maps[0].find == ""
+        r.press_rail("Titles only", 0)
+        assert r.a.s.maps[0].titles
+        r.press_rail("home", 0)
+        r.press_rail("Reset", 0)
+        assert !r.a.s.maps[0].titles && r.cards() == "Grow Rest Água Run Sleep" && r.text() == PLAN
+        // The keyboard is back in the page.
+        r.caret(0, 0)
+        r.type("é")
+        assert r.text() == "é$PLAN"
+        r.sh.close()
+    }
+}
+
+test "a right-click on a card or on the map offers what can be done to it" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        let b = r.box()
+        let at = r.head()
+        let (x, y) = r.spot_of("Grow", 0, 20.0, 20.0)
+        r.right(x, y)
+        assert r.menu() == "Open, Open in split, Focus, Collapse, (Expand), Copy link" && r.head() == at
+        r.choose("Collapse")
+        assert r.cards() == "Grow Rest Sleep"
+        // It is higher now, with nothing beside it.
+        let (hx, hy) = r.spot_of("Grow", 0, 20.0, 20.0)
+        r.right(hx, hy)
+        assert r.menu().contains("(Collapse), Expand")
+        r.choose("Expand")
+        r.right(x, y)
+        r.choose("Copy link")
+        assert r.clip() == "[[Grow]]"
+        // Its place moves with what else is in sight.
+        let (sx, sy) = r.spot_of("Sleep", 0, 20.0, 20.0)
+        r.right(sx, sy)
+        assert r.menu().contains("(Collapse), (Expand)")
+        r.choose("Focus")
+        assert r.cards() == "Rest Sleep"
+        let (gx, gy) = (b.x + b.w / 2.0, b.y + b.h - 60.0)
+        r.right(gx, gy)
+        assert r.menu() == "Fit, Reset, Copy as image, Edit source"
+        r.choose("Reset")
+        assert r.cards() == "Grow Rest Água Run Sleep"
+        r.drag(gx, gy, 40.0, -30.0)
+        assert r.a.s.maps[0].cams[0].moved
+        r.right(gx, gy)
+        r.choose("Fit")
+        assert !r.a.s.maps[0].cams[0].moved
+        r.right(gx, gy)
+        r.choose("Copy as image")
+        assert r.a.s.toast == "Copied as an image"
+        // All of it, two pixels to a point, whatever is in sight.
+        let .Some(png) = map_png(r.a.s.maps[0], false) else { assert false; return }
+        let wide = (r.a.s.maps[0].placed.right + 40.0).ceil().to_u64() * 2
+        assert png[16].to_u64() * 16_777_216 + png[17].to_u64() * 65_536 + png[18].to_u64() * 256 + png[19].to_u64() == wide
+        assert r.text() == PLAN && !r.a.s.docs[r.a.s.cur].dirty()
+        r.right(gx, gy)
+        r.choose("Edit source")
+        assert r.head().line == 3 && r.block(2).starts_with("sss")
+        // The map stays below its source, and works there.
+        r.apply(.Map { id: r.a.s.maps[0].id, cam: 0, act: .Rail })
+        r.frames(2)
+        r.press_rail("home", 0)
+        assert r.a.s.maps[0].picks.len() == 1 && r.text() == PLAN
+        r.apply(.Map { id: r.a.s.maps[0].id, cam: 0, act: .Enlarge })
+        assert r.a.s.panel is .Drawing
+        r.sh.close()
+    }
+}
+
+test "the right button works in the whole window and in a read-only vault too" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        r.a.s.set_read_only(true)
+        r.apply(.Map { id: r.a.s.maps[0].id, cam: 0, act: .Enlarge })
+        r.frames(3)
+        let (x, y) = r.spot_of("Rest", 1, 20.0, 20.0)
+        r.right(x, y)
+        assert r.menu() == "Open, Open in split, Focus, Collapse, (Expand), Copy link"
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.context is .None && r.a.s.panel is .Drawing
+        // The keyboard is the map's again.
+        let c = r.a.s.maps[0].cams[1]
+        r.key(.Left, ui.Mods { shift: true })
+        assert r.a.s.maps[0].cams[1].x == c.x + 60.0
+        r.right(r.a.s.win_w / 2.0, r.a.s.win_h - 60.0)
+        assert r.menu() == "Fit, Reset, Copy as image, Edit source"
+        r.key(.Escape, ui.Mods {})
+        let (x2, y2) = r.spot_of("Rest", 1, 20.0, 20.0)
+        r.right(x2, y2)
+        r.choose("Open")
+        assert r.a.s.panel is .None && r.a.s.docs[r.a.s.cur].path == "plan/goals/Rest.md"
+        r.sh.close()
+    }
+}
+
+priv const TIMED: str = "kanban: { groupBy: kind }\ngantt: { start: from, end: to, density: comfortable }\n"
+
+priv fn noon(day: str) -> Option<std.time.DateTime> { if (try std.time.parse_date(day)) is .Ok(d) { .Some(std.time.DateTime { date: d, time: std.time.TimeOfDay { hour: 12, minute: 0, second: 0, nano: 0 } }) } else { .None } }
+
+fn Rig.timed(dir: str) -> Rig needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    let r = Rig.plan(dir, PLAN.replace("filter: [kind]\n", "filter: [kind]\n$TIMED").replace("height: 400", "height: 700"))?
+    std.sys.write_text("$dir/plan/goals/Rest.md", "---\ntitle: Rest\nfrom: 2026-01-10\nto: 2026-03-20\n---\n")?
+    std.sys.write_text("$dir/plan/tasks/Sleep.md", "---\ntitle: Sleep\ngoal: \"[[Rest]]\"\nkind: home\nfrom: 2026-02-01\n---\n")?
+    r.a.s.disk_changed()
+    r.a.s.clock = noon("2026-02-15")
+    r.apply(.Map { id: r.a.s.maps[0].id, cam: 0, act: .Rail })
+    r.frames(120)
+    r
+}
+
+test "the panel switches between map, chart and board" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.timed(t.path())?
+        let text = r.text()
+        r.press_rail("kanban", 0)
+        assert r.a.s.maps[0].mode is .Kanban && r.a.s.maps[0].placed.heads.len() == 3
+        assert std.text.join(["${h.label} ${h.count}" for h in r.a.s.maps[0].placed.heads], ", ") == "home 2, sport 1, (none) 2"
+        r.press_rail("gantt", 0)
+        assert r.a.s.maps[0].chart is .Some(c) && c.today is .Some(_) && r.cards() == "Rest Sleep Grow Água Run"
+        // The sign is before the name here.
+        r.press_rail("show subtasks", 0)
+        assert r.cards() == "Rest Grow"
+        let v = r.a.s.maps[0]
+        let sign = if v.chart is .Some(c) { c.sign_x(0).to_f32() } else { 0.0 }
+        let (x, y) = r.spot_of("Rest", 0, sign, v.placed.spots[v.placed.shown[0]].h.to_f32() / 2.0)
+        r.click(x, y)
+        assert r.cards() == "Rest Sleep Grow"
+        r.press_rail("week", 0)
+        assert r.a.s.maps[0].scale is .Week && r.a.s.maps[0].chart is .Some(c2) && c2.ticks.len() > 8
+        r.press_rail("compact", 0)
+        assert r.a.s.maps[0].chart is .Some(c3) && c3.row_h == 50.0
+        // Fitted, the name of the last month fits too.
+        r.apply(.Map { id: r.a.s.maps[0].id, cam: 0, act: .Fit })
+        r.frames(60)
+        let q = r.a.s.maps[0]
+        assert map_margin(q) >= 90.0 && q.cams[0].x + (q.placed.right.to_f32() + map_margin(q)) * q.cams[0].k <= q.cams[0].w + 0.5
+        // A filter is for all three.
+        r.press_rail("show subtasks", 0)
+        r.press_rail("home", 0)
+        assert r.cards() == "Sleep Água" || r.cards() == "Rest Sleep Grow Água"
+        r.press_rail("map", 0)
+        assert r.a.s.maps[0].chart is .None && r.a.s.maps[0].mode is .Map
+        assert r.text() == text
+        r.sh.close()
+    }
+}
+
+test "a saved view brings its picture back, and today moves on by itself" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.timed(t.path())?
+        r.press_rail("gantt", 0)
+        r.press_rail("Save current as…", 0)
+        r.type("time")
+        r.key(.Enter, ui.Mods {})
+        assert r.text().contains("    view: gantt\n")
+        r.press_rail("map", 0)
+        assert r.a.s.maps[0].view == ""
+        r.press_rail("time", 0)
+        assert r.a.s.maps[0].mode is .Gantt
+        let was = if r.a.s.maps[0].chart is .Some(c) { c.today ?? 0.0 } else { 0.0 }
+        r.a.s.clock = noon("2026-02-16")
+        r.send_tick()
+        r.frames(2)
+        assert r.a.s.maps[0].chart is .Some(c) && c.today == .Some(was + 4.0)
+        r.sh.close()
+    }
+}
+
+test "saved views are written in the block and nowhere else, each time as one step" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        for crlf in [false, true] {
+            let text = if crlf { PLAN.replace("\n", "\r\n") } else { PLAN }
+            let nl = if crlf { "\r\n" } else { "\n" }
+            let r = Rig.plan(t.path(), text)?
+            r.apply(.Map { id: r.a.s.maps[0].id, cam: 0, act: .Rail })
+            r.frames(2)
+            r.press_rail("home", 0)
+            r.click_sign("Rest")
+            r.press_rail("Save current as…", 0)
+            assert r.a.s.maps[0].naming is .Some(n) && n.text == "home"
+            r.type(" ção")
+            r.key(.Enter, ui.Mods {})
+            let saved = text.replace("filter: [kind]$nl", "filter: [kind]${nl}views:$nl  - name: home ção$nl    filters:$nl      kind:$nl        - home$nl    view: map$nl    collapsed:$nl      - plan/goals/Rest.md${nl}activeView: home ção$nl")
+            assert r.text() == saved
+            assert r.a.s.maps[0].view == "home ção" && r.a.s.maps[0].naming is .None
+            r.cmd('z')
+            assert r.text() == text && r.a.s.maps[0].view == ""
+            r.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+            assert r.text() == saved
+            // Reset shows all and lets go of the view; a click brings it back.
+            r.press_rail("Reset", 0)
+            assert r.cards() == "Grow Rest Água Run Sleep" && !r.text().contains("activeView")
+            r.press_rail("home ção", 0)
+            assert r.text() == saved && r.a.s.maps[0].closed.contains("plan/goals/Rest.md")
+            let shown = r.cards()
+            // Opened anew, the map starts with it.
+            r.a.s.maps = []
+            r.frames(2)
+            assert r.cards() == shown && r.a.s.maps[0].view == "home ção"
+            r.apply(.Map { id: r.a.s.maps[0].id, cam: 0, act: .Rail })
+            r.frames(2)
+            // Reading only: views can be looked at, and nothing is offered that writes.
+            r.a.s.vault.read_only = true
+            r.send_tick()
+            assert r.rail() == "[kind] home* sport [Saved views] home ção* Titles only Reset"
+            r.press_rail("home ção", 0)
+            assert r.text() == saved && r.a.s.maps[0].view == ""
+            r.press_rail("home ção", 0)
+            r.a.s.vault.read_only = false
+            r.a.s.docs[r.a.s.cur].buf.locked = false
+            r.send_tick()
+            r.press_rail("Edit", 0)
+            r.apply(.Map { id: r.a.s.maps[0].id, cam: 0, act: .Name("x: y") })
+            r.key(.Enter, ui.Mods {})
+            assert r.text() == saved.replace("name: home ção", "name: \"x: y\"").replace("activeView: home ção", "activeView: \"x: y\"")
+            r.press_rail("Delete", 0)
+            assert r.text().contains("views:")
+            r.press_rail("Delete it?", 0)
+            assert r.text() == text
+            r.sh.close()
+        }
+    }
+}
+
+test "a map is dragged by its handle, also when it reaches into the margin" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let text = PLAN.replace("height: 400\n", "height: 400\nwidth: 200%\n")
+        let r = Rig.plan(t.path(), text)?
+        r.frames(3)
+        assert r.box().x < r.page().x + r.a.s.text_x(r.a.s.focus) - 10.0
+        // The mouse is on the map, which is not the page's any more.
+        let (x, y) = r.spot_of("Grow", 0, 20.0, 20.0)
+        r.send(.Move { x, y })
+        r.frames(1)
+        let hs = r.a.s.handles(r.a.s.cur)
+        assert hs.len() == 1 && hs[0].on == .Block(2) && hs[0].at.w >= 5.5
+        let d = r.a.s.cur
+        let gx = r.page().x + r.a.s.text_x(r.a.s.focus) + hs[0].at.x + hs[0].at.w / 2.0
+        let gy = r.page().y + PAGE_TOP - r.a.s.docs[d].scroll + hs[0].at.y + hs[0].at.h / 2.0
+        assert gx < r.box().x
+        r.send(.Move { x: gx, y: gy })
+        r.send(.Down { x: gx, y: gy })
+        for k in 1..5u64 { r.send(.Move { x: gx, y: gy - k.to_f32() * 12.0 }); r.tick(1) }
+        r.send(.Up { x: gx, y: gy - 48.0 })
+        r.frames(2)
+        assert r.text().starts_with("```mindmap") && r.text().contains("```\n\ntop\n\nend é\n")
+        r.cmd('z')
+        assert r.text() == text
+        r.sh.close()
+    }
+}

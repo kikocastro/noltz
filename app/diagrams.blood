@@ -1,0 +1,213 @@
+/// Mermaid diagrams, drawn by the `mermaid` package: it reads the text, places everything and hands
+/// back rectangles, triangles, strokes and labels, painted here. When and where a diagram shows is up
+/// to `drawings.blood`. Nothing is fetched and no script runs.
+///
+/// Diagrams are laid out for text of 12 points and scaled when painted, so the zoom of the page does
+/// not change how one is arranged.
+namespace app
+
+/// What one frame can wait for: about 2.5 ms at worst, on an Apple Silicon Mac.
+priv const MOST_NODES: u32 = 200
+priv const MOST_EDGES: u32 = 400
+priv const MERMAID_PT: f32 = 12.0
+
+/// How many points of the page one of the diagram takes, beside text of `size`.
+priv fn mermaid_scale(size: f32) -> f32 { size * 0.84 / MERMAID_PT }
+
+priv fn rgba(c: ui.Color) -> color.Rgba { color.Rgba { r: c.r, g: c.g, b: c.b, a: c.a } }
+priv fn ink_of(c: color.Rgba) -> ui.Color { ui.Color { r: c.r, g: c.g, b: c.b, a: c.a } }
+
+priv fn mermaid_style(p: Palette, room: f32) -> mermaid.Style {
+    mermaid.Style {
+        text: rgba(p.text), muted: rgba(p.muted), surface: rgba(p.bg), surface_border: rgba(p.line)
+        node_fill: rgba(p.bg.over_srgb(p.accent, p.tint)), node_border: rgba(p.bg.over_srgb(p.accent, 0.6)), line: rgba(p.muted)
+        cluster_fill: rgba(p.code_bg), cluster_border: rgba(p.bg.over_srgb(p.faint, 0.5)), label_bg: rgba(p.bg)
+        font_pt: MERMAID_PT, max_width: room, padding: 8.0
+        limits: mermaid.Limits { max_nodes: MOST_NODES, max_edges: MOST_EDGES, max_subgraphs: 60 }
+    }
+}
+
+// ---- Measuring
+
+/// The faces that diagrams use.
+priv const FACES: [u8; 4] = [ui.FACE_REGULAR, ui.FACE_MEDIUM, ui.FACE_SEMIBOLD, FACE_ITALIC]
+
+priv fn face_of(f: mermaid.FontSpec) -> u8 {
+    if f.mono { ui.FACE_MONO } else if f.italic { FACE_ITALIC } else if f.weight >= 600 { ui.FACE_SEMIBOLD } else if f.weight >= 500 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+}
+
+/// Widths of single characters at 1 point. The package measures through a trait that cannot ask the
+/// system, so every character of the text is measured before it starts. Adding them up leaves out
+/// kerning, which is far less than the room around a label.
+priv struct Glyphs { at: Map<Vec<u8>, u32>, widths: [Vec<f32>; 4] }
+
+priv fn glyphs_of(text: str, mut r: Ruler) -> Glyphs needs { ui.WindowHost } {
+    let g = Glyphs { at: Map.new(), widths: [[], [], [], []] }
+    // The package adds a few of its own: %, « ».
+    let all = "$text 0123456789%.[]<>«»…ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    let b: [u8] = all
+    let i: u64 = 0
+    while i < b.len() {
+        let to = std.num.max(i + 1, std.text.cluster_at(all, i).end)
+        let known = g.at.index_of_slice(b[i..to]) catch { std.NotFound {} => std.u64.MAX }
+        if known == std.u64.MAX && b[i] != '\n' {
+            g.at.insert(b[i..to].to_vec(), g.widths[0].len().to_u32())
+            for k in 0..FACES.len() { g.widths[k].push(r.width(b[i..to], FACES[k], MERMAID_PT) / MERMAID_PT) }
+        }
+        i = to
+    }
+    g
+}
+
+impl mermaid.TextMeasure for Glyphs {
+    fn measure_line(m: Self, text: str, font: mermaid.FontSpec) -> mermaid.TextBox {
+        let face = face_of(font)
+        let k: u64 = 0
+        while k + 1 < FACES.len() && FACES[k] != face { k += 1 }
+        if FACES[k] != face { k = 0 }
+        let w: f32 = 0.0
+        let b: [u8] = text
+        let i: u64 = 0
+        while i < b.len() {
+            let to = std.num.max(i + 1, std.text.cluster_at(text, i).end)
+            let slot = m.at.index_of_slice(b[i..to]) catch { std.NotFound {} => std.u64.MAX }
+            w += if slot == std.u64.MAX { 0.6 } else { m.widths[k][slot] }
+            i = to
+        }
+        mermaid.TextBox { w: w * font.size_pt, h: font.size_pt * 1.35 }
+    }
+
+    /// The package only asks for whole lines, and wraps them itself.
+    fn measure_wrap(m: Self, text: str, font: mermaid.FontSpec, _max_w: f32) -> mermaid.TextBox { m.measure_line(text, font) }
+}
+
+// ---- Making
+
+priv fn draw_mermaid(b: Brief, mut r: Ruler) -> mermaid.Scene needs { ui.WindowHost } fails { Undrawn } {
+    let p = if b.dark { Palette.dark() } else { Palette.light() }
+    let style = mermaid_style(p, b.width / mermaid_scale(b.size))
+    let glyphs = glyphs_of(b.text, mut r)
+    let got = try {
+        let d = mermaid.parse_with_limits(b.text, style.limits)?
+        mermaid.layout_with(d, style, glyphs)?
+    }
+    match move got {
+        .Ok(m) => { keep_readable(mut m, p); m }
+        .Err(e) => fail undrawn(e)
+    }
+}
+
+/// Lines are counted from the opening fence, as the first line of the text is 1.
+priv fn undrawn(e: mermaid.Error) -> Undrawn {
+    match e {
+        .Empty => Undrawn { why: "There is nothing to draw yet", fault: false }
+        .UnsupportedDiagram { header, .. } => {
+            let known = false
+            for k in KINDS_TO_COME { if std.text.eq_ignore_ascii_case(k, header) { known = true } }
+            if known { Undrawn { why: "Diagrams of the kind “$header” can’t be drawn yet", fault: false } } else { Undrawn { why: "“$header” is not a kind of diagram" } }
+        }
+        .Syntax { line, message, .. } => Undrawn { why: "Line $line: ${clip(message, 90)}" }
+        .LimitExceeded { .. } => Undrawn { why: "This diagram is too large to draw", fault: false }
+    }
+}
+
+/// What Mermaid knows and the package does not.
+priv const KINDS_TO_COME: [str; 22] = [
+    "erDiagram", "gantt", "gitGraph", "journey", "mindmap", "timeline", "quadrantChart", "requirementDiagram"
+    "sankey", "sankey-beta", "xychart", "xychart-beta", "block", "block-beta", "packet", "packet-beta", "architecture-beta", "kanban", "C4Context", "radar-beta", "treemap-beta", "zenuml"
+]
+
+/// A box with a colour of its own but none for its text gets one that can be read on it, whatever the theme.
+priv fn keep_readable(mut m: mermaid.Scene, p: Palette) {
+    for n in m.nodes {
+        if n.style.text_color is .Some(_) { continue }
+        let .Some(fill) = n.style.fill else { continue }
+        let back = p.bg.over_srgb(ink_of(fill).with_alpha(1.0), fill.a)
+        let dark = Palette.light().text
+        let light = Palette.dark().text
+        let ink = rgba(if contrast(back, dark) > contrast(back, light) { dark } else { light })
+        for k in 0..m.labels.len() {
+            let x = m.labels[k].x + m.labels[k].w / 2.0
+            let y = m.labels[k].y + m.labels[k].h / 2.0
+            if !m.labels[k].is_edge_label && x >= n.rect.x && x < n.rect.right() && y >= n.rect.y && y < n.rect.bottom() { m.labels[k].color = ink }
+        }
+    }
+}
+
+priv fn mermaid_svg(m: mermaid.Scene, dark: bool) -> str {
+    mermaid.to_svg(m, mermaid_style(if dark { Palette.dark() } else { Palette.light() }, m.width))
+}
+
+// ---- Painting
+
+/// The toolkit draws at most this many strokes on one canvas.
+priv const STROKES: u64 = 256
+
+/// Paints layer by layer, so that a box covers the lines that pass under it, and the words last.
+priv fn paint_mermaid(m: mermaid.Scene, at: ui.Size, top: f32, bottom: f32, mut v: ui.View<Msg>) {
+    let k = at.w / std.num.max(1.0, m.width)
+    let whole = ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h } }
+    for layer in 0..4u8 { v.stack("layer$layer", whole) { mut v => paint_layer(m, layer, k, at, top, bottom, mut v) } }
+    v.stack("words", whole) { mut v =>
+        for q in m.labels {
+            if (q.y + q.h) * k < top || q.y * k > bottom { continue }
+            let size = q.font.size_pt * k
+            let align: ui.TextAlign = match q.align { .Left => .Left, .Center => .Center, .Right => .Right }
+            // Wider than was measured, so that nothing is cut for want of a hair.
+            let (x, w) = match q.align { .Left => (q.x * k, q.w * k + 8.0), .Center => (q.x * k - 8.0, q.w * k + 16.0), .Right => (q.x * k - 8.0, q.w * k + 8.0) }
+            let _ = v.paint_text(q.text, ui.PaintText { at: ui.Rect { x, y: (q.y + q.h / 2.0) * k - size * 0.6, w, h: size * 1.3 }, color: ink_of(q.color), font: ui.Font.aligned(size, face_of(q.font), align), pin_y: .Start })
+        }
+    }
+}
+
+priv fn paint_layer(m: mermaid.Scene, layer: u8, k: f32, at: ui.Size, top: f32, bottom: f32, mut v: ui.View<Msg>) {
+    for f in m.fills {
+        match f {
+            .Rect { x, y, w, h, radius, corners, color: c, layer: on } => {
+                if on != layer || (y + h) * k < top || y * k > bottom { continue }
+                let least = std.num.min(w, h) * k / 2.0
+                let round = match corners { .Sharp => 0.0, .Rounded => std.num.min(radius * k, least), .Capsule | .Circle => least }
+                mark(mut v, x * k, y * k, w * k, h * k, ink_of(c), round)
+            }
+            .Tris { from, len, color: c, layer: on } => {
+                if on != layer { continue }
+                for i in from.to_u64()..std.num.min((from + len).to_u64(), m.tris.len()) {
+                    let t = m.tris[i]
+                    v.tri(ui.engine.tri_solid(t.a.x * k, t.a.y * k, t.b.x * k, t.b.y * k, t.c.x * k, t.c.y * k, ink_of(c), 1.0, ui.engine.NO_CLIP, t.sharp_bits))
+                }
+            }
+        }
+    }
+    let seen: Vec<u64> = []
+    for i in 0..m.strokes.len() { if m.strokes[i].layer == layer && stroke_shows(m.strokes[i], k, top, bottom) { seen.push(i) } }
+    let from: u64 = 0
+    while from < seen.len() {
+        let to = std.num.min(from + STROKES, seen.len())
+        v.canvas_static("s${from / STROKES}", at) { mut c => for i in from..to { put_stroke(m.strokes[seen[i]], k, mut c) } }
+        from = to
+    }
+}
+
+priv fn stroke_shows(t: mermaid.Stroke, k: f32, top: f32, bottom: f32) -> bool {
+    let (lo, hi) = match t.kind {
+        .Line => (std.num.min(t.p0.y, t.p1.y), std.num.max(t.p0.y, t.p1.y))
+        .QuadBezier => (std.num.min(t.ctrl.y, std.num.min(t.p0.y, t.p1.y)), std.num.max(t.ctrl.y, std.num.max(t.p0.y, t.p1.y)))
+        .Arc => (t.p0.y - t.p1.x, t.p0.y + t.p1.x)
+    }
+    (hi + t.width) * k >= top && (lo - t.width) * k <= bottom
+}
+
+priv fn put_stroke(t: mermaid.Stroke, k: f32, mut c: ui.canvas.Ctx) {
+    let dashed = t.dash_period > 0.05
+    let st = ui.canvas.StrokeStyle {
+        width: t.width * k, ink: ink_of(t.color), dash_period: if dashed { t.dash_period * k } else { 0.0 }, dash_duty: if dashed { t.dash_duty } else { 1.0 }
+        caps: (if t.round_cap { ui.CAP_ROUND } else { 0 }) | (if dashed { ui.CAP_DASH } else { 0 })
+    }
+    let a = ui.canvas.Pt.new(t.p0.x * k, t.p0.y * k)
+    let z = ui.canvas.Pt.new(t.p1.x * k, t.p1.y * k)
+    match t.kind {
+        .Line => c.line(a, z, st)
+        .QuadBezier => c.quad_bezier(a, ui.canvas.Pt.new(t.ctrl.x * k, t.ctrl.y * k), z, st)
+        .Arc => c.arc(a, t.p1.x * k, t.ctrl.x, t.ctrl.y, st)
+    }
+}

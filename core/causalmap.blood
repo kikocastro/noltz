@@ -1,0 +1,403 @@
+/// Causal maps: ```` ```causalmap ```` blocks that draw notes as the variables of a system, with an arrow for each
+/// `affects: [{ to, sign, loops }]` in their properties. As in the Obsidian plugin Markdown Mindmap, loops are found
+/// here and not taken from what notes say: an even number of `-` arrows makes a loop reinforcing, an odd one balancing.
+///
+/// The settings are a `Config` whose levels are only the folders to read, so that a causal map finds its notes, and
+/// the folder they start at, as a mind map does.
+namespace core.mindmap
+
+/// What only a causal map has. The first `folders` levels hold variables, the others cards that name loops.
+@derive(Eq, Show)
+pub struct Causal {
+    pub folders: u64
+    pub affects: str, pub label: str, pub kind: str
+    pub colors: Vec<(str, str)>
+    pub node_w: f64, pub spacing: f64, pub rounds: u64
+}
+
+/// An arrow. `tags` are the loops that the note says it is part of.
+@derive(Eq, Show) pub struct Cause { pub from: u64, pub to: u64, pub minus: bool, pub tags: Vec<str> = [] }
+
+/// `nodes` in the order of the arrows, and `edges` by their place in `Causes.edges`; the last one closes the loop.
+@derive(Eq, Show)
+pub struct Loop { pub name: str, pub label: str, pub balancing: bool, pub declared: bool, pub nodes: Vec<u64>, pub edges: Vec<u64> }
+
+/// All of a causal map but its notes. `ids` and `kinds` have one for each node.
+@derive(Eq, Show)
+pub struct Causes { pub ids: Vec<str>, pub kinds: Vec<str>, pub edges: Vec<Cause>, pub loops: Vec<Loop> }
+
+/// An arrow as drawn: from one box to the other, bent towards `mx`, `my`.
+@derive(Copy, Eq, Show) pub struct Bow { pub x1: f64, pub y1: f64, pub mx: f64, pub my: f64, pub x2: f64, pub y2: f64 }
+
+/// Every variable pushes every other, so there can't be as many as cards.
+pub const MOST_CAUSES: u64 = 1_000
+/// Pairs of variables looked at, at most, to find their places: all rounds of the plugin for some 500.
+priv const MOST_PUSHES: u64 = 40_000_000
+
+pub const CAUSE_SIZE: f64 = 11.5
+pub const CAUSE_LINE: f64 = 16.0
+priv const CAUSE_PAD: f64 = 28.0
+priv const CAUSE_MARGIN: f64 = 24.0
+
+// ---- The block
+
+pub fn read_causal(text: str) -> Config fails { Bad } {
+    let v = parse(text)?
+    let label = v.get("labelField").text()
+    if label.is_empty() { label = "label" }
+    let kind = v.get("typeField").text()
+    let affects = v.get("edgesField").text()
+    let keep: Vec<Pair> = if v.get("where") is .Map(pairs) { pairs.clone() } else { [] }
+    let levels: Vec<Level> = []
+    // Text by itself is no list, here as in the plugin.
+    if v.get("folders") is .List(items) { for f in items { levels.push(folder_of(f, label, keep)) } }
+    let folders = levels.len()
+    if folders == 0 { fail Bad { why: "A causal map needs a non-empty `folders:` list with the folders of your variables." } }
+    if v.get("loopFolders") is .List(items) { for f in items { levels.push(folder_of(f, "label", [])) } }
+    let height = number(v.get("height")) ?? HEIGHT
+    let l = v.get("layout")
+    Config {
+        title: v.get("title").text(), height: if height > 0.0 { height } else { HEIGHT }, width: share(v.get("width"))
+        mode: .Causal, levels: move levels, links: [], filter: [], names: [], in_context: false, sizes: Sizes {}
+        gantt: .None, kanban: .None, all_fields: v.get("properties") is .Bool(true), views: [], active: ""
+        causal: .Some(Causal {
+            folders, affects: if affects.is_empty() { "affects" } else { affects }, label, kind: if kind.is_empty() { "type" } else { kind }
+            colors: text_pairs(v.get("typeColors"))
+            node_w: std.f64.clamp(number(l.get("nodeWidth")) ?? 180.0, 40.0, 2000.0)
+            spacing: std.f64.clamp(number(l.get("spacing")) ?? 270.0, 1.0, 10_000.0)
+            rounds: std.f64.clamp(number(l.get("iterations")) ?? 300.0, 0.0, 5000.0).to_u64()
+        })
+    }
+}
+
+priv fn folder_of(f: Value, label: str, keep: Vec<Pair>) -> Level {
+    Level { id: "", label: "", from: f.text(), color: "", card: CardFields { title: label.clone() }, keep: keep.clone() }
+}
+
+// ---- Variables, arrows and loops
+
+/// Purple for what comes from outside, red for what should be low, blue for what should be high, and green for
+/// what learns.
+priv fn cause_color(kind: str, own: Vec<(str, str)>) -> str {
+    for c in own { if c.0 == kind { return if c.1.is_empty() { "#7f8c8d" } else { c.1.clone() } } }
+    match kind { "driver" => "#9b59b6", "vice" => "#e74c3c", "capability" => "#3498db", "virtue" => "#2ecc71", _ => "#7f8c8d" }
+}
+
+/// Finds the variables, their arrows and the loops these make. A note is known by its `id`, else its name; of two
+/// with the same the first counts. `fields` and `resolve` are as for `collect` and `Graph.connect`.
+pub fn collect_causes(c: Config, paths: Vec<str>, fields: |u64| -> Value, resolve: |str, str| -> Option<str>) -> (Graph, Causes) fails { Bad } {
+    let g = Graph { nodes: [], levels: [[]], places: Map.new() }
+    let out = Causes { ids: [], kinds: [], edges: [], loops: [] }
+    let .Some(o) = c.causal else { return (move g, move out) }
+    let near: Vec<(Order, u64)> = []
+    for i in 0..paths.len() { if c.reaches(paths[i]) { near.push((order_of(paths[i]), i)) } }
+    near.sort_by { a, b => a.0.cmp(b.0) }
+    let by_id: Map<str, u64> = Map.new()
+    let by_base: Map<str, u64> = Map.new()
+    let labels: Map<str, str> = Map.new()
+    for n in near {
+        let path = paths[n.1].clone()
+        let f = fields(n.1)
+        let base = base_of(path)
+        let id = f.get("id").text()
+        if id.is_empty() { id = base.clone() }
+        let is_loop = false
+        let is_node = false
+        for li in 0..c.levels.len() { if in_folder(path, c.levels[li].from) { if li < o.folders { is_node = true } else { is_loop = true } } }
+        if is_loop { labels.insert(id.clone(), f.get("label").text()) }
+        if !is_node || !matches(f, c.levels[0].keep) || by_id.contains(id) { continue }
+        if g.nodes.len() >= MOST_CAUSES { fail Bad { why: "more than ${MOST_CAUSES} notes: narrow the map with `folders:` or `where:`" } }
+        let at = g.nodes.len()
+        let kind = f.at(o.kind).text()
+        by_id.insert(id.clone(), at)
+        by_base.insert(base.clone(), at)
+        g.places.insert(path.clone(), at)
+        g.levels[0].push(at)
+        let node = node_of(CardFields {}, path, move f, 0, at, cause_color(kind, o.colors))
+        let label = node.fields.at(o.label).text()
+        if !label.is_empty() { node.title = move label }
+        g.nodes.push(move node)
+        out.ids.push(move id)
+        out.kinds.push(move kind)
+    }
+    let seen: Set<u64> = Set.new()
+    for i in 0..g.nodes.len() {
+        for x in g.nodes[i].fields.at(o.affects).items() {
+            let key = link_name(x.get("to"))
+            if key.is_empty() { continue }
+            let to = by_id.lookup(key)
+            if to is .None { to = by_base.lookup(key) }
+            if to is .None && resolve(key, g.nodes[i].path) is .Some(p) { to = g.places.lookup(p) }
+            let .Some(j) = to else { continue }
+            if j == i || !seen.insert(i * MOST_CAUSES + j) { continue }
+            let tags = [t.text() for t in x.get("loops").items()]
+            tags.retain { t => !t.is_empty() }
+            out.edges.push(Cause { from: i, to: j, minus: x.get("sign").text() == "-", tags: move tags })
+        }
+    }
+    let cycles = find_cycles(out.ids, out.edges, Bounds {})
+    out.loops = name_loops(cycles, out.edges, labels)
+    (move g, move out)
+}
+
+/// Where to stop, so that a dense map shows its first loops rather than none.
+@derive(Copy)
+struct Bounds { cycles: u64 = 64, long: u64 = 12, steps: u64 = 200_000 }
+
+priv struct Walk { next: Vec<Vec<u64>>, rank: Vec<u64>, on: Vec<bool>, stack: Vec<u64>, found: Vec<Vec<u64>>, start: u64, left: Bounds }
+
+/// Every way round along the arrows, once each, from the node that is first by id.
+fn find_cycles(ids: Vec<str>, edges: Vec<Cause>, most: Bounds) -> Vec<Vec<u64>> {
+    let n = ids.len()
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_by { a, b => std.text.cmp(ids[a], ids[b]) }
+    let w = Walk { next: [[] for _ in 0..n], rank: std.Vec.filled(n, 0), on: std.Vec.filled(n, false), stack: [], found: [], start: 0, left: most }
+    for k in 0..n { w.rank[order[k]] = k }
+    for e in edges { w.next[e.from].push(e.to) }
+    let rank = w.rank.clone()
+    for i in 0..n { w.next[i].sort_by { a, b => rank[a].cmp(rank[b]) } }
+    for i in order {
+        if w.found.len() >= most.cycles { break }
+        w.start = i
+        w.go(i)
+    }
+    w.found.clone()
+}
+
+priv fn Walk.go(mut w: Walk, at: u64) {
+    w.stack.push(at)
+    w.on[at] = true
+    let next = w.next[at].clone()
+    for to in next {
+        if w.found.len() >= w.left.cycles || w.left.steps == 0 { break }
+        w.left.steps -= 1
+        // Such a loop was found from its own start.
+        if w.rank[to] < w.rank[w.start] { continue }
+        if to == w.start {
+            if w.stack.len() >= 2 { let all = w.stack.clone(); w.found.push(move all) }
+            continue
+        }
+        if w.on[to] || w.stack.len() >= w.left.long { continue }
+        w.go(to)
+    }
+    let _ = w.stack.try_pop()
+    w.on[at] = false
+}
+
+/// Names each loop by a tag that all its arrows have, else `L1`, `L2` and on. Those with a tag come first.
+fn name_loops(cycles: Vec<Vec<u64>>, edges: Vec<Cause>, labels: Map<str, str>) -> Vec<Loop> {
+    let at: Map<u64, u64> = Map.new()
+    for k in 0..edges.len() { at.insert(edges[k].from * MOST_CAUSES + edges[k].to, k) }
+    let used: Set<str> = Set.new()
+    let named: Vec<Loop> = []
+    let others: Vec<Loop> = []
+    for c in cycles {
+        let own = [at.lookup(c[i] * MOST_CAUSES + c[(i + 1) % c.len()]) ?? 0 for i in 0..c.len()]
+        let minus: u64 = 0
+        for k in own { if edges[k].minus { minus += 1 } }
+        let tags = edges[own[0]].tags.clone()
+        tags.sort()
+        let name = ""
+        for t in tags {
+            let all = for k in own { if !edges[k].tags.contains(t) { break false } } else { true }
+            if all && !used.contains(t) { name = t.clone(); break }
+        }
+        let l = Loop { name: name.clone(), label: "", balancing: minus % 2 == 1, declared: !name.is_empty(), nodes: c.clone(), edges: move own }
+        if l.declared {
+            l.label = labels.lookup(name) ?? ""
+            let _ = used.insert(move name)
+            named.push(move l)
+        } else { others.push(move l) }
+    }
+    named.sort_by_key { l => order_of(l.name) }
+    let auto: u64 = 0
+    for l in others {
+        auto += 1
+        while used.contains("L$auto") { auto += 1 }
+        let new = l.clone()
+        new.name = "L$auto"
+        named.push(move new)
+    }
+    named
+}
+
+// ---- Places
+
+pub fn cause_lines(title: str, w: f64) -> Vec<str> { wrap(title, w - CAUSE_PAD, CAUSE_SIZE, 3) }
+
+/// Places all variables. Those that hang together are laid out as in the plugin. Each such group is by itself, the
+/// largest first, in rows: together they would push each other out of sight, as nothing pulls them back.
+pub fn Graph.settle(g: Graph, o: Causal, edges: Vec<Cause>) -> Placed {
+    let n = g.nodes.len()
+    let hs = [std.f64.max(46.0, 24.0 + cause_lines(x.title, o.node_w).len().to_f64() * CAUSE_LINE) for x in g.nodes]
+    let groups = groups_of(n, edges)
+    let parts = [spread(c, hs, o, edges) for c in groups]
+    let area: f64 = 0.0
+    let wide: f64 = 0.0
+    for q in parts { area += (q.right + GROUP_GAP) * (q.bottom + GROUP_GAP); wide = std.f64.max(wide, q.right) }
+    wide = std.f64.max(wide, std.f64.sqrt(area) * 1.2)
+    let spots: Vec<Spot> = std.Vec.filled(n, Spot { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let right: f64 = 0.0
+    let bottom: f64 = 0.0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    for k in 0..groups.len() {
+        let q = parts[k]
+        if x > 0.0 && x + q.right > wide { x = 0.0; y = bottom + GROUP_GAP }
+        for i in 0..groups[k].len() { let a = q.spots[i]; spots[groups[k][i]] = Spot { x: a.x + x + CAUSE_MARGIN, y: a.y + y + CAUSE_MARGIN, w: a.w, h: a.h } }
+        right = std.f64.max(right, x + q.right)
+        bottom = std.f64.max(bottom, y + q.bottom)
+        x += q.right + GROUP_GAP
+    }
+    if n > 0 { right += CAUSE_MARGIN; bottom += CAUSE_MARGIN }
+    // From top to bottom, for the keyboard.
+    let shown: Vec<u64> = [i for i in 0..n]
+    shown.sort_by { a, b => if spots[a].y < spots[b].y { .Less } else if spots[a].y > spots[b].y { .Greater } else { a.cmp(b) } }
+    Placed { spots: move spots, shown: move shown, heads: [], wires: [], right, bottom }
+}
+
+/// The variables that arrows link, whichever way they go, in groups; the largest first.
+fn groups_of(n: u64, edges: Vec<Cause>) -> Vec<Vec<u64>> {
+    let near: Vec<Vec<u64>> = [[] for _ in 0..n]
+    for e in edges { near[e.from].push(e.to); near[e.to].push(e.from) }
+    let done: Vec<bool> = std.Vec.filled(n, false)
+    let out: Vec<Vec<u64>> = []
+    for i in 0..n {
+        if done[i] { continue }
+        done[i] = true
+        let one: Vec<u64> = []
+        let todo: Vec<u64> = [i]
+        while todo.try_pop() is .Some(k) {
+            one.push(k)
+            for m in near[k] { if !done[m] { done[m] = true; todo.push(m) } }
+        }
+        one.sort()
+        out.push(move one)
+    }
+    out.sort_by { a, b => if a.len() != b.len() { b.len().cmp(a.len()) } else { a[0].cmp(b[0]) } }
+    out
+}
+
+/// Boxes from 0, 0 on, and where they end.
+priv struct Part { spots: Vec<Spot>, right: f64, bottom: f64 }
+
+priv const GROUP_GAP: f64 = 60.0
+
+/// Puts linked variables near each other and others apart, always in the same way: they start in a circle, push and
+/// pull each other for some rounds, and at last make room where they overlap.
+priv fn spread(some: Vec<u64>, tall: Vec<f64>, o: Causal, all: Vec<Cause>) -> Part {
+    let n = some.len()
+    let place: Map<u64, u64> = Map.new()
+    for i in 0..n { place.insert(some[i], i) }
+    let edges: Vec<(u64, u64)> = []
+    for e in all { if place.lookup(e.from) is .Some(a) && place.lookup(e.to) is .Some(b) { edges.push((a, b)) } }
+    let hs = [tall[i] for i in some]
+    let ws: Vec<f64> = std.Vec.filled(n, o.node_w)
+    let k = o.spacing
+    let round = 2.0 * std.f64.PI
+    let r = std.f64.max(k, n.to_f64() * k / round)
+    let px = [r * std.f64.cos(round * i.to_f64() / n.to_f64()) for i in 0..n]
+    let py = [r * std.f64.sin(round * i.to_f64() / n.to_f64()) for i in 0..n]
+    let rounds = std.num.min(o.rounds, MOST_PUSHES / std.num.max(1, n * n / 2))
+    for step in 0..rounds {
+        let dx: Vec<f64> = std.Vec.filled(n, 0.0)
+        let dy: Vec<f64> = std.Vec.filled(n, 0.0)
+        for i in 0..n {
+            for j in i + 1..n {
+                let ax = px[i] - px[j]
+                let ay = py[i] - py[j]
+                // Never closer than 1.
+                let f = k * k / std.f64.max(ax * ax + ay * ay, 1.0)
+                dx[i] += ax * f
+                dy[i] += ay * f
+                dx[j] -= ax * f
+                dy[j] -= ay * f
+            }
+        }
+        for e in edges {
+            let ax = px[e.0] - px[e.1]
+            let ay = py[e.0] - py[e.1]
+            let f = std.f64.max(std.f64.hypot(ax, ay), 1.0) / k
+            dx[e.0] -= ax * f
+            dy[e.0] -= ay * f
+            dx[e.1] += ax * f
+            dy[e.1] += ay * f
+        }
+        let most = k * 0.5 * (1.0 - step.to_f64() / rounds.to_f64()) + 1.0
+        for i in 0..n {
+            let m = std.f64.hypot(dx[i], dy[i])
+            let c = std.f64.min(m, most) / std.f64.max(m, 1.0e-9)
+            px[i] += dx[i] * c
+            py[i] += dy[i] * c
+        }
+    }
+    part_boxes(ws, hs, mut px, mut py, 18.0)
+    let left = std.f64.INFINITY
+    let top = std.f64.INFINITY
+    for i in 0..n { left = std.f64.min(left, px[i] - ws[i] / 2.0); top = std.f64.min(top, py[i] - hs[i] / 2.0) }
+    let spots = [Spot { x: px[i] - ws[i] / 2.0 - left, y: py[i] - hs[i] / 2.0 - top, w: ws[i], h: hs[i] } for i in 0..n]
+    let right: f64 = 0.0
+    let bottom: f64 = 0.0
+    for q in spots { right = std.f64.max(right, q.x + q.w); bottom = std.f64.max(bottom, q.y + q.h) }
+    Part { spots: move spots, right, bottom }
+}
+
+/// Pushes boxes, given by their middles, apart until none is closer than `pad` to another.
+fn part_boxes(ws: Vec<f64>, hs: Vec<f64>, mut px: Vec<f64>, mut py: Vec<f64>, pad: f64) {
+    for _ in 0..200u64 {
+        let moved = false
+        for i in 0..ws.len() {
+            for j in i + 1..ws.len() {
+                let ox = (ws[i] + ws[j]) / 2.0 + pad - std.f64.abs(px[i] - px[j])
+                let oy = (hs[i] + hs[j]) / 2.0 + pad - std.f64.abs(py[i] - py[j])
+                if ox <= 0.0 || oy <= 0.0 { continue }
+                moved = true
+                // The shorter way.
+                if ox < oy {
+                    let s = if px[i] < px[j] { 0.0 - ox / 2.0 } else { ox / 2.0 }
+                    px[i] += s
+                    px[j] -= s
+                } else {
+                    let s = if py[i] < py[j] { 0.0 - oy / 2.0 } else { oy / 2.0 }
+                    py[i] += s
+                    py[j] -= s
+                }
+            }
+        }
+        if !moved { break }
+    }
+}
+
+/// Where the line from the middle of `q` to a point leaves the box, with a small gap.
+priv fn edge_of(q: Spot, x: f64, y: f64) -> (f64, f64) {
+    let cx = q.x + q.w / 2.0
+    let cy = q.y + q.h / 2.0
+    let dx = x - cx
+    let dy = y - cy
+    let t = std.f64.min((q.w / 2.0 + 5.0) / std.f64.max(std.f64.abs(dx), 1.0e-9), (q.h / 2.0 + 5.0) / std.f64.max(std.f64.abs(dy), 1.0e-9))
+    (cx + dx * t, cy + dy * t)
+}
+
+/// The arrow from `a` to `b`. It bends to one side as seen along it, so that one each way are two lines.
+pub fn bow(a: Spot, b: Spot) -> Bow {
+    let ax = a.x + a.w / 2.0
+    let ay = a.y + a.h / 2.0
+    let bx = b.x + b.w / 2.0
+    let by = b.y + b.h / 2.0
+    let far = std.f64.max(std.f64.hypot(bx - ax, by - ay), 1.0)
+    let out = std.f64.min(48.0, far * 0.18)
+    let mx = (ax + bx) / 2.0 - (by - ay) / far * out
+    let my = (ay + by) / 2.0 + (bx - ax) / far * out
+    let (x1, y1) = edge_of(a, mx, my)
+    let (x2, y2) = edge_of(b, mx, my)
+    Bow { x1, y1, mx, my, x2, y2 }
+}
+
+/// Whether `term`, in small letters, is in the label or the id of node `i`.
+pub fn Causes.has(c: Causes, g: Graph, i: u64, term: str) -> bool { std.text.lower("${g.nodes[i].title} ${c.ids[i]}").contains(term) }
+
+pub fn Causes.loop_named(c: Causes, name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    for i in 0..c.loops.len() { if c.loops[i].name == name { return .Some(i) } }
+    .None
+}

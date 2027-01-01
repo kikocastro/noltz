@@ -1,0 +1,431 @@
+/// The panel at the left of a mind map: search, filters, saved views, and what the map shows. Only saved views
+/// are written, to the `views` and `activeView` keys of the block, each time as one step to undo.
+namespace app
+
+/// A name being typed for a view: a new one, or the one called `old`.
+pub struct Naming { pub text: str, pub old: str = "", pub hint: str = "" }
+
+/// A row or a chip of the panel, below its search field.
+pub struct RailItem { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub what: RailWhat
+    /// The colour of a dot before the text, and what a rest of the mouse tells.
+    pub dot: str = "", pub tip: str = ""
+}
+
+pub enum RailWhat { Heading(str), Note(str), Key(str), Name, Do { text: str, act: MapMsg, on: bool, wide: bool } }
+
+pub const RAIL_W: f32 = 224.0
+/// Space around the panel, and that of its header and search field.
+priv const RAIL_GAP: f32 = 8.0
+priv const RAIL_TOP: f32 = 78.0
+/// A narrower map starts with the panel closed, so that its cards can be read.
+priv const RAIL_FROM: f32 = 900.0
+priv const CHIP_H: f32 = 22.0
+
+pub fn MapView.has_rail(v: MapView, cam: u64) -> bool { v.rail[cam] ?? (v.cams[cam].w >= RAIL_FROM) }
+
+/// How much of the left side the panel covers.
+pub fn MapView.rail_w(v: MapView, cam: u64) -> f32 { if v.has_rail(cam) { RAIL_W + RAIL_GAP } else { 0.0 } }
+
+/// Opens the panel or the list of links, for a picture.
+pub fn MapView.show_off(mut v: MapView, panel: bool) {
+    if panel { for c in 0..2u64 { v.rail[c] = .Some(true) }; v.refit(); return }
+    if v.placed.shown.is_empty() { return }
+    v.chosen = v.graph.nodes[v.placed.shown[v.placed.shown.len() / 2]].path.clone()
+    v.light()
+}
+
+priv fn letters_w(text: str) -> f32 { core.mindmap.units(text).to_f32() * 7.2 + 18.0 }
+
+/// Adds a heading and the chips below it, in as many lines as they need. Returns where the next group goes.
+priv fn put_chips(mut out: Vec<RailItem>, y0: f32, name: str, chips: Vec<(str, MapMsg, bool)>) -> f32 {
+    let w = RAIL_W - 24.0
+    let y = y0
+    out.push(RailItem { x: 0.0, y, w, h: 18.0, what: .Heading(name.clone()) })
+    y += 20.0
+    let x: f32 = 0.0
+    for c in chips {
+        let text = clip(c.0, 28)
+        let wide = std.num.min(w, letters_w(text))
+        if x > 0.0 && x + wide > w { x = 0.0; y += CHIP_H + 4.0 }
+        out.push(RailItem { x, y, w: wide, h: CHIP_H, what: .Do { text, act: c.1.clone(), on: c.2, wide: false } })
+        x += wide + 4.0
+    }
+    y + CHIP_H + 10.0
+}
+
+/// What the panel has, with places from the left and top of its scrolling part.
+pub fn MapView.rail_items(v: MapView, read_only: bool) -> Vec<RailItem> {
+    let out: Vec<RailItem> = []
+    let w = RAIL_W - 24.0
+    let y: f32 = 0.0
+    if v.graph.find(v.focus) is .Some(i) {
+        out.push(RailItem { x: 0.0, y, w, h: CHIP_H, what: .Do { text: "Focus: ${clip(v.graph.nodes[i].title, 22)}  ×", act: .Focus(""), on: true, wide: true } })
+        y += CHIP_H + 10.0
+    }
+    // Only the pictures that the block describes.
+    let modes: Vec<(str, MapMsg, bool)> = [("map", MapMsg.Mode(.Map), v.mode is .Map)]
+    if v.config.gantt is .Some(_) { modes.push(("gantt", .Mode(.Gantt), v.mode is .Gantt)) }
+    if v.config.kanban is .Some(_) { modes.push(("kanban", .Mode(.Kanban), v.mode is .Kanban)) }
+    if modes.len() > 1 { y = put_chips(mut out, y, "View", modes) }
+    if v.mode is .Gantt && v.config.gantt is .Some(_) {
+        let scales: [core.mindmap.Scale; 4] = [.Week, .Month, .Quarter, .Year]
+        y = put_chips(mut out, y, "Scale", [(a.name(), MapMsg.Scale(a), v.scale == a) for a in scales])
+        y = put_chips(mut out, y, "Density", [("compact", MapMsg.Large(false), !v.large), ("comfortable", MapMsg.Large(true), v.large)])
+        y = put_chips(mut out, y, "Rows", [("show subtasks", MapMsg.Subs, v.subs)])
+    }
+    for o in v.options {
+        if o.values.is_empty() { continue }
+        let name = o.prop.clone()
+        for n in v.config.names { if n.0 == o.prop { name = n.1.clone() } }
+        y = put_chips(mut out, y, name, [(a.clone(), MapMsg.Pick { prop: o.prop.clone(), value: a.clone() }, v.is_picked(o.prop, a)) for a in o.values])
+    }
+    if v.config.causal is .Some(_) { y = v.put_causes(mut out, y) }
+    if !v.config.filter.is_empty() || !v.config.views.is_empty() {
+        out.push(RailItem { x: 0.0, y, w, h: 18.0, what: .Heading("Saved views") })
+        y += 20.0
+        for a in v.config.views {
+            let on = v.view == a.name
+            out.push(RailItem { x: 0.0, y, w, h: CHIP_H, what: .Do { text: clip(a.name, 32), act: .See(if on { "" } else { a.name.clone() }), on, wide: true } })
+            y += CHIP_H + 2.0
+        }
+        // The block of an embed belongs to another note.
+        if !read_only && v.place.is_empty() {
+            y += 2.0
+            if v.naming is .Some(n) {
+                out.push(RailItem { x: 0.0, y, w, h: 28.0, what: .Name })
+                y += 32.0
+                if !n.hint.is_empty() { out.push(RailItem { x: 0.0, y, w, h: 18.0, what: .Note(n.hint.clone()) }); y += 20.0 }
+                out.push(RailItem { x: 0.0, y, w: 64.0, h: CHIP_H, what: .Do { text: "Save", act: .NameDone, on: true, wide: false } })
+                out.push(RailItem { x: 68.0, y, w: 64.0, h: CHIP_H, what: .Do { text: "Cancel", act: .NameStop, on: false, wide: false } })
+            } else {
+                let has = v.saved() is .Some(_)
+                if !has { out.push(RailItem { x: 0.0, y, w: 128.0, h: CHIP_H, what: .Do { text: "Save current as…", act: .NameStart(false), on: false, wide: false } }) } else {
+                    out.push(RailItem { x: 0.0, y, w: 66.0, h: CHIP_H, what: .Do { text: "Save as…", act: .NameStart(false), on: false, wide: false } })
+                    out.push(RailItem { x: 70.0, y, w: 44.0, h: CHIP_H, what: .Do { text: "Edit", act: .NameStart(true), on: false, wide: false } })
+                    out.push(RailItem { x: 118.0, y, w: if v.asking { 82.0 } else { 56.0 }, h: CHIP_H, what: .Do { text: if v.asking { "Delete it?" } else { "Delete" }, act: .DropView, on: v.asking, wide: false } })
+                }
+            }
+            y += CHIP_H + 10.0
+        } else { y += 10.0 }
+    }
+    // A chart has no cards, and a variable only has a title.
+    let titles = !(v.mode is .Gantt | .Causal)
+    if titles { out.push(RailItem { x: 0.0, y, w: 84.0, h: CHIP_H, what: .Do { text: "Titles only", act: .Titles, on: v.titles, wide: false } }) }
+    out.push(RailItem { x: if titles { 88.0 } else { 0.0 }, y, w: 52.0, h: CHIP_H, what: .Do { text: "Reset", act: .Reset, on: false, wide: false } })
+    out
+}
+
+pub fn MapView.is_picked(v: MapView, prop: str, value: str) -> bool {
+    for p in v.picks { if p.prop == prop && p.values.contains(value) { return true } }
+    false
+}
+
+/// Picks a value to filter by, or lets go of it. The view that was on is no longer what shows.
+priv fn MapView.pick(mut v: MapView, prop: str, value: str) {
+    let on = v.is_picked(prop, value)
+    let found = false
+    for i in 0..v.picks.len() {
+        if v.picks[i].prop != prop { continue }
+        found = true
+        if on { v.picks[i].values.retain { x => x != value } } else { v.picks[i].values.push(value.clone()) }
+    }
+    if !found { v.picks.push(core.mindmap.Picked { prop: prop.clone(), values: [value.clone()] }) }
+    v.picks.retain { p => !p.values.is_empty() }
+    v.view = ""
+}
+
+/// The saved view that is on.
+priv fn MapView.saved(v: MapView) -> Option<core.mindmap.View> {
+    if v.view.is_empty() { return .None }
+    for w in v.config.views { if w.name == v.view { return .Some(w.clone()) } }
+    .None
+}
+
+/// What shows, as a view to save. Values are in the order of the panel.
+priv fn MapView.as_view(v: MapView, name: str) -> core.mindmap.View {
+    let filters: Vec<core.mindmap.Picked> = []
+    for o in v.options {
+        let on = [a.clone() for a in o.values if v.is_picked(o.prop, a)]
+        if !on.is_empty() { filters.push(core.mindmap.Picked { prop: o.prop.clone(), values: move on }) }
+    }
+    let closed = v.closed.items()
+    closed.sort()
+    core.mindmap.View { name: name.clone(), filters: move filters, closed: move closed, mode: .Some(v.mode) }
+}
+
+/// A name for a new view: what is picked, cut where the plugin cuts it.
+priv fn MapView.new_name(v: MapView) -> str {
+    let all: Vec<str> = []
+    for p in v.as_view("").filters { for a in p.values { all.push(a.clone()) } }
+    let name = std.text.join(all, " · ")
+    if core.mindmap.units(name) <= 32 { return name }
+    let cut = ""
+    for ch in name.chars() {
+        let next = cut.clone()
+        next.push_char(ch)
+        if core.mindmap.units(next) > 31 { break }
+        cut = move next
+    }
+    "${cut.trim_end()}…"
+}
+
+// ---- Messages
+
+/// Whether what the panel shows goes with a block that changed.
+pub fn MapView.check_views(mut v: MapView) {
+    if v.saved() is .None { v.view = "" }
+    v.picks.retain { p => v.config.filter.contains(p.prop) }
+    v.asking = false
+}
+
+/// The messages of the panel. True if they are done with.
+pub fn State.rail_msg(mut s: State, m: u64, cam: u64, act: MapMsg) -> bool needs { ui.WindowHost } {
+    if !(act is .DropView) { s.maps[m].asking = false }
+    if !(act is .Find(_)) { s.maps[m].keys.seek = false }
+    match act {
+        .Rail => {
+            let on = !s.maps[m].has_rail(cam)
+            s.maps[m].rail[cam] = .Some(on)
+            s.maps[m].cams[cam].refit = true
+            s.maps[m].cams[cam].moved = false
+        }
+        .Find(t) => { s.maps[m].find = t.clone(); s.maps[m].light(); return true }
+        .Pick { prop, value } => { s.maps[m].pick(prop, value); s.maps[m].show_all() }
+        .See(name) => {
+            s.maps[m].view = name.clone()
+            if s.maps[m].saved() is .Some(w) { s.maps[m].take(w); s.maps[m].show_all() }
+            s.keep_active(m, name)
+        }
+        .NameStart(rename) => {
+            let old = if rename { s.maps[m].view.clone() } else { "" }
+            s.maps[m].naming = .Some(Naming { text: if rename { old.clone() } else { s.maps[m].new_name() }, old })
+            s.want_name = .Some((s.maps[m].id, cam))
+            return true
+        }
+        .Name(t) => { if s.maps[m].naming is .Some(n) { s.maps[m].naming = .Some(Naming { text: t.clone(), old: n.old.clone() }) }; return true }
+        .NameStop => s.maps[m].naming = .None
+        .NameDone => if !s.save_view(m) { s.want_name = .Some((s.maps[m].id, cam)); return true }
+        .DropView => {
+            // The second press does it.
+            if !s.maps[m].asking { s.maps[m].asking = true } else {
+                s.maps[m].asking = false
+                let gone = s.maps[m].view.clone()
+                let views = s.maps[m].config.views.clone()
+                views.retain { w => w.name != gone }
+                if s.keep_views(m, views, if s.maps[m].config.active == gone { "" } else { s.maps[m].config.active.clone() }) { s.maps[m].view = "" }
+            }
+        }
+        .Loop(name) => {
+            s.maps[m].loop_on = if s.maps[m].loop_on == name { "" } else { name.clone() }
+            s.maps[m].chosen = ""
+            s.maps[m].light()
+        }
+        .Mode(to) => if s.maps[m].mode != to {
+            s.maps[m].mode = to
+            s.maps[m].view = ""
+            if to is .Gantt && !s.maps[m].subs { s.maps[m].fold_all() }
+            s.maps[m].show_all()
+        }
+        .Scale(to) => { s.maps[m].scale = to; s.maps[m].show_all() }
+        .Large(on) => { s.maps[m].large = on; s.maps[m].show_all() }
+        .Subs => {
+            s.maps[m].subs = !s.maps[m].subs
+            if s.maps[m].subs { s.maps[m].closed = Set.new() } else { s.maps[m].fold_all() }
+            s.maps[m].show_all()
+        }
+        .Titles => s.maps[m].titles = !s.maps[m].titles
+        .Reset => {
+            s.maps[m].closed = Set.new()
+            s.maps[m].picks = []
+            s.maps[m].focus = ""
+            s.maps[m].chosen = ""
+            s.maps[m].find = ""
+            s.maps[m].loop_on = ""
+            s.maps[m].titles = false
+            s.maps[m].view = ""
+            s.maps[m].naming = .None
+            s.maps[m].mode = s.maps[m].config.mode
+            s.maps[m].subs = true
+            s.maps[m].show_all()
+            s.keep_active(m, "")
+        }
+        .ScrollRail(by) => { s.maps[m].rail_y = std.num.max(0.0, s.maps[m].rail_y + by); return true }
+        _ => return false
+    }
+    // Back to where keys are of use.
+    if cam == 0 { s.want_page = true } else { s.want_viewer = true }
+    true
+}
+
+/// Closes every branch.
+priv fn MapView.fold_all(mut v: MapView) { for n in v.graph.nodes { if !n.kids.is_empty() { let _ = v.closed.insert(n.path.clone()) } } }
+
+/// After a filter or a view: all of it in sight again.
+priv fn MapView.show_all(mut v: MapView) {
+    v.shuffle = .None
+    v.hover = .None
+    v.arrange()
+    v.refit()
+}
+
+/// Saves what shows under the name that was typed. False if the name has to be another, or pressed again.
+priv fn State.save_view(mut s: State, m: u64) -> bool needs { ui.WindowHost } {
+    let .Some(n) = s.maps[m].naming else { return true }
+    let name = n.text.trim().clone()
+    let old = n.old.clone()
+    let hint = n.hint.clone()
+    if name.is_empty() { s.maps[m].naming = .None; return true }
+    let views = s.maps[m].config.views.clone()
+    if core.mindmap.is_taken(views, name, old) {
+        // A new view may take the place of another, if that is said twice.
+        let again = "Save again to replace it"
+        if !old.is_empty() || hint != again {
+            s.maps[m].naming = .Some(Naming { text: name, old: old.clone(), hint: if old.is_empty() { again } else { "Another view has this name" } })
+            return false
+        }
+    }
+    let new = s.maps[m].as_view(name)
+    let was = if old.is_empty() { name.clone() } else { old.clone() }
+    let kept = false
+    for i in 0..views.len() { if views[i].name == was { new.rest = views[i].rest.clone(); views[i] = new.clone(); kept = true } }
+    if !kept { views = core.mindmap.put_view(views, new) }
+    if s.keep_views(m, views, name) { s.maps[m].view = name; s.maps[m].naming = .None }
+    true
+}
+
+/// Writes the views and which of them is on, as one step to undo.
+priv fn State.keep_views(mut s: State, m: u64, views: Vec<core.mindmap.View>, active: str) -> bool needs { ui.WindowHost } {
+    let keys: Vec<(str, str)> = [("views", core.mindmap.views_yaml(views)), ("activeView", if active.is_empty() { "" } else { core.mindmap.text_yaml(active) })]
+    s.write_map(s.maps[m].id, keys)
+}
+
+/// Writes which view is on, so that the map starts with it. One can still be looked at where nothing is
+/// written.
+priv fn State.keep_active(mut s: State, m: u64, name: str) needs { ui.WindowHost } {
+    if s.map_shut(m) || !s.maps[m].place.is_empty() || s.maps[m].config.active == name { return }
+    let _ = s.write_map(s.maps[m].id, [("activeView", if name.is_empty() { "" } else { core.mindmap.text_yaml(name) })])
+}
+
+// ---- Drawing
+
+/// The box of the map, to find the panel's fields by.
+pub fn State.map_id(s: State, id: u64, cam: u64) -> ui.Id {
+    if cam == 1 { return viewer_id() }
+    s.page_id().child("map").index(s.shown_on(id) ?? 0).child("map")
+}
+
+/// Where the name of a view is typed, or what is searched for.
+pub fn State.name_id(s: State, id: u64, cam: u64) -> ui.Id {
+    let line: u64 = 0
+    if s.map_at(id) is .Some(m) {
+        if s.maps[m].keys.seek { return s.map_id(id, cam).child("over").child("rail").child("find").child("field") }
+        let items = s.maps[m].rail_items(false)
+        for k in 0..items.len() { if items[k].what is .Name { line = k } }
+    }
+    s.map_id(id, cam).child("over").child("rail").child("items").child("line").index(line).child("name")
+}
+
+priv fn rail_field(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.bg), radius: 6.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(8.0, 0.0)
+        color: .Some(p.text), font: font(12.5, ui.FACE_REGULAR), caret_ink: .Some(p.accent)
+    })
+}
+
+/// The panel, or the button that opens it.
+pub fn draw_rail(s: State, p: Palette, m: u64, cam: u64, h: f32, mut v: ui.View<Msg>) {
+    let id = s.maps[m].id
+    let q = s.maps[m]
+    if !q.has_rail(cam) {
+        v.col("closed", ui.Box { w: .Hug, h: .Fixed { pt: h }, justify: .End }) { mut v => v.row("row", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            map_button(s, p, "open", "sidebar.left", "Search and filter the map", .Map { id, cam, act: .Rail }, mut v)
+            // What keeps cards out of sight.
+            let n: u64 = 0
+            for a in q.picks { n += a.values.len() }
+            let say = if q.graph.find(q.focus) is .Some(i) { "Focus: ${clip(q.graph.nodes[i].title, 24)}" } else if !q.view.is_empty() { clip(q.view, 32) } else if n > 0 { "$n ${if n == 1 { "filter" } else { "filters" }}" } else { "" }
+            if !say.is_empty() { label(mut v, "say", say, 11.5, ui.FACE_MEDIUM, p.muted) }
+        } }
+        return
+    }
+    let tall = std.num.max(60.0, h)
+    let items = q.rail_items(s.map_shut(m))
+    let lit = if cam == 1 { q.lit_item(items) } else { Option<u64>.None }
+    let full = if items.is_empty() { 0.0 } else { items[items.len() - 1].y + CHIP_H + 12.0 }
+    let room = std.num.max(0.0, tall - RAIL_TOP)
+    let most = std.num.max(0.0, full - room)
+    let off = std.num.min(q.rail_y, most)
+    let card = v.style(ui.Style { bg: .Some(p.raised), radius: CARD_RADIUS, border_w: 1.0, border: .Some(p.line), clip_children: true })
+    v.col("rail", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fixed { pt: tall }, style: card }) { mut v =>
+        let top = v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 8.0, right: 8.0, bottom: 0.0, specified: true } })
+        v.row("head", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Hug, align: .Center, justify: .SpaceBetween, style: top }) { mut v =>
+            label(mut v, "title", clip(if q.config.title.is_empty() { map_name(q.config) } else { q.config.title }, 25), 12.5, ui.FACE_SEMIBOLD, p.text)
+            map_button(s, p, "shut", "sidebar.left", "Hide this panel", .Map { id, cam, act: .Rail }, mut v)
+        }
+        let under = v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 0.0, specified: true } })
+        v.col("find", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Hug, style: under }) { mut v =>
+            let st = rail_field(mut v, p)
+            v.field("field", "Search…", q.find, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st }) { move t => .Map { id, cam, act: .Find(move t) } }
+            v.on_key(.Escape, ui.Mods {}, if q.find.is_empty() { .Map { id, cam, act: if cam == 1 { .Key(.Back) } else { .NameStop } } } else { .Map { id, cam, act: .Find("") } })
+            v.on_key(.Enter, ui.Mods {}, .Map { id, cam, act: if cam == 1 { .Key(.Found) } else { .NameStop } })
+            if cam == 1 { field_keys(mut v, id) }
+        }
+        let low = v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 10.0, right: 0.0, bottom: 0.0, specified: true } })
+        v.col("items", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fixed { pt: room }, gap: 0.0, style: low }) { mut v =>
+            // Line by line, and never half a line at the ends.
+            let k: u64 = 0
+            let at: f32 = 0.0
+            while k < items.len() {
+                let to = k + 1
+                while to < items.len() && items[to].y == items[k].y { to += 1 }
+                let y = items[k].y - off
+                if y >= 0.0 && y + items[k].h <= room - 10.0 {
+                    let gap = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: y - at, right: 0.0, bottom: 0.0, specified: true } })
+                    v.row_at("line", k, ui.Box { w: .Hug, h: .Hug, gap: 4.0, style: gap }) { mut v => for n in k..to { draw_rail_item(s, q, p, cam, n, items[n], lit == .Some(n), mut v) } }
+                    at = y + items[k].h
+                }
+                k = to
+            }
+        }
+    }
+    let now = q.rail_y
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => if most > 0.0 && !e.mods.cmd { .Send(.Map { id, cam, act: .ScrollRail(std.num.clamp(std.num.min(now, most) + dy, 0.0, most) - now) }) } else if cam == 0 && !e.mods.cmd { .Pass } else { .Take }
+        .Down { .. } | .Move | .Up { .. } => .Take
+        _ => .Pass
+    } }
+}
+
+priv fn rail_dot(t: RailItem, p: Palette, mut v: ui.View<Msg>) {
+    if t.dot.is_empty() { return }
+    let st = v.style(ui.Style { bg: .Some(css_color(t.dot, p.muted)), radius: 4.0 })
+    v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: st })
+}
+
+priv fn draw_rail_item(s: State, q: MapView, p: Palette, cam: u64, k: u64, t: RailItem, lit: bool, mut v: ui.View<Msg>) {
+    let id = q.id
+    match t.what {
+        .Name => {
+            let st = rail_field(mut v, p)
+            v.field("name", "Name of the view", if q.naming is .Some(n) { n.text } else { "" }, ui.FieldSpec { w: .Fixed { pt: t.w }, h: .Fixed { pt: t.h }, style: st }) { move text => .Map { id, cam, act: .Name(move text) } }
+            v.on_key(.Escape, ui.Mods {}, .Map { id, cam, act: .NameStop })
+            v.on_key(.Enter, ui.Mods {}, .Map { id, cam, act: .NameDone })
+            if cam == 1 { field_keys(mut v, id) }
+        }
+        .Heading(text) => v.row_at("h", k, ui.Box { w: .Hug, h: .Fixed { pt: t.h }, align: .Center }) { mut v => label(mut v, "t", clip(text, 34), 10.5, ui.FACE_SEMIBOLD, p.muted) }
+        .Note(text) => v.row_at("n", k, ui.Box { w: .Hug, h: .Fixed { pt: t.h }, align: .Center }) { mut v => label(mut v, "t", text, 11.0, ui.FACE_REGULAR, p.bad) }
+        .Key(text) => v.row_at("k", k, ui.Box { w: .Hug, h: .Fixed { pt: t.h }, align: .Center, gap: 6.0 }) { mut v =>
+            rail_dot(t, p, mut v)
+            label(mut v, "t", text, 11.5, ui.FACE_REGULAR, p.muted)
+        }
+        .Do { text, act, on, wide } => {
+            let st = v.style(ui.Style { bg: .Some(if on { p.accent.with_alpha(0.22) } else if wide { p.raised } else { p.code_bg }), hover_bg: .Some(if on { p.accent.with_alpha(0.3) } else { p.select }), radius: if wide { ROW_RADIUS } else { t.h / 2.0 }, pad: ui.Insets.xy(8.0, 0.0), border_w: if lit { 1.5 } else { 0.0 }, border: .Some(p.accent) })
+            v.row_at("b", k, ui.Box { w: .Fixed { pt: t.w }, h: .Fixed { pt: t.h }, align: .Center, justify: if wide { .Start } else { .Center }, gap: 6.0, style: st }) { mut v =>
+                rail_dot(t, p, mut v)
+                label(mut v, "t", text, 11.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, p.text)
+            }
+            let msg: Msg = .Map { id, cam, act: act.clone() }
+            if t.tip.is_empty() { on_press(mut v, msg) } else { on_press_named(mut v, s, msg, t.tip, "") }
+            v.describe_label("$text${if t.tip.is_empty() { "" } else { ", ${t.tip}" }}${if on { ", on" } else { "" }}")
+        }
+    }
+}

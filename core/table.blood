@@ -1,0 +1,812 @@
+/// Tables: where the cells of a row are, and changes to cells, rows and columns that leave every other
+/// byte as it was. See `docs/architecture.md`.
+///
+/// A table is a run of lines that start with `|`, the second of which is the `|---|` line with as many
+/// cells as the first. Anything else is not understood, and `read` says so.
+namespace core.table
+
+@derive(Copy, Eq, Show)
+pub enum Align { None, Left, Center, Right }
+
+/// Bytes of a line: `from..to` is all between two `|`, and `start..end` the text in it. In an empty cell
+/// both are where text goes.
+@derive(Copy, Eq, Show)
+pub struct Cell { pub from: u64, pub start: u64, pub end: u64, pub to: u64 }
+
+/// Lines `top..end` of a note. There is one of `aligns` for each column.
+@derive(Eq, Show)
+pub struct Table { pub top: u64, pub end: u64, pub aligns: Vec<Align> }
+
+pub fn Table.width(t: Table) -> u64 { t.aligns.len() }
+
+/// Lines `r0..=r1` of the note and columns `c0..=c1`.
+@derive(Copy, Eq, Show)
+pub struct Range { pub r0: u64, pub r1: u64, pub c0: u64, pub c1: u64 }
+
+/// What can be done to a table. `RowUp` and `ColumnLeft` move; `RowTwice` and `ColumnTwice` duplicate.
+/// `Clear` empties the cells of the range, `RowClear` and `ColumnClear` all of its rows or columns.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    RowAbove, RowBelow, RowUp, RowDown, RowTwice, RowClear, RowDelete
+    ColumnBefore, ColumnAfter, ColumnLeft, ColumnRight, ColumnTwice, ColumnClear, ColumnDelete
+    Align(Align), Sort { down: bool }, Clear, Delete
+}
+
+/// The lines to put in place of those of the table, and what is selected then.
+pub struct Plan { pub lines: Vec<str>, pub sel: core.buffer.Sel }
+
+// ---- Finding cells
+
+priv const BLANK: str = "  "
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn blank(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if !is_blank(c) { return false } }
+    true
+}
+
+/// Where the `|` that separate cells are. One after a `\` never does. If `lenient`, neither does one in
+/// code or in `[[ ]]`.
+priv fn bars(line: str, lenient: bool) -> Vec<u64> {
+    let b: [u8] = line
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' { i += 2; continue }
+        if b[i] == '|' { out.push(i) }
+        else if lenient && b[i] == '`' { i = code_end(b, i); continue }
+        else if lenient && b[i] == '[' && i + 1 < b.len() && b[i + 1] == '[' { i = link_end(b, i); continue }
+        i += 1
+    }
+    out
+}
+
+/// Past the code that starts with the backticks at `at`, or past those if it never ends.
+priv fn code_end(b: [u8], at: u64) -> u64 {
+    let open = at
+    while open < b.len() && b[open] == '`' { open += 1 }
+    let i = open
+    while i < b.len() {
+        if b[i] != '`' { i += 1; continue }
+        let z = i
+        while z < b.len() && b[z] == '`' { z += 1 }
+        if z - i == open - at { return z }
+        i = z
+    }
+    open
+}
+
+/// Past the `[[ ]]` that starts at `at`, or past its `[[` if another one starts before it ends.
+priv fn link_end(b: [u8], at: u64) -> u64 {
+    let i = at + 2
+    while i + 1 < b.len() {
+        if b[i] == ']' && b[i + 1] == ']' { return i + 2 }
+        if b[i] == '[' && b[i + 1] == '[' { break }
+        i += 1
+    }
+    at + 2
+}
+
+priv fn cut(line: str, bars: Vec<u64>) -> Vec<Cell> {
+    let b: [u8] = line
+    let out: Vec<Cell> = []
+    let from: u64 = 0
+    while from < b.len() && is_blank(b[from]) { from += 1 }
+    let k: u64 = 0
+    if !bars.is_empty() && bars[0] == from { from += 1; k = 1 }
+    while k <= bars.len() {
+        let to = if k < bars.len() { bars[k] } else { b.len() }
+        let start = from
+        let end = to
+        while start < end && is_blank(b[start]) { start += 1 }
+        while end > start && is_blank(b[end - 1]) { end -= 1 }
+        if start == end { start = from + std.num.min(to - from, 1); end = start }
+        // What follows the closing `|` is not a cell.
+        if k < bars.len() || start < end { out.push(Cell { from, start, end, to }) }
+        from = to + 1
+        k += 1
+    }
+    out
+}
+
+/// The cells of a row in a table of `width` columns. Other apps end a cell at each `|` without a `\`
+/// before it, so that reading wins if it gives a full row. If not, a `|` in code or in `[[ ]]` belongs to
+/// the text.
+pub fn cells(line: str, width: u64) -> Vec<Cell> {
+    let plain = cut(line, bars(line, false))
+    if plain.len() == width || (!line.contains("`") && !line.contains("[[")) { return plain }
+    cut(line, bars(line, true))
+}
+
+/// Whether this is the `|---|:--:|` line.
+pub fn is_rule(line: str) -> bool { rule(line) is .Some(_) }
+
+priv fn rule(line: str) -> Option<Vec<Align>> {
+    let b: [u8] = line
+    let out: Vec<Align> = []
+    for c in cut(line, bars(line, false)) {
+        if c.start == c.end { return .None }
+        let left = b[c.start] == ':'
+        let right = c.end - c.start > 1 && b[c.end - 1] == ':'
+        let from = if left { c.start + 1 } else { c.start }
+        let to = if right { c.end - 1 } else { c.end }
+        if from >= to { return .None }
+        for i in from..to { if b[i] != '-' { return .None } }
+        out.push(if left && right { .Center } else if left { .Left } else if right { .Right } else { .None })
+    }
+    if out.is_empty() || !line.contains("|") { .None } else { .Some(move out) }
+}
+
+/// The table on lines `top..end`, which all start with `|`; `.None` if they make none.
+pub fn read(b: core.buffer.Buffer, top: u64, end: u64) -> Option<Table> {
+    if end < top + 2 || end > b.line_count() { return .None }
+    let .Some(aligns) = rule(b.line(top + 1)) else { return .None }
+    let width = aligns.len()
+    if cells(b.line(top), width).len() == width { .Some(Table { top, end, aligns: move aligns }) } else { .None }
+}
+
+/// The cell that byte `col` is in, or the last one before it.
+pub fn at(all: Vec<Cell>, col: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for k in 0..all.len() { if all[k].from <= col || k == 0 { found = .Some(k) } }
+    found
+}
+
+/// What a cell shows, without Markdown.
+pub fn shown(line: str, c: Cell) -> str {
+    let text: str = line[c.start..c.end].clone()
+    let spans: Vec<core.md.Span> = []
+    core.md.spans(text, 0, mut spans)
+    let out = ""
+    for q in spans { if !(q.kind is .Syntax) { out.push(text[q.start.to_u64()..q.end.to_u64()]) } }
+    out.replace("\\|", "|").trim().clone()
+}
+
+// ---- Writing a row
+
+/// A row in pieces: `head` up to the first `|`, all between the others, and what follows the last.
+priv struct Parts { head: str, raws: Vec<str>, closed: bool, tail: str }
+
+priv fn parts(line: str, width: u64) -> Parts {
+    let all = cells(line, width)
+    if all.is_empty() { return Parts { head: line.clone(), raws: [], closed: true, tail: "" } }
+    let end = all[all.len() - 1].to
+    let closed = end < line.len()
+    Parts {
+        head: line[..all[0].from].clone(), raws: [line[c.from..c.to].clone() for c in all], closed
+        tail: if closed { line[end + 1..].clone() } else { "" }
+    }
+}
+
+/// Whether the byte after `s` would be escaped.
+priv fn ends_open(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = 0
+    while n < b.len() && b[b.len() - 1 - n] == '\\' { n += 1 }
+    n % 2 == 1
+}
+
+/// `s` with a `\` before each `|` that has none.
+pub fn barred(s: str) -> str {
+    let b: [u8] = s
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' { i += 2; continue }
+        if b[i] == '|' { out.push(s[start..i]); out.push("\\"); start = i }
+        i += 1
+    }
+    out.push(s[start..])
+    out
+}
+
+/// `text` as it can stand in a cell: on one line, without a `|` that would end it.
+pub fn fit(text: str) -> str { barred(text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")) }
+
+priv fn join(p: Parts) -> str {
+    let out = p.head.clone()
+    let n = p.raws.len()
+    for k in 0..n {
+        out.push(p.raws[k])
+        let last = k + 1 == n
+        // Only text makes a cell of what is not closed.
+        if last && !p.closed && !blank(p.raws[k]) { break }
+        if ends_open(p.raws[k]) { out.push(" ") }
+        out.push("|")
+    }
+    out.push(p.tail)
+    out
+}
+
+/// Whether `line` has the cells of `p`.
+priv fn holds(line: str, p: Parts, width: u64) -> bool {
+    let all = cells(line, width)
+    if all.len() != p.raws.len() { return false }
+    for k in 0..all.len() { if line[all[k].from..all[k].to].trim_view() != p.raws[k].trim_view() { return false } }
+    true
+}
+
+/// The line that `p` makes in a table of `width` columns. If a `|` in code would end a cell there, all
+/// such are escaped, which other apps need anyway.
+priv fn write(p: Parts, width: u64) -> str {
+    let out = join(p)
+    if holds(out, p, width) { return out }
+    join(Parts { head: p.head.clone(), raws: [barred(r) for r in p.raws], closed: p.closed, tail: p.tail.clone() })
+}
+
+/// `line` with `text` in place of its bytes `lo..hi`, which are in one cell, and where the text ends then.
+/// Whatever `text` is, the other cells stay as they are.
+pub fn put(line: str, width: u64, lo: u64, hi: u64, text: str) -> (str, u64) {
+    let all = cells(line, width)
+    let before = line[..lo].clone()
+    let k = at(all, lo) ?? 0
+    // A `\` typed before it already escapes the first one.
+    let own = fit(text)
+    if ends_open(before) && own.starts_with("\\|") { let rest = own[1..].clone(); own = move rest }
+    let out = "$before$own${line[hi..]}"
+    if k >= all.len() { return (out, lo + own.len()) }
+    let p = parts(line, width)
+    let left = "${line[all[k].from..lo]}$own"
+    p.raws[k] = "$left${line[hi..all[k].to]}"
+    if holds(out, p, width) && !(ends_open(p.raws[k]) && all[k].to < line.len()) { return (out, lo + own.len()) }
+    p.raws[k] = barred(p.raws[k])
+    let fixed = write(p, width)
+    let now = cells(fixed, width)
+    if k >= now.len() { return (fixed.clone(), fixed.len()) }
+    let col = std.num.min(now[k].from + barred(left).len(), now[k].to)
+    (fixed, col)
+}
+
+/// Whether the row `now` has all the cells of `was` as they were, but for the text of the one at byte `col`.
+pub fn keeps(was: str, now: str, width: u64, col: u64) -> bool {
+    let a = cells(was, width)
+    let b = cells(now, width)
+    let k = at(a, col) ?? 0
+    if a.len() != b.len() { return false }
+    for n in 0..a.len() { if n != k && was[a[n].start..a[n].end] != now[b[n].start..b[n].end] { return false } }
+    true
+}
+
+/// The row with cells up to column `c`, which it did not have, and where the text of that one goes.
+pub fn reach(line: str, width: u64, c: u64) -> (str, u64) {
+    let p = parts(line, width)
+    while p.raws.len() <= c { p.raws.push(BLANK.clone()) }
+    if !p.head.contains("|") { p.head.push("|") }
+    let out = write(p, width)
+    let all = cells(out, width)
+    let col = if c < all.len() { all[c].start } else { out.len() }
+    (out, col)
+}
+
+/// An empty row for table `t` of `b`.
+pub fn new_row(b: core.buffer.Buffer, t: Table) -> str {
+    let line = b.line(t.top)
+    let i: u64 = 0
+    while i < line.len() && is_blank(line.byte(i)) { i += 1 }
+    "${line[..i]}|${"$BLANK|".repeat(t.width())}"
+}
+
+// ---- Rows and columns
+
+/// Whether `op` does anything there. The first line stays the heading: it can't move, go or have a row
+/// above it.
+pub fn can(t: Table, g: Range, op: Op) -> bool {
+    let body = t.top + 2
+    match op {
+        .RowBelow | .RowClear | .ColumnClear | .Clear | .Delete => true
+        .RowAbove | .RowTwice | .RowDelete => g.r0 >= body
+        .RowUp => g.r0 > body
+        .RowDown => g.r0 >= body && g.r1 + 1 < t.end
+        .ColumnBefore | .ColumnAfter | .ColumnTwice | .Align(_) => g.c1 < t.width()
+        .ColumnLeft => g.c0 > 0 && g.c1 < t.width()
+        .ColumnRight => g.c1 + 1 < t.width()
+        .ColumnDelete => g.c0 > 0 || g.c1 + 1 < t.width()
+        .Sort { .. } => t.end > body + 1
+    }
+}
+
+/// What `op` makes of the table; `.None` if it can't be done.
+pub fn plan(b: core.buffer.Buffer, t: Table, g: Range, op: Op) -> Option<Plan> {
+    if !can(t, g, op) { return .None }
+    let lines: Vec<str> = [b.line(i).to_owned() for i in t.top..t.end]
+    let width = t.width()
+    let now = g
+    let r0 = g.r0 - t.top
+    let r1 = g.r1 - t.top
+    let n = g.r1 - g.r0 + 1
+    match op {
+        .RowAbove => { put_lines(mut lines, r0, [new_row(b, t)]); now.r1 = g.r0 }
+        .RowBelow => {
+            let to = std.num.max(r1 + 1, 2)
+            put_lines(mut lines, to, [new_row(b, t)])
+            now.r0 = t.top + to
+            now.r1 = now.r0
+        }
+        .RowUp => { let one = take_lines(mut lines, r0 - 1, 1); put_lines(mut lines, r1, move one); now.r0 -= 1; now.r1 -= 1 }
+        .RowDown => { let one = take_lines(mut lines, r1 + 1, 1); put_lines(mut lines, r0, move one); now.r0 += 1; now.r1 += 1 }
+        .RowTwice => {
+            let more: Vec<str> = [lines[i].clone() for i in r0..=r1]
+            put_lines(mut lines, r1 + 1, move more)
+            now.r0 += n
+            now.r1 += n
+        }
+        .RowDelete => {
+            let _ = take_lines(mut lines, r0, n)
+            // The row that takes its place, or else the last one.
+            now.r0 = t.top + (if r0 < lines.len() { r0 } else if lines.len() > 2 { lines.len() - 1 } else { 0 })
+            now.r1 = now.r0
+        }
+        .RowClear | .ColumnClear | .Clear => {
+            for i in 0..lines.len() {
+                if i == 1 || (!(op is .ColumnClear) && (i < r0 || i > r1)) { continue }
+                let p = parts(lines[i], width)
+                for c in 0..p.raws.len() { if op is .RowClear || (c >= g.c0 && c <= g.c1) { p.raws[c] = with_text(p.raws[c], "") } }
+                lines[i] = write(p, width)
+            }
+        }
+        .Delete => {
+            let p = core.buffer.Pos { line: t.top, col: 0 }
+            return .Some(Plan { lines: [], sel: core.buffer.Sel { anchor: p, head: p } })
+        }
+        .Align(to) => {
+            let p = parts(lines[1], width)
+            for c in g.c0..=g.c1 {
+                let raw = p.raws[c].replace(":", "")
+                let dashes: str = raw.trim().clone()
+                p.raws[c] = with_text(raw, match to { .None => dashes, .Left => ":$dashes", .Center => ":$dashes:", .Right => "$dashes:" })
+            }
+            lines[1] = join(p)
+        }
+        .Sort { down } => {
+            let order = sorted(lines, width, g.c0, down)
+            let was = lines.clone()
+            for k in 0..order.len() {
+                lines[k + 2] = was[order[k]].clone()
+                if order[k] == r0 { now.r0 = t.top + k + 2 }
+            }
+            now.r1 = now.r0
+        }
+        .ColumnBefore | .ColumnAfter | .ColumnLeft | .ColumnRight | .ColumnTwice | .ColumnDelete => {
+            let many = g.c1 - g.c0 + 1
+            let gone = if g.c1 < width { many } else { width - std.num.min(g.c0, width) }
+            let wide = match op { .ColumnBefore | .ColumnAfter => width + 1, .ColumnTwice => width + many, .ColumnDelete => width - gone, _ => width }
+            for i in 0..lines.len() {
+                let p = parts(lines[i], width)
+                change_columns(mut p, g, op, i == 1)
+                lines[i] = write(p, wide)
+            }
+            match op {
+                .ColumnBefore => now.c1 = g.c0
+                .ColumnAfter => { now.c0 = g.c1 + 1; now.c1 = now.c0 }
+                .ColumnLeft => { now.c0 -= 1; now.c1 -= 1 }
+                .ColumnRight => { now.c0 += 1; now.c1 += 1 }
+                .ColumnTwice => { now.c0 += many; now.c1 += many }
+                _ => { now.c0 = std.num.min(g.c0, wide - 1); now.c1 = now.c0 }
+            }
+            width = wide
+        }
+    }
+    let sel = select(lines, t.top, width, now)
+    .Some(Plan { lines: move lines, sel })
+}
+
+/// One row's part in an `op` on columns. Cells that a short row does not have stay missing.
+priv fn change_columns(mut p: Parts, g: Range, op: Op, is_rule: bool) {
+    let had = p.raws.len()
+    let fresh: str = if is_rule { " --- " } else { BLANK.clone() }
+    match op {
+        .ColumnBefore | .ColumnAfter => {
+            let c = if op is .ColumnBefore { g.c0 } else { g.c1 + 1 }
+            if c == had { p.closed = true }
+            if c <= had { put_lines(mut p.raws, c, [move fresh]) }
+        }
+        .ColumnDelete => if g.c0 < had { let _ = take_lines(mut p.raws, g.c0, std.num.min(g.c1 + 1, had) - g.c0) }
+        .ColumnTwice => if g.c0 < had {
+            while p.raws.len() <= g.c1 { p.raws.push(BLANK.clone()) }
+            let more: Vec<str> = [p.raws[c].clone() for c in g.c0..=g.c1]
+            put_lines(mut p.raws, g.c1 + 1, move more)
+        }
+        .ColumnLeft | .ColumnRight => {
+            let lo = if op is .ColumnLeft { g.c0 - 1 } else { g.c0 }
+            let hi = if op is .ColumnLeft { g.c1 } else { g.c1 + 1 }
+            if lo >= had { return }
+            while p.raws.len() <= hi { p.raws.push(BLANK.clone()) }
+            if op is .ColumnLeft { let one = take_lines(mut p.raws, lo, 1); put_lines(mut p.raws, hi, move one) }
+            else { let one = take_lines(mut p.raws, hi, 1); put_lines(mut p.raws, lo, move one) }
+            while p.raws.len() > had && p.raws[p.raws.len() - 1] == BLANK { p.raws.truncate(p.raws.len() - 1) }
+        }
+        _ => {}
+    }
+}
+
+priv fn put_lines(mut v: Vec<str>, at: u64, move more: Vec<str>) {
+    let was = std.mem.replace(mut v, [])
+    let i: u64 = 0
+    for x in move was {
+        if i == at { v.append_move(std.mem.replace(mut more, [])) }
+        v.push(move x)
+        i += 1
+    }
+    v.append_move(move more)
+}
+
+priv fn take_lines(mut v: Vec<str>, at: u64, n: u64) -> Vec<str> {
+    let was = std.mem.replace(mut v, [])
+    let out: Vec<str> = []
+    let i: u64 = 0
+    for x in move was {
+        if i >= at && i < at + n { out.push(move x) } else { v.push(move x) }
+        i += 1
+    }
+    out
+}
+
+/// A cell with `text` in place of its own, and the same blanks around it.
+priv fn with_text(raw: str, text: str) -> str {
+    if blank(raw) {
+        if text.is_empty() { return raw.clone() }
+        let i = std.num.min(raw.len(), 1)
+        return "${raw[..i]}$text${raw[i..]}"
+    }
+    let b: [u8] = raw
+    let a: u64 = 0
+    let z = raw.len()
+    while is_blank(b[a]) { a += 1 }
+    while is_blank(b[z - 1]) { z -= 1 }
+    "${raw[..a]}$text${raw[z..]}"
+}
+
+/// The selection of the cells `g` of the table whose lines are `lines`: the caret at the end of the text
+/// if it is one cell. It is in the first one, so that the page need not go to the end of a long column.
+priv fn select(lines: Vec<str>, top: u64, width: u64, g: Range) -> core.buffer.Sel {
+    let anchor = corner(lines, top, width, g.r1, g.c1)
+    let head = corner(lines, top, width, g.r0, g.c0)
+    core.buffer.Sel { anchor: if g.r0 == g.r1 && g.c0 == g.c1 { head } else { anchor }, head }
+}
+
+priv fn corner(lines: Vec<str>, top: u64, width: u64, line: u64, c: u64) -> core.buffer.Pos {
+    let all = cells(lines[line - top], width)
+    if all.is_empty() { return core.buffer.Pos { line, col: lines[line - top].len() } }
+    core.buffer.Pos { line, col: all[std.num.min(c, all.len() - 1)].end }
+}
+
+// ---- Cells in and out
+
+/// The cells of `text` if a spreadsheet or a table gave it: tabs between cells, or lines with `|` and a
+/// `|---|` line. Quotes around a cell with line breaks go.
+pub fn grid(text: str) -> Option<Vec<Vec<str>>> {
+    if from_markdown(text) is .Some(g) { return .Some(move g) }
+    if !text.contains("\t") { return .None }
+    let out = from_tabs(text)
+    // Indented text also has tabs, but nothing before the first one.
+    let first = false
+    let second = false
+    for r in out {
+        if r.len() > 1 { second = true }
+        if !r[0].is_empty() { first = true }
+    }
+    if first && second { .Some(move out) } else { .None }
+}
+
+/// Whether `text`, which has tabs, is a table by itself: each row has as many cells, and there are two
+/// rows, or one that ends its line as spreadsheets do.
+pub fn is_sheet(text: str) -> bool {
+    let .Some(g) = grid(text) else { return false }
+    for r in g { if r.len() != g[0].len() { return false } }
+    g[0].len() > 1 && (g.len() > 1 || text.ends_with("\n") || text.ends_with("\r"))
+}
+
+/// Each line as a cell, one below the other.
+pub fn column(text: str) -> Vec<Vec<str>> { from_tabs(text.replace("\t", " ")) }
+
+priv fn from_markdown(text: str) -> Option<Vec<Vec<str>>> {
+    let lines: Vec<str> = [l.clone() for l in text.replace("\r\n", "\n").split("\n") if !l.trim().is_empty()]
+    if lines.len() < 2 { return .None }
+    for l in lines { if !l.trim_start().starts_with("|") { return .None } }
+    let .Some(aligns) = rule(lines[1]) else { return .None }
+    let out: Vec<Vec<str>> = []
+    for i in 0..lines.len() {
+        if i == 1 { continue }
+        let row: Vec<str> = []
+        for c in cells(lines[i], aligns.len()) { row.push(lines[i][c.start..c.end].clone()) }
+        if row.is_empty() { row.push("") }
+        out.push(move row)
+    }
+    .Some(move out)
+}
+
+priv fn from_tabs(text: str) -> Vec<Vec<str>> {
+    let b: [u8] = text
+    let out: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let i: u64 = 0
+    while true {
+        let cell = ""
+        let end = quoted_end(b, i)
+        if end > i {
+            let inner: str = text[i + 1..end - 1].clone()
+            cell = inner.replace("\"\"", "\"")
+            i = end
+        } else {
+            let from = i
+            while i < b.len() && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' { i += 1 }
+            cell = text[from..i].clone()
+        }
+        row.push(fit(cell).trim().clone())
+        if i < b.len() && b[i] == '\t' { i += 1; continue }
+        out.push(std.mem.replace(mut row, []))
+        if i < b.len() && b[i] == '\r' { i += 1; if i < b.len() && b[i] == '\n' { i += 1 } } else if i < b.len() { i += 1 }
+        if i >= b.len() { break }
+    }
+    out
+}
+
+/// Past the closing quote of a quoted cell that starts at `at`, or `at` if none does. Spreadsheets only
+/// quote what holds a tab, a line break or a quote; other quotes are part of the text.
+priv fn quoted_end(b: [u8], at: u64) -> u64 {
+    if at >= b.len() || b[at] != '"' { return at }
+    let i = at + 1
+    let needed = false
+    while i < b.len() {
+        if b[i] == '\t' || b[i] == '\n' || b[i] == '\r' { needed = true }
+        if b[i] != '"' { i += 1; continue }
+        if i + 1 < b.len() && b[i + 1] == '"' { i += 2; needed = true; continue }
+        if !needed { return at }
+        return if i + 1 == b.len() || b[i + 1] == '\t' || b[i + 1] == '\n' || b[i + 1] == '\r' { i + 1 } else { at }
+    }
+    at
+}
+
+/// `rows` as the lines of a table. The first one is its heading.
+pub fn compose(rows: Vec<Vec<str>>, aligns: Vec<Align>) -> Vec<str> {
+    let width: u64 = 0
+    for r in rows { width = std.num.max(width, r.len()) }
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        let raws: Vec<str> = [if c < rows[i].len() && !rows[i][c].is_empty() { " ${barred(rows[i][c])} " } else { BLANK.clone() } for c in 0..width]
+        out.push(join(Parts { head: "|", raws: move raws, closed: true, tail: "" }))
+        if i > 0 { continue }
+        let line = "|"
+        for c in 0..width {
+            let a: Align = if c < aligns.len() { aligns[c] } else { .None }
+            line.push(match a { .None => " --- |", .Left => " :-- |", .Center => " :-: |", .Right => " --: |" })
+        }
+        out.push(move line)
+    }
+    out
+}
+
+/// The cells `g` as Markdown, with line breaks but none at the end.
+pub fn copy(b: core.buffer.Buffer, t: Table, g: Range) -> str {
+    let rows: Vec<Vec<str>> = []
+    for i in g.r0..=g.r1 {
+        if i == t.top + 1 { continue }
+        let line = b.line(i)
+        let all = cells(line, t.width())
+        rows.push([if c < all.len() { line[all[c].start..all[c].end].clone() } else { "" } for c in g.c0..=g.c1])
+    }
+    std.text.join(compose(rows, [t.aligns[c] for c in g.c0..=g.c1 if c < t.width()]), "\n")
+}
+
+/// Puts `rows` in the cells from line `line` and column `c` on, with new rows and columns where the table
+/// ends.
+pub fn fill(b: core.buffer.Buffer, t: Table, line: u64, c: u64, rows: Vec<Vec<str>>) -> Plan {
+    let lines: Vec<str> = [b.line(i).to_owned() for i in t.top..t.end]
+    let width = t.width()
+    let wide = width
+    for r in rows { wide = std.num.max(wide, c + r.len()) }
+    if wide > width {
+        for k in 0..2u64 {
+            let p = parts(lines[k], width)
+            while p.raws.len() < wide { p.raws.push(if k == 1 { " --- " } else { BLANK.clone() }) }
+            p.closed = true
+            lines[k] = write(p, wide)
+        }
+        for k in 2..lines.len() { lines[k] = write(parts(lines[k], width), wide) }
+    }
+    let at = line - t.top
+    let last = c
+    for r in rows {
+        if at == 1 { at = 2 }
+        if at == lines.len() { lines.push("${new_row(b, t)}${"$BLANK|".repeat(wide - width)}") }
+        let p = parts(lines[at], wide)
+        for k in 0..r.len() {
+            if c + k >= p.raws.len() && r[k].is_empty() { continue }
+            while p.raws.len() <= c + k { p.raws.push(BLANK.clone()) }
+            p.raws[c + k] = with_text(p.raws[c + k], barred(r[k]))
+        }
+        if !p.head.contains("|") { p.head.push("|") }
+        lines[at] = write(p, wide)
+        last = c + r.len() - 1
+        at += 1
+    }
+    let end = std.num.max(at, 1) - 1
+    let head = corner(lines, t.top, wide, t.top + (if end == 1 { 0 } else { end }), last)
+    Plan { lines: move lines, sel: core.buffer.Sel { anchor: head, head } }
+}
+
+// ---- Order
+
+/// What a cell counts as when a column is sorted. Numbers keep their digits, so none is rounded.
+@derive(Eq, Show)
+priv enum Value { Number { minus: bool, whole: str, part: str }, Date(str), Text(str), Nothing }
+
+/// The rows after the heading, by index in `lines`, in the order of column `c`: numbers, then dates, then
+/// text, and the other way round if `down`. Empty cells are always last, and rows that are equal keep their
+/// order.
+priv fn sorted(lines: Vec<str>, width: u64, c: u64, down: bool) -> Vec<u64> {
+    let texts: Vec<str> = []
+    for i in 2..lines.len() {
+        let all = cells(lines[i], width)
+        texts.push(if c < all.len() { shown(lines[i], all[c]) } else { "" })
+    }
+    let mark = decimal_mark(texts)
+    let rows: Vec<(u64, Value)> = [(i + 2, value(texts[i], mark)) for i in 0..texts.len()]
+    rows.sort_by { (a: (u64, Value), b: (u64, Value)) -> std.Ordering =>
+        let o = compare(a.1, b.1)
+        // Empty ones don't change places with the others.
+        let flip = down && !(a.1 is .Nothing) && !(b.1 is .Nothing)
+        let by = if !flip { o } else if o is .Less { std.Ordering.Greater } else if o is .Greater { std.Ordering.Less } else { o }
+        if by is .Equal { a.0.cmp(b.0) } else { by }
+    }
+    [r.0 for r in rows]
+}
+
+priv fn rank(v: Value) -> u64 { match v { .Number { .. } => 0, .Date(_) => 1, .Text(_) => 2, .Nothing => 3 } }
+
+priv fn compare(a: Value, b: Value) -> std.Ordering {
+    if a is .Number { minus, whole, part } && b is .Number { minus: m, whole: w, part: p } {
+        if minus != m { return if minus { .Less } else { .Greater } }
+        let o = if whole.len() != w.len() { whole.len().cmp(w.len()) } else if whole != w { std.text.cmp(whole, w) } else { std.text.cmp(part, p) }
+        return if !minus { o } else if o is .Less { .Greater } else if o is .Greater { .Less } else { o }
+    }
+    if a is .Date(x) && b is .Date(y) { return std.text.cmp(x, y) }
+    if a is .Text(x) && b is .Text(y) { return std.text.cmp(x, y) }
+    rank(a).cmp(rank(b))
+}
+
+priv fn value(text: str, mark: u8) -> Value {
+    if text.is_empty() { return .Nothing }
+    if number(text, mark) is .Some(v) { return v }
+    // A column can mix `1.5` and `1,5`.
+    if number(text, if mark == '.' { ',' } else { '.' }) is .Some(v) { return v }
+    if is_moment(text) { return .Date(text.replace("T", " ")) }
+    .Text(core.vault.bare(text))
+}
+
+/// `2026-12-31`, alone or with a time after it.
+priv fn is_moment(text: str) -> bool {
+    if text.len() < 10 || !text.is_char_boundary(10) || !core.props.is_date(text[..10].clone()) { return false }
+    if text.len() == 10 { return true }
+    let b: [u8] = text
+    if (b[10] != 'T' && b[10] != ' ') || text.len() < 16 || b[13] != ':' { return false }
+    for i in 11..b.len() { if !is_digit(b[i]) && b[i] != ':' && b[i] != '.' && b[i] != 'Z' && b[i] != '+' && b[i] != '-' { return false } }
+    true
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Longer ones first, where one starts with another.
+priv const MONEY: [str; 29] = ["US$$", "R$$", "A$$", "C$$", "$$", "€", "£", "¥", "₹", "₽", "₩", "₺", "₪", "₫", "฿", "₴", "zł", "kr", "USD", "EUR", "GBP", "BRL", "JPY", "CHF", "CAD", "AUD", "SEK", "NOK", "DKK"]
+
+/// The digits and marks of a number, without its sign, its currency and `%`.
+priv fn bare_number(text: str) -> Option<(bool, str)> {
+    let s = text.replace("\u{a0}", " ").replace("\u{202f}", " ").replace("\u{2019}", "'").replace("\u{2212}", "-").trim().clone()
+    let minus = false
+    let signed = false
+    let paid = false
+    // `-$5`, `$-5` and `- 5`.
+    for _ in 0..3u64 {
+        if !signed && (s.starts_with("-") || s.starts_with("+")) {
+            minus = s.starts_with("-")
+            signed = true
+            s = s[1..].trim().clone()
+        }
+        if !paid { for m in MONEY { if s.starts_with(m) { s = s[m.len()..].trim().clone(); paid = true; break } } }
+    }
+    if s.ends_with("%") { s = s[..s.len() - 1].trim().clone() } else if !paid {
+        for m in MONEY { if s.ends_with(m) { s = s[..s.len() - m.len()].trim().clone(); break } }
+    }
+    let b: [u8] = s
+    if b.len() == 0 { return .None }
+    for c in b { if !is_digit(c) && c != '.' && c != ',' && c != '\'' && c != ' ' { return .None } }
+    .Some((minus, s))
+}
+
+/// `text` as a number whose decimals follow `mark`. The digits before may stand in groups of three.
+priv fn number(text: str, mark: u8) -> Option<Value> {
+    let .Some((minus, s)) = bare_number(text) else { return .None }
+    let b: [u8] = s
+    let at = b.len()
+    for i in 0..b.len() { if b[i] == mark { if at < b.len() { return .None }; at = i } }
+    let part = ""
+    for i in at + 1..b.len() { if !is_digit(b[i]) { return .None }; part.push(s[i..i + 1]) }
+    let whole = ""
+    let sep: u8 = 0
+    let run: u64 = 0
+    for i in 0..at {
+        if is_digit(b[i]) { whole.push(s[i..i + 1]); run += 1; continue }
+        if (sep != 0 && (b[i] != sep || run != 3)) || run == 0 || run > 3 { return .None }
+        sep = b[i]
+        run = 0
+    }
+    if (sep != 0 && run != 3) || (whole.is_empty() && part.is_empty()) { return .None }
+    let lead: u64 = 0
+    while lead < whole.len() && whole.byte(lead) == '0' { lead += 1 }
+    let tail = part.len()
+    while tail > 0 && part.byte(tail - 1) == '0' { tail -= 1 }
+    let zero = lead == whole.len() && tail == 0
+    .Some(.Number { minus: minus && !zero, whole: whole[lead..].clone(), part: part[..tail].clone() })
+}
+
+/// Whether the numbers of a column have their decimals after a `.` or a `,`. `1,234` alone can be read
+/// both ways, so the others decide; without a hint it is a thousand.
+priv fn decimal_mark(texts: Vec<str>) -> u8 {
+    let comma = false
+    for t in texts {
+        let .Some((_, s)) = bare_number(t) else { continue }
+        let b: [u8] = s
+        let dots: u64 = 0
+        let commas: u64 = 0
+        let last = b.len()
+        for i in 0..b.len() {
+            if b[i] == '.' { dots += 1; last = i }
+            if b[i] == ',' { commas += 1; last = i }
+        }
+        if dots + commas == 0 { continue }
+        let mark = b[last]
+        if dots > 0 && commas > 0 { if mark == ',' { comma = true } else { return '.' } }
+        else if dots > 1 { comma = true }
+        else if commas > 1 { return '.' }
+        else if b.len() - last != 4 || last == 0 || last > 3 || b[0] == '0' { if mark == ',' { comma = true } else { return '.' } }
+    }
+    if comma { ',' } else { '.' }
+}
+
+/// Puts `mark` around the text of each cell of `g` that has any, or takes it off if they all have it.
+pub fn wrap(b: core.buffer.Buffer, t: Table, g: Range, mark: str) -> Plan {
+    let on = is_wrapped(b, t, g, mark)
+    let lines: Vec<str> = [b.line(i).to_owned() for i in t.top..t.end]
+    for i in g.r0..=g.r1 {
+        if i == t.top + 1 { continue }
+        let p = parts(lines[i - t.top], t.width())
+        for c in g.c0..std.num.min(g.c1 + 1, p.raws.len()) {
+            if blank(p.raws[c]) { continue }
+            let text: str = p.raws[c].trim().clone()
+            let next = if !on { if has_mark(text, mark) { text } else { "$mark$text$mark" } } else { text[mark.len()..text.len() - mark.len()].clone() }
+            p.raws[c] = with_text(p.raws[c], next)
+        }
+        lines[i - t.top] = write(p, t.width())
+    }
+    let sel = select(lines, t.top, t.width(), g)
+    Plan { lines: move lines, sel }
+}
+
+/// Whether each cell of `g` that has text has `mark` around it.
+pub fn is_wrapped(b: core.buffer.Buffer, t: Table, g: Range, mark: str) -> bool {
+    let any = false
+    for i in g.r0..=g.r1 {
+        if i == t.top + 1 { continue }
+        let line = b.line(i)
+        let all = cells(line, t.width())
+        for c in g.c0..std.num.min(g.c1 + 1, all.len()) {
+            if all[c].start == all[c].end { continue }
+            if !has_mark(line[all[c].start..all[c].end].clone(), mark) { return false }
+            any = true
+        }
+    }
+    any
+}
+
+priv fn has_mark(text: str, mark: str) -> bool {
+    if text.len() <= mark.len() * 2 || !text.starts_with(mark) || !text.ends_with(mark) { return false }
+    // `**bold**` is not italic, and `***both***` is.
+    if mark != "*" { return true }
+    let b: [u8] = text
+    let n: u64 = 0
+    while n < b.len() && b[n] == '*' { n += 1 }
+    n % 2 == 1
+}

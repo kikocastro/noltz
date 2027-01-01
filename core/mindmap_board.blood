@@ -1,0 +1,45 @@
+/// A mind map as a board: a column of cards for each value of a property.
+namespace core.mindmap
+
+/// Lays out the nodes that are `seen` in columns: those the block names first, then others as they come, and
+/// at the end the notes without a value.
+pub fn Graph.board(g: Graph, c: Config, seen: Vec<bool>) -> Placed fails { Bad } {
+    let .Some(o) = c.kanban else { fail Bad { why: "kanban view needs `kanban: { groupBy }`." } }
+    if o.by.is_empty() { fail Bad { why: "kanban view needs `kanban: { groupBy }`." } }
+    let s = c.sizes
+    let names = o.columns.clone()
+    let at: Map<str, u64> = Map.new()
+    for k in 0..names.len() { if !at.contains(names[k]) { at.insert(names[k].clone(), k) } }
+    let all: Vec<u64> = []
+    let none = false
+    let value = [if seen[i] { field_text(g.nodes[i].fields, o.by) } else { "" } for i in 0..g.nodes.len()]
+    for row in g.levels {
+        for i in row {
+            if !seen[i] { continue }
+            all.push(i)
+            if value[i].is_empty() { none = true } else if !at.contains(value[i]) { at.insert(value[i].clone(), names.len()); names.push(value[i].clone()) }
+        }
+    }
+    if none { at.insert("", names.len()); names.push("") }
+    let cols: Vec<Vec<u64>> = [[] for _ in names]
+    for i in all { cols[at.lookup(value[i]) ?? 0].push(i) }
+    let spots: Vec<Spot> = std.Vec.filled(g.nodes.len(), Spot { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let shown: Vec<u64> = []
+    let heads: Vec<Head> = []
+    let bottom = s.top
+    for k in 0..names.len() {
+        let x = 40.0 + k.to_f64() * (s.card_w + 24.0)
+        let y = s.top
+        for i in cols[k] {
+            let h = g.nodes[i].height(s)
+            spots[i] = Spot { x, y, w: s.card_w, h }
+            y += h + s.row_gap
+            shown.push(i)
+        }
+        bottom = std.f64.max(bottom, y)
+        let color = color_at(k)
+        for q in o.colors { if q.0 == names[k] && !q.1.is_empty() { color = q.1.clone() } }
+        heads.push(Head { x, label: if names[k].is_empty() { "(none)" } else { names[k].clone() }, color: move color, count: cols[k].len() })
+    }
+    Placed { spots: move spots, shown: move shown, heads: move heads, wires: [], right: 40.0 + names.len().to_f64() * (s.card_w + 24.0) - 24.0, bottom }
+}

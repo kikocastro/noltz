@@ -1,0 +1,163 @@
+namespace app
+
+/// The colours of line `i` as `ink:text`, or nothing if it has a single one.
+priv fn colours(s: State, i: u64) -> str {
+    let line = s.docs[s.cur].buf.line(i)
+    let out: Vec<str> = []
+    for t in s.docs[s.cur].layout.lines[i].tints {
+        let ink = match t.ink { .Keyword => "key", .Str => "str", .Func => "func", .Bad => "bad", .Tag => "type", .Code => "num", .Muted => "note", _ => "text" }
+        let text = line[t.start.to_u64()..t.end.to_u64()].clone()
+        out.push("$ink:$text")
+    }
+    std.text.join(out, " ")
+}
+
+fn Rig.open_text(mut r: Rig, text: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    std.sys.write_text("${r.dir}/Two.md", text)?
+    r.a.s.disk_changed()
+    r.a.s.open_note("Two.md", .None)
+    r.send_tick()
+}
+
+fn Rig.caret(mut r: Rig, line: u64, col: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.a.s.docs[r.a.s.cur].buf.set_caret(core.buffer.Pos { line, col }, false)
+    r.frames(1)
+}
+
+test "code is coloured by language, and edits recolour what they change" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("```js\nlet a = 1\nlet b = 'ação'\n```\n\n```zz\nlet c = 1\n```\n\n```\nlet d = 1\n```\n")?
+        assert colours(r.a.s, 1) == "key:let text:a = num:1"
+        assert colours(r.a.s, 2) == "key:let text:b = str:'ação'"
+        assert colours(r.a.s, 0) == "" && colours(r.a.s, 6) == "" && colours(r.a.s, 10) == ""
+        // A comment opened above reaches the lines below, but not the next block.
+        r.caret(1, 0)
+        r.type("/*")
+        assert colours(r.a.s, 1) == "note:/*let a = 1" && colours(r.a.s, 2) == "note:let b = 'ação'"
+        assert colours(r.a.s, 6) == ""
+        r.key(.End, ui.Mods {})
+        r.type("*/")
+        assert colours(r.a.s, 2) == "key:let text:b = str:'ação'"
+        // Another language, then none.
+        r.caret(0, 5)
+        r.key(.Backspace, ui.Mods {})
+        r.key(.Backspace, ui.Mods {})
+        assert colours(r.a.s, 2) == ""
+        r.type("sql")
+        assert colours(r.a.s, 2).ends_with("str:'ação'") && !colours(r.a.s, 2).contains("key:let")
+        // Without its first fence, the end of this block opens the next one.
+        r.key(.Backspace, ui.Mods { cmd: true })
+        assert colours(r.a.s, 1) == "" && colours(r.a.s, 2) == ""
+        r.cmd('z')
+        assert colours(r.a.s, 2).ends_with("str:'ação'")
+        r.sh.close()
+    }
+}
+
+test "colours leave rows, caret and selection where they were" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let word = "x".repeat(150)
+        let code = "\tif (a\t== 1) { return \"日本 👩‍👩‍👧\" } // após\nlet s = '$word' + call(1, 2, 3, 4) /* a comment that wraps too */\n"
+        let text = "```zz\n$code```\n"
+        r.open_text(text)?
+        let seen: Vec<Vec<f32>> = []
+        for lang in ["zz", "js"] {
+            r.caret(0, 5)
+            r.key(.Backspace, ui.Mods {})
+            r.key(.Backspace, ui.Mods {})
+            r.type(lang)
+            assert colours(r.a.s, 1).is_empty() == (lang == "zz")
+            let at: Vec<f32> = []
+            for i in 1..3u64 {
+                for g in r.a.s.docs[r.a.s.cur].layout.lines[i].segs { at.push(g.x); at.push(g.w); at.push(g.start.to_f32()) }
+                r.caret(i, 0)
+                for _ in 0..70 {
+                    r.key(.Right, ui.Mods { shift: true })
+                    let d = r.a.s.cur
+                    at.push(r.a.s.docs[d].caret.x)
+                    at.push(r.a.s.docs[d].caret.y)
+                    for q in r.a.s.docs[d].sel_rects { at.push(q.x); at.push(q.w) }
+                }
+            }
+            seen.push(move at)
+        }
+        assert seen[0] == seen[1]
+        assert r.text() == text.replace("zz", "js")
+        r.sh.close()
+    }
+}
+
+test "after any edits, colours are those of the same text opened afresh" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("```js\nlet a = `x\ny` /* b\nc */ + 1\n```\ntext\n```py\ns = \"\"\"a\nb\"\"\" + 'c'\n```\nlet x = 1\n")?
+        let bits = ["/*", "*/", "`", "\"\"\"", "'", "let x = 1", "```", "```js\n", "```py\n", "\n", "\n```\n", " ", "ção", "~~~", "日"]
+        let seed: u64 = 0x9E3779B97F4A7C15
+        for _ in 0..400u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let dice = seed >> 24
+            let d = r.a.s.cur
+            let line = (dice >> 8) % r.a.s.docs[d].buf.line_count()
+            r.a.s.docs[d].buf.set_caret(core.buffer.Pos { line, col: (dice >> 20) % 12 }, dice % 7 == 0)
+            match dice % 10 {
+                0 | 1 | 2 | 3 => r.type(bits[(dice >> 30) % bits.len()])
+                4 => r.key(.Enter, ui.Mods {})
+                5 | 6 => r.key(.Backspace, ui.Mods { cmd: dice % 4 == 0 })
+                7 => r.key(.Down, ui.Mods { opt: true })
+                8 => r.key(.Char { ch: 'k' }, ui.Mods { cmd: true, shift: true })
+                _ => r.cmd('z')
+            }
+            r.a.s.settle()
+            let n = r.a.s.docs[d].buf.line_count()
+            let was = [colours(r.a.s, i) for i in 0..n]
+            let kept = std.mem.replace(mut r.a.s.docs[d].layout, Layout {})
+            let fresh = Layout {}
+            let _ = fresh.resize(kept.width, kept.size)
+            fresh.rebuild(r.a.s.docs[d].buf)
+            let _ = fresh.settle(r.a.s.docs[d].buf, mut r.a.s.ruler, 0.0, 1.0e6)
+            r.a.s.docs[d].layout = move fresh
+            let want = [colours(r.a.s, i) for i in 0..n]
+            r.a.s.docs[d].layout = move kept
+            for i in 0..n { if r.a.s.docs[d].layout.lines[i].ready { assert was[i] == want[i] } }
+        }
+        r.sh.close()
+    }
+}
+
+test "a long block is read a part at a time, and only once" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let body = "let total = one + two\n".repeat(20_000)
+        r.open_text("```js\n/*\n$body```\n")?
+        let last = r.a.s.docs[r.a.s.cur].buf.line_count() - 3
+        r.a.s.docs[r.a.s.cur].buf.set_caret(core.buffer.Pos { line: last, col: 0 }, false)
+        r.a.s.reveal(true)
+        r.a.s.settle()
+        assert colours(r.a.s, last) == ""
+        r.frames(20)
+        assert colours(r.a.s, last) == "note:let total = one + two"
+        // Typing here reads this line again and nothing above it.
+        r.type("*/")
+        assert colours(r.a.s, last).starts_with("note:*/ key:let")
+        let d = r.a.s.cur
+        for i in 1..last { if !r.a.s.docs[d].layout.lines[i].linked { assert false } }
+        // An edit at the top reaches the end again.
+        r.caret(1, 2)
+        r.key(.Backspace, ui.Mods {})
+        r.a.s.docs[d].buf.set_caret(core.buffer.Pos { line: last - 2, col: 0 }, false)
+        r.a.s.reveal(true)
+        r.frames(20)
+        assert colours(r.a.s, last - 2).starts_with("key:let")
+        r.sh.close()
+    }
+}

@@ -1,0 +1,164 @@
+/// Causal maps, held to what the tests of the Obsidian plugin say: the notes and settings here are theirs.
+namespace core.mindmap
+
+priv fn causes(block: str, notes: Vec<(str, str)>, alias: str, leads: str) -> (Graph, Causes) fails { Bad } {
+    let c = read_causal(block)?
+    collect_causes(c, [n.0.clone() for n in notes], { i => parse(notes[i].1) ?? .Null }, { key, _ => if key == alias { .Some(leads.clone()) } else { .None } })?
+}
+
+priv fn cause(from: u64, to: u64, sign: str, tags: Vec<str>) -> Cause { Cause { from, to, minus: sign == "-", tags: tags.clone() } }
+priv fn plain(pairs: Vec<(u64, u64)>) -> Vec<Cause> { [cause(p.0, p.1, "+", []) for p in pairs] }
+priv fn letters(n: u64) -> Vec<str> { ["abcdefgh"[i..i + 1].clone() for i in 0..n] }
+priv fn arrows(c: Causes) -> str { std.text.join(["${c.ids[e.from]}${if e.minus { "-" } else { "+" }}${c.ids[e.to]}${std.text.join(e.tags, "/")}" for e in c.edges], " ") }
+priv fn loops_of(all: Vec<Loop>) -> str { std.text.join(["${l.name}:${l.label}:${if l.balancing { "B" } else { "R" }}" for l in all], " ") }
+priv fn no_labels() -> Map<str, str> { Map.new() }
+priv fn graph_of(labels: Vec<str>) -> Graph {
+    let nodes = [node_of(CardFields {}, "${labels[i]}.md", .Null, 0, i, "") for i in 0..labels.len()]
+    Graph { nodes: move nodes, levels: [[i for i in 0..labels.len()]], places: Map.new() }
+}
+priv fn plan(spacing: f64, rounds: u64, w: f64) -> Causal { Causal { folders: 1, affects: "affects", label: "label", kind: "type", colors: [], node_w: w, spacing, rounds } }
+priv fn why_causal(block: str) -> str { let _ = read_causal(block) catch { Bad { why, .. } => return why.clone() }; "fine" }
+
+const SYS: str = "folders: [sys/nodes]\n"
+
+test "a causal block needs folders, and has the plugin's defaults" {
+    for bad in ["title: x\n", "folders: []\n", "folders: sys\n", "folders:\n"] { assert why_causal(bad).contains("non-empty `folders:` list") }
+    let c = read_causal("folders: [sys]\n")?
+    let .Some(o) = c.causal else { assert false; return }
+    assert c.mode == .Causal && c.height == HEIGHT && o == plan(270.0, 300, 180.0)
+    let d = read_causal("folders: [sys, more]\nloopFolders: [loops]\nlayout: { nodeWidth: 100, spacing: 50, iterations: 10 }\nheight: 720\n")?
+    let .Some(q) = d.causal else { assert false; return }
+    assert d.levels.len() == 3 && q.folders == 2 && q.node_w == 100.0 && q.spacing == 50.0 && q.rounds == 10 && d.height == 720.0
+}
+
+test "variables: folders, where, ids, labels and colours" {
+    let (g, c) = causes("folders: [sys/nodes]\nwhere: { status: active }\n", [("sys/nodes/a.md", "status: active"), ("sys/nodes/b.md", "status: dormant"), ("sys/nodes/c.md", ""), ("else/d.md", "status: active")], "", "")?
+    assert c.ids == ["a"] && g.find("sys/nodes/a.md") == .Some(0)
+    let (g, c) = causes(SYS, [("sys/nodes/File Name.md", "id: logical-id"), ("sys/nodes/bare.md", "label: Nice")], "", "")?
+    assert c.ids == ["bare", "logical-id"] && [n.title.clone() for n in g.nodes] == ["Nice", "File Name"]
+    let (g, _) = causes(SYS, [("sys/nodes/one.md", "{ id: dup, label: First }"), ("sys/nodes/two.md", "{ id: dup, label: Second }")], "", "")?
+    assert g.nodes.len() == 1 && g.nodes[0].title == "First"
+    let (g, c) = causes("folders: [sys/nodes]\nlabelField: name\ntypeField: kind\n", [("sys/nodes/a.md", "{ name: Custom, kind: vice }")], "", "")?
+    assert g.nodes[0].title == "Custom" && c.kinds == ["vice"] && g.nodes[0].color == "#e74c3c"
+    let (g, _) = causes("folders: [sys/nodes]\ntypeColors: { vice: \"#000000\" }\n", [("sys/nodes/a.md", "type: vice"), ("sys/nodes/b.md", "type: capability"), ("sys/nodes/c.md", "type: other")], "", "")?
+    assert [n.color.clone() for n in g.nodes] == ["#000000", "#3498db", "#7f8c8d"]
+}
+
+test "arrows: signs, tags, and how their ends are found" {
+    let (_, c) = causes(SYS, [("sys/nodes/a.md", "affects: [{ to: b, sign: \"-\", loops: [R1] }]"), ("sys/nodes/b.md", "affects: [{ to: a, loops: B1 }]")], "", "")?
+    assert arrows(c) == "a-bR1 b+aB1"
+    let (_, c) = causes("folders: [sys/nodes]\nedgesField: causes\n", [("sys/nodes/a.md", "causes: [{ to: b }]"), ("sys/nodes/b.md", "")], "", "")?
+    assert arrows(c) == "a+b"
+    // By id, then by name, then as a link.
+    let (_, c) = causes(SYS, [("sys/nodes/source.md", "affects: [{ to: x1 }, { to: By Name }, { to: \"[[Some Alias]]\" }, { to: ghost }]"), ("sys/nodes/By Name.md", "id: named"), ("sys/nodes/x.md", "id: x1"), ("sys/nodes/aliased.md", "id: al")], "Some Alias", "sys/nodes/aliased.md")?
+    assert arrows(c) == "source+x1 source+named source+al"
+    // Not what is no arrow, leads to itself or is there already.
+    let (_, c) = causes(SYS, [("sys/nodes/a.md", "affects: [b, null, { sign: \"-\" }, { to: a }, { to: b }, { to: b, sign: \"-\" }]"), ("sys/nodes/b.md", "")], "", "")?
+    assert arrows(c) == "a+b"
+}
+
+test "every loop is found once, from its first node, within bounds" {
+    let abc: Vec<str> = ["c", "a", "b"]
+    assert find_cycles(abc, plain([(0, 1), (1, 2), (2, 0)]), Bounds {}) == [[1, 2, 0]]
+    assert find_cycles(letters(2), plain([(0, 1), (1, 0)]), Bounds {}) == [[0, 1]]
+    assert find_cycles(letters(3), plain([(0, 1), (0, 2), (1, 2)]), Bounds {}).is_empty()
+    let eight: Vec<str> = ["a", "b", "m", "z"]
+    assert find_cycles(eight, plain([(2, 0), (0, 2), (2, 3), (3, 2), (1, 0)]), Bounds {}) == [[0, 2], [2, 3]]
+    assert find_cycles(letters(2), plain([(0, 0), (0, 1), (1, 0)]), Bounds {}) == [[0, 1]]
+    assert find_cycles(letters(6), plain([(0, 1), (1, 0), (2, 3), (3, 2), (4, 5), (5, 4)]), Bounds { cycles: 1 }) == [[0, 1]]
+    let tri = plain([(0, 1), (1, 2), (2, 0)])
+    assert find_cycles(letters(3), tri, Bounds { long: 2 }).is_empty()
+    assert find_cycles(letters(3), tri, Bounds { long: 3 }) == [[0, 1, 2]]
+    assert find_cycles(letters(3), tri, Bounds { steps: 1 }).is_empty()
+}
+
+test "loops get their kind from the signs, and their name from the tags" {
+    let two: Vec<Vec<u64>> = [[0, 1], [2, 3]]
+    let one: Vec<Vec<u64>> = [[0, 1]]
+    assert loops_of(name_loops(two, [cause(0, 1, "-", []), cause(1, 0, "-", []), cause(2, 3, "-", []), cause(3, 2, "+", [])], no_labels())) == "L1::R L2::B"
+    let named = name_loops(one, [cause(0, 1, "+", ["R1", "B9"]), cause(1, 0, "+", ["R1"])], no_labels())
+    assert named[0].name == "R1" && named[0].declared && named[0].edges == [0, 1]
+    assert loops_of(name_loops(one, [cause(0, 1, "+", ["B2", "A1"]), cause(1, 0, "+", ["A1", "B2"])], no_labels())) == "A1::R"
+    // A tag keeps its name from those made up.
+    let labels: Map<str, str> = Map.new()
+    labels.insert("L1", "Named loop")
+    assert loops_of(name_loops(two, [cause(0, 1, "+", []), cause(1, 0, "+", []), cause(2, 3, "+", ["L1"]), cause(3, 2, "+", ["L1"])], labels)) == "L1:Named loop:R L2::R"
+    assert loops_of(name_loops(two, [cause(0, 1, "+", ["X"]), cause(1, 0, "+", ["X"]), cause(2, 3, "+", ["X"]), cause(3, 2, "+", ["X"])], no_labels())) == "X::R L1::R"
+    let three: Vec<Vec<u64>> = [[0, 1], [2, 3], [4, 5]]
+    let cards: Map<str, str> = Map.new()
+    cards.insert("R2", "Sprawl")
+    assert loops_of(name_loops(three, [cause(0, 1, "+", []), cause(1, 0, "+", []), cause(2, 3, "+", ["R2"]), cause(3, 2, "+", ["R2"]), cause(4, 5, "+", ["B1"]), cause(5, 4, "+", ["B1"])], cards)) == "B1::R R2:Sprawl:R L1::R"
+}
+
+test "places are apart, in sight and always the same" {
+    let none = graph_of([]).settle(plan(270.0, 300, 180.0), [])
+    assert none.right == 0.0 && none.shown.is_empty()
+    // Cramped: they have to be pushed apart in the end.
+    let g = graph_of(letters(5))
+    let edges = plain([(0, 1), (1, 2), (2, 3), (3, 4), (4, 0), (0, 2), (1, 3)])
+    let p = g.settle(plan(10.0, 50, 180.0), edges)
+    assert p == g.settle(plan(10.0, 50, 180.0), edges)
+    for i in 0..5u64 {
+        let a = p.spots[i]
+        assert a.x >= 0.0 && a.y >= 0.0 && a.x + a.w <= p.right && a.y + a.h <= p.bottom
+        for j in i + 1..5 {
+            let b = p.spots[j]
+            assert a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y
+        }
+    }
+    let q = graph_of(["Short", "A very long label that will certainly wrap across several lines"]).settle(plan(270.0, 300, 140.0), plain([(0, 1)]))
+    assert q.spots[0].w == 140.0 && q.spots[1].w == 140.0 && q.spots[1].h > q.spots[0].h
+    let starts: Vec<(f64, f64, bool)> = [(0.0, 90.0, true), (90.0, 0.0, true), (0.0, 15.0, false), (15.0, 0.0, false)]
+    for start in starts {
+        let along: Vec<f64> = [start.0, start.1]
+        let across: Vec<f64> = [0.0, 0.0]
+        if start.2 { part_boxes([100.0, 100.0], [20.0, 20.0], mut along, mut across, 4.0) } else { part_boxes([100.0, 100.0], [20.0, 20.0], mut across, mut along, 4.0) }
+        assert std.f64.abs(along[1] - along[0]) >= (if start.2 { 104.0 } else { 24.0 }) && (along[0] < along[1]) == (start.0 < start.1)
+    }
+}
+
+test "variables without arrows stay near the others" {
+    // Two pairs and three alone.
+    let edges = plain([(0, 1), (3, 4)])
+    assert groups_of(7, edges) == [[0, 1], [3, 4], [2], [5], [6]]
+    let p = graph_of(letters(7)).settle(plan(270.0, 300, 180.0), edges)
+    assert p.right < 1500.0 && p.bottom < 1500.0
+    for i in 0..7u64 { for j in i + 1..7 {
+        let (a, b) = (p.spots[i], p.spots[j])
+        assert a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y
+    } }
+    let one = graph_of(letters(1)).settle(plan(270.0, 300, 180.0), [])
+    assert one.spots[0].x == 24.0 && one.spots[0].y == 24.0 && one.right == 204.0
+}
+
+test "an arrow ends beside the boxes, and one each way are two lines" {
+    let a = Spot { x: 0.0, y: 0.0, w: 100.0, h: 40.0 }
+    let b = Spot { x: 400.0, y: 0.0, w: 100.0, h: 40.0 }
+    let there = bow(a, b)
+    let back = bow(b, a)
+    assert there.x1 == 105.0 && there.x2 == 395.0 && there.my == 68.0 && back.my == -28.0 && back.x1 == 395.0
+}
+
+test "the cards of a real system, from notes to loops" {
+    let notes: Vec<(str, str)> = [
+        ("in/sys/nodes/untested.md", "{ label: Untested code live, type: vice, status: active, affects: [{ to: incident, sign: \"+\", loops: [R1, B1] }] }")
+        ("in/sys/nodes/incident.md", "{ label: Broken demo, type: vice, status: active, affects: [{ to: firefighting, loops: [R1] }, { to: postmortem, loops: [B1] }] }")
+        ("in/sys/nodes/firefighting.md", "{ status: active, affects: [{ to: capacity, sign: \"-\", loops: [R1] }] }")
+        ("in/sys/nodes/capacity.md", "{ status: active, affects: [{ to: trust, sign: \"+\", loops: [R1] }] }")
+        ("in/sys/nodes/trust.md", "{ status: active, affects: [{ to: untested, sign: \"-\", loops: [R1] }] }")
+        ("in/sys/nodes/postmortem.md", "{ status: active, affects: [{ to: improvements, loops: [B1] }] }")
+        ("in/sys/nodes/improvements.md", "{ status: active, affects: [{ to: friction, sign: \"-\", loops: [B1] }] }")
+        ("in/sys/nodes/friction.md", "{ status: active, affects: [{ to: bypass, loops: [B1] }] }")
+        ("in/sys/nodes/bypass.md", "{ status: active, affects: [{ to: untested, loops: [B1] }] }")
+        ("in/sys/nodes/dormant.md", "{ status: dormant, affects: [{ to: incident }] }")
+        ("in/sys/loops/R1.md", "{ id: R1, label: Shortcut spiral, kind: balancing }")
+        ("in/sys/loops/B1.md", "{ id: B1, label: Learning loop }")
+    ]
+    let paths = [n.0.clone() for n in notes]
+    let c = read_causal("folders: [sys/nodes]\nloopFolders: [sys/loops]\nwhere: { status: active }\n")?
+    // The vault is a folder of the one that is open.
+    assert c.base(paths, "in/Map.md") == "in"
+    let (g, q) = collect_causes(c.under("in"), paths, { i => parse(notes[i].1) ?? .Null }, { _, _ => .None })?
+    assert g.nodes.len() == 9 && q.edges.len() == 10 && loops_of(q.loops) == "B1:Learning loop:B R1:Shortcut spiral:R"
+    assert q.has(g, 0, "bypass") && !q.has(g, 0, "nope") && q.loop_named("R1") == .Some(1) && q.loop_named("") is .None
+}

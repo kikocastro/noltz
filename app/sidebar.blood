@@ -1,0 +1,113 @@
+/// The width is a workspace preference. A narrow window temporarily lends some
+/// of it to the page. A cancelled drag never changes the preference.
+namespace app
+
+@derive(Copy)
+pub struct FileSizer { pub right: bool, pub offset: f32, pub width: f32 }
+
+@derive(Copy)
+pub enum SidebarMsg { Down(f32), Move(f32), Up, Cancel, Reset }
+
+const ASIDE_MIN: f32 = 240.0
+priv const ASIDE_HINT: str = "Drag to resize side panel. Double-click to reset"
+priv const RESIZE_HINT: str = "Drag to resize. Double-click to reset"
+priv const HALF_EDGE: f32 = 5.0
+
+fn State.panes_minimum(s: State) -> f32 {
+    std.num.max(424.0, (MIN_PANE_W + 1.0) * s.cols.len().to_f32() - 1.0)
+}
+
+priv fn State.sidebar_limit(s: State) -> f32 {
+    let keep = if s.compact() { 56.0 } else { s.panes_minimum() }
+    std.num.clamp(s.win_w - keep, SIDEBAR_MIN, SIDEBAR_MAX)
+}
+
+fn State.files_width(s: State) -> f32 {
+    let width = if s.sizing_files is .Some(d) && !d.right { d.width } else { s.sidebar_width }
+    std.num.clamp(width, SIDEBAR_MIN, s.sidebar_limit())
+}
+
+fn State.aside_size(s: State) -> f32 {
+    let width = if s.sizing_files is .Some(d) && d.right { d.width } else { s.aside_width }
+    std.num.max(ASIDE_MIN, std.num.min(width, s.aside_limit()))
+}
+
+fn State.can_size_sidebar(s: State, right: bool) -> bool {
+    if !(s.panel is .None) || s.context.is_some() || s.sizing_panes.is_some() { return false }
+    if right { return s.links_w() > 0.0 }
+    if s.compact() { s.drawer } else { s.side_w() > 0.0 }
+}
+
+fn State.sidebar_cursor(s: State) -> bool {
+    if s.sizing_files is .Some(d) { return s.can_size_sidebar(d.right) }
+    (s.can_size_sidebar(false) && s.has_tip(RESIZE_HINT, "")) ||
+        (s.can_size_sidebar(true) && s.has_tip(ASIDE_HINT, ""))
+}
+
+fn State.size_sidebar(mut s: State, right: bool, m: SidebarMsg) {
+    if s.sizing_files is .Some(d) && d.right != right { return }
+    if !s.can_size_sidebar(right) { s.sizing_files = .None; return }
+    s.drop_tip()
+    let saved = if right { s.aside_width } else { s.sidebar_width }
+    let visible = if right { s.aside_size() } else { s.files_width() }
+    let width = saved
+    match m {
+        .Down(x) => {
+            let at = if right { s.win_w - x } else { x }
+            s.sizing_files = .Some(FileSizer { right, offset: at - visible, width })
+        }
+        .Move(x) => if s.sizing_files is .Some(d) {
+            let at = if right { s.win_w - x } else { x }
+            let w = std.num.clamp((at - d.offset).round(), if right { ASIDE_MIN } else { SIDEBAR_MIN }, if right { s.aside_limit() } else { s.sidebar_limit() })
+            if w != visible { s.sizing_files = .Some(FileSizer { width: w, ..d }) }
+        }
+        .Up => if std.mem.replace(mut s.sizing_files, .None) is .Some(d) { width = d.width }
+        .Cancel => s.sizing_files = .None
+        .Reset => { s.sizing_files = .None; width = if right { LINKS_W } else { SIDEBAR_W } }
+    }
+    if width != saved {
+        if right { s.aside_width = width } else { s.sidebar_width = width }
+        s.spaces.changes += 1
+    }
+}
+
+/// Keep a stable target in window coordinates while the sidebar itself moves.
+fn draw_sidebar_edge(s: State, p: Palette, right: bool, x: f32, mut v: ui.View<Msg>) {
+    if x < HALF_EDGE || x > s.win_w - HALF_EDGE { return }
+    let place = v.style(ui.Style { pad: ui.Insets { left: x - HALF_EDGE, top: 0.0, right: 0.0, bottom: 0.0, specified: true } })
+    let active = s.sizing_files is .Some(d) && d.right == right
+    let hint = if right { ASIDE_HINT } else { RESIZE_HINT }
+    let hot = s.has_tip(hint, "")
+    v.col(if right { "aside-divider" } else { "divider" }, ui.Box { w: .Hug, h: .Fill, style: place }) { mut v =>
+        v.stack("edge", ui.Box { w: .Fixed { pt: 2.0 * HALF_EDGE }, h: .Fill }) { mut v =>
+            let w = if hot || active { 2.0 } else { 1.0 }
+            let ink = if active { p.accent } else if hot { p.accent.with_alpha(0.65) } else { p.line }
+            mark(mut v, HALF_EDGE - 1.0, 0.0, w, s.win_h, ink, 0.0)
+        }
+        if right {
+            v.describe_label("Side panel width. Drag to resize or double-click to reset.")
+            v.describe_range(s.aside_size(), ASIDE_MIN, s.aside_limit())
+        } else {
+            v.describe_label("File list width. Drag to resize or double-click to reset.")
+            v.describe_range(s.files_width(), SIDEBAR_MIN, s.sidebar_limit())
+        }
+        v.on_input_masked(tip_mask().with(.Down).with(.Up).with(.Cancel)) { move e =>
+            let at = e.rect.x + e.x
+            match e.kind {
+                .Down { button: .Left, clicks } => if clicks == 2 { .Send(.ResizeSidebar(right, .Reset)) } else { .Send(.ResizeSidebar(right, .Down(at))) }
+                .Move => if active { .Send(.ResizeSidebar(right, .Move(at))) } else { tip_input(hot, hint, "", e) }
+                .Up { button: .Left, .. } => .Send(.ResizeSidebar(right, .Up))
+                .Cancel => .Send(.ResizeSidebar(right, .Cancel))
+                .Leave => tip_input(hot, hint, "", e)
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// The splitter briefly owns the pointer. Return typing to the same editing surface.
+fn State.after_sizing(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.field is .Some(f) { cmds.focus(s.value_id(f)) }
+    else if s.link is .Some(l) { cmds.focus(s.link_id(l.on_url)) }
+    else { s.want_page = true; s.rest_keys(mut cmds) }
+}

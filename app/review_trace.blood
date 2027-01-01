@@ -1,0 +1,57 @@
+/// Follow a literal through a file's local revision pairs, newest first. Moving a
+/// line or renaming its file does not introduce it again. Duplicate lines have
+/// no unique identity, so report changes in count rather than guessing blame.
+namespace app
+
+priv fn trace_count(text: str, phrase: str) -> u64 {
+    if phrase.is_empty() { return 0 }
+    let bytes: [u8] = text
+    let at = std.bytes.find(bytes, 0, bytes.len(), phrase)
+    let n: u64 = 0
+    while at < bytes.len() {
+        n += 1
+        at = std.bytes.find(bytes, at + phrase.len(), bytes.len(), phrase)
+    }
+    n
+}
+
+priv fn trace_change(pair: ReviewPair, phrase: str) -> str {
+    if !pair.error.is_empty() { return "" }
+    let before = trace_count(pair.before, phrase)
+    let after = trace_count(pair.after, phrase)
+    if before == after { "" }
+    else if before == 0 { "Introduced" }
+    else if after == 0 { "Removed" }
+    else if after > before { "Added copy" }
+    else { "Removed copy" }
+}
+
+/// Run on the review worker. Check budgets between bounded snapshot reads.
+fn review_trace(program: Option<str>, q: ReviewQuery, phrase: str) -> ReviewList needs { std.sys.Fs, std.sys.Process } {
+    if q.path.is_empty() { return ReviewList { notes: ["Choose a file to search its history."] } }
+    if phrase.trim().is_empty() || phrase.contains("\n") || phrase.contains("\r") || phrase.contains("\0") {
+        return ReviewList { notes: ["Enter text from a single line. Matches are exact."] }
+    }
+    let start = std.perf.now_ns()
+    let history = review_list(program, ReviewQuery { root: q.root.clone(), path: q.path.clone(), scope: "history" })
+    let result = ReviewList { notes: move history.notes }
+    let skipped: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..history.rows.len() {
+        if i >= 64 || bytes >= 32 * 1024 * 1024 || std.perf.now_ns() - start >= 3_000_000_000 {
+            result.notes.push("Partial history. Checked the newest $i of ${history.rows.len()} revisions.")
+            break
+        }
+        let row = history.rows[i]
+        let pair = review_pair(program, row)
+        if !pair.error.is_empty() { skipped += 1; continue }
+        bytes += pair.before.len() + pair.after.len()
+        let change = trace_change(pair, phrase)
+        if !change.is_empty() {
+            result.rows.push(ReviewFile { subject: "$change · ${row.subject}", ..row.clone() })
+        }
+    }
+    if skipped > 0 { result.notes.push("Partial history. Could not read $skipped of the selected revisions.") }
+    if result.rows.is_empty() && result.notes.is_empty() { result.notes.push("No change in occurrences of that exact text.") }
+    result
+}

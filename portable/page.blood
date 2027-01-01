@@ -1,0 +1,98 @@
+/// The host creates native text nodes. No HTML or executable markup crosses this boundary.
+namespace portable
+
+@derive(std.Json)
+struct Run { text: str, style: str = "", target: str = "" }
+
+@derive(std.Json)
+struct Row { kind: str, indent: u32, marker: str = "", runs: Vec<Run> = [], cells: Vec<Vec<Run>> = [] }
+
+fn page(text: str) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let carry: core.md.Carry = .Start
+    let spans: Vec<core.md.Span> = []
+    for line in text.split("\n") {
+        let q = core.md.scan_line(line, mut carry)
+        let k = match q.block {
+            .Heading(level) => "h$level"
+            .Quote(_) => "quote"
+            .Bullet => "bullet"
+            .Ordered => "ordered"
+            .Task(_) => "task"
+            .Fence => "fence"
+            .Front => "front"
+            .Code => "code"
+            .Rule => "rule"
+            .Blank => "blank"
+            .Table => "table"
+            .Para => "p"
+        }
+        let row = Row { kind: k, indent: q.indent }
+        if q.block is .Task(mark) { row.marker = std.text.from_scalar(mark) }
+        if q.block is .Ordered { row.marker = line[..q.content.to_u64()].trim().clone() }
+        if q.block is .Code | .Front | .Table {
+            row.runs.push(Run { text: line.clone() })
+        } else if !(q.block is .Fence) {
+            core.md.spans(line, q.content, mut spans)
+            add_runs(line, spans, mut row.runs)
+        }
+        rows.push(move row)
+    }
+    tables(text.split("\n"), mut rows)
+    rows
+}
+
+fn add_runs(line: str, spans: Vec<core.md.Span>, mut runs: Vec<Run>) {
+    for x in spans {
+        if x.kind is .Syntax { continue }
+        let run = Run { text: line[x.start.to_u64()..x.end.to_u64()].clone() }
+        if x.bold { run.style.push(" bold") }
+        if x.italic { run.style.push(" italic") }
+        if x.strike { run.style.push(" strike") }
+        if x.mark { run.style.push(" highlight") }
+        if x.kind is .Code { run.style.push(" mono") }
+        if x.kind is .Tag { run.style.push(" tag") }
+        if x.kind is .Image { run.style.push(" image") }
+        if x.target_end > x.target_start { run.target = line[x.target_start.to_u64()..x.target_end.to_u64()].clone() }
+        runs.push(move run)
+    }
+}
+
+// Rows of a table get their cells, and its `|---|` line says how columns align. A block of `|` lines that
+// is no table stays text.
+fn tables(lines: Vec<str>, mut rows: Vec<Row>) {
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].kind != "table" { i += 1; continue }
+        let end = i + 1
+        while end < rows.len() && rows[end].kind == "table" { end += 1 }
+        if end - i >= 2 && core.table.is_rule(lines[i + 1].trim_view()) {
+            let rule = lines[i + 1].trim_view().to_owned()
+            let aligns = core.table.cells(rule, 0)
+            let width = aligns.len()
+            if core.table.cells(lines[i].trim_view().to_owned(), width).len() == width {
+                for c in aligns {
+                    let mark = rule[c.start..c.end].clone()
+                    let how = if mark.starts_with(":") && mark.ends_with(":") { "c" }
+                        else if mark.ends_with(":") { "r" } else { "l" }
+                    rows[i + 1].marker.push(how)
+                }
+                rows[i + 1].kind = "trule"
+                for at in i..end {
+                    if at == i + 1 { continue }
+                    let line = lines[at].trim_view().to_owned()
+                    for c in core.table.cells(line, width) {
+                        let raw: str = line[c.start..c.end].clone()
+                        let shown: str = raw.replace("\\|", "|").clone()
+                        let spans: Vec<core.md.Span> = []
+                        core.md.spans(shown, 0, mut spans)
+                        let runs: Vec<Run> = []
+                        add_runs(shown, spans, mut runs)
+                        rows[at].cells.push(move runs)
+                    }
+                }
+            }
+        }
+        i = end
+    }
+}

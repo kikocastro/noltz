@@ -1,0 +1,309 @@
+/// The tasks of the whole vault, and the answer to a query over them.
+namespace core.tasks
+
+/// The tasks of one note, and what they were read from.
+pub struct Sheet {
+    pub path: str
+    pub tasks: Vec<Task>
+    priv tab: u64
+    priv rev: u64
+    priv mtime_ns: u64
+    priv size: u64
+}
+
+/// A note open in tab `tab`, whose text at revision `rev` counts instead of the file's.
+pub struct Open { pub path: str, pub tab: u64, pub rev: u64 }
+
+/// By path, in the order of `Vault.notes`.
+pub struct Index { pub sheets: Vec<Sheet> = [] }
+
+/// Brings the index up to date and says how many notes it read. A note is read again only if it changed.
+/// `text` gives what tab number `tab` of `open` holds. Other notes come from the vault's memory.
+pub fn Index.refresh(mut x: Index, v: core.vault.Vault, s: Settings, open: Vec<Open>, text: |u64| -> str) -> u64 {
+    let tabs: Map<str, u64> = Map.new()
+    for i in 0..open.len() { tabs.insert(open[i].path.clone(), i) }
+    let was = std.mem.replace(mut x.sheets, [])
+    let k: u64 = 0
+    let read: u64 = 0
+    for n in 0..v.notes.len() {
+        while k < was.len() && was[k].path < v.notes[n].path { k += 1 }
+        let tab = tabs.lookup(v.notes[n].path)
+        let (id, rev): (u64, u64) = if tab is .Some(i) { (open[i].tab, open[i].rev) } else { (0, 0) }
+        let known = k < was.len() && was[k].path == v.notes[n].path
+        if known && was[k].tab == id && was[k].rev == rev && was[k].mtime_ns == v.notes[n].mtime_ns && was[k].size == v.notes[n].size {
+            x.sheets.push(std.mem.replace(mut was[k], Sheet { path: "", tasks: [], tab: 0, rev: 0, mtime_ns: 0, size: 0 }))
+            k += 1
+            continue
+        }
+        read += 1
+        let tasks = tasks_in(if tab is .Some(i) { text(i) } else { v.text(n.to_u32()) }, s)
+        x.sheets.push(Sheet { path: v.notes[n].path.clone(), tasks: move tasks, tab: id, rev, mtime_ns: v.notes[n].mtime_ns, size: v.notes[n].size })
+    }
+    read
+}
+
+/// A task that was found: `Index.sheets[note].tasks[task]`.
+@derive(Copy, Eq, Show)
+pub struct Hit { pub note: u64, pub task: u64 }
+
+/// A line of the answer: the name of a group, `level` counting from 0, or a task.
+@derive(Eq, Show)
+pub enum Row { Head { level: u64, name: str }, Task(Hit) }
+
+/// `total` tasks match; the rows show `shown` of them, each counted once.
+pub struct Found { pub rows: Vec<Row>, pub shown: u64, pub total: u64 }
+
+/// The tasks that match, sorted, limited and in groups. Without other wishes they go by status, urgency,
+/// due date, priority and path, as in the plugin.
+pub fn Query.run(q: Query, x: Index, s: Settings, today: i64) -> Found {
+    let hits: Vec<Hit> = []
+    for n in 0..x.sheets.len() {
+        if x.sheets[n].tasks.is_empty() { continue }
+        let place = place_of(x.sheets[n].path)
+        for k in 0..x.sheets[n].tasks.len() {
+            let fits = for ops in q.rules { if !holds(ops, x.sheets[n], place, x.sheets[n].tasks[k], s) { break false } } else { true }
+            if fits { hits.push(Hit { note: n, task: k }) }
+        }
+    }
+    let total = hits.len()
+    let ways = q.sorts.clone()
+    for by in [By.Kind, .Urgency, .Date(.Due), .Priority, .Path] { ways.push(Way { by, reverse: false }) }
+    let places = ranks(x, hits)
+    let keys: Vec<Vec<Key>> = [[key_of(w.by, x.sheets[h.note], x.sheets[h.note].tasks[h.task], places[h.note], s, today) for w in ways] for h in hits]
+    let order: Vec<u64> = [i for i in 0..hits.len()]
+    order.sort_by { a, b =>
+        let way = for i in 0..ways.len() {
+            let c = keys[a][i].cmp(keys[b][i])
+            if c != .Equal { break if ways[i].reverse { flipped(c) } else { c } }
+        } else { Ordering.Equal }
+        if way == .Equal { a.cmp(b) } else { way }
+    }
+    let most = std.num.min(q.limit ?? total, total)
+    let sorted: Vec<Hit> = [hits[order[i]] for i in 0..most]
+    if q.groups.is_empty() { return Found { rows: [Row.Task(h) for h in sorted], shown: most, total } }
+    let rows: Vec<Row> = []
+    let seen: Vec<bool> = Vec.filled(sorted.len(), false)
+    q.split(x, s, sorted, [i for i in 0..sorted.len()], 0, mut rows, mut seen)
+    let shown: u64 = 0
+    for on in seen { if on { shown += 1 } }
+    Found { rows: move rows, shown, total }
+}
+
+priv fn flipped(c: Ordering) -> Ordering { match c { .Less => .Greater, .Greater => .Less, _ => .Equal } }
+
+// ---- Filters
+
+priv fn holds(ops: Vec<Op>, n: Sheet, place: Place, t: Task, s: Settings) -> bool {
+    // The newest answer is the lowest bit.
+    let held: u64 = 0
+    for op in ops {
+        match op {
+            .Is(what) => held = held << 1 | (if fits(what, n, place, t, s) { 1 } else { 0 })
+            .Not => held = held ^ 1
+            .And => held = (held >> 2 << 1) | (held & (held >> 1) & 1)
+            .Or => held = (held >> 2 << 1) | ((held | (held >> 1)) & 1)
+            .Xor => held = (held >> 2 << 1) | ((held ^ (held >> 1)) & 1)
+        }
+    }
+    held & 1 == 1
+}
+
+/// Whether `want` is in `text`, whatever the case. `find_fold_from` only knows that of ASCII letters.
+priv fn has(text: str, want: str) -> bool {
+    if std.bytes.is_ascii(want) { (try std.text.find_fold_from(text, want, 0)).is_ok() } else { std.text.lower(text).contains(std.text.lower(want)) }
+}
+
+priv fn fits(f: Test, n: Sheet, place: Place, t: Task, s: Settings) -> bool {
+    match f {
+        .Over(yes) => s.status(t.symbol).kind.is_over() == yes
+        .Kind { kind, no } => (s.status(t.symbol).kind == kind) != no
+        .Priority { least, most, no } => (t.priority.rank() >= least && t.priority.rank() <= most) != no
+        .Tagged(yes) => t.tags.is_empty() != yes
+        .Repeats(yes) => t.repeats == yes
+        .BadDate(when) => t.has_day(when) { d => d is .Bad }
+        .HasDate { when, no } => t.has_day(when) { d => !(d is .None) } != no
+        .Date { when, from, to, blank } => t.has_day(when) { d => match d { .None => blank, .Bad => false, .On(day) => day >= from && day <= to } }
+        .Text { field, want, no } => {
+            let found = match field {
+                .StatusName => has(s.status(t.symbol).name, want)
+                .Path => has(n.path, want)
+                .Folder => has(place.folder, want)
+                .Root => has(place.root, want)
+                .Filename => has(place.filename, want)
+                .Description => has(t.description, want)
+                .Heading => has(t.heading, want)
+                .Tags => for tag in t.tags { if has(tag, want) { break true } } else { false }
+            }
+            found != no
+        }
+    }
+}
+
+priv fn Priority.rank(p: Priority) -> u8 { match p { .Highest => 0, .High => 1, .Medium => 2, .None => 3, .Low => 4, .Lowest => 5 } }
+
+/// Whether `want` holds for that date of the task; for `happens`, for its start, scheduled or due date.
+priv fn Task.has_day(t: Task, when: When, want: |Day| -> bool) -> bool {
+    match when {
+        .Start => want(t.start), .Scheduled => want(t.scheduled), .Due => want(t.due), .Done => want(t.done)
+        .Cancelled => want(t.cancelled), .Created => want(t.created)
+        .Happens => {
+            // A date that isn't there answers for all three only if none is.
+            if t.start is .None && t.scheduled is .None && t.due is .None { return want(.None) }
+            (!(t.start is .None) && want(t.start)) || (!(t.scheduled is .None) && want(t.scheduled)) || (!(t.due is .None) && want(t.due))
+        }
+    }
+}
+
+/// That date of the task; for `happens`, the earliest of the three.
+priv fn Task.day(t: Task, when: When) -> Day {
+    match when {
+        .Start => t.start, .Scheduled => t.scheduled, .Due => t.due, .Done => t.done, .Cancelled => t.cancelled, .Created => t.created
+        .Happens => {
+            let first: Day = .None
+            for d in [t.start, t.scheduled, t.due] {
+                if d is .On(a) { if first is .On(b) { if a < b { first = d } } else { first = d } } else if d is .Bad && first is .None { first = d }
+            }
+            first
+        }
+    }
+}
+
+// ---- Sorting
+
+/// Compares by `n`, then by `name`.
+priv struct Key { n: i64, name: Option<core.mindmap.Order> = .None }
+
+priv fn Key.cmp(a: Key, b: Key) -> Ordering {
+    if a.n != b.n { return a.n.cmp(b.n) }
+    if a.name is .Some(x) && b.name is .Some(y) { x.cmp(y) } else { .Equal }
+}
+
+/// Orders names as `order_of` does, but 2 before 10.
+priv fn name_order(text: str) -> core.mindmap.Order {
+    let b: [u8] = text
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let k = i
+        while k < b.len() && is_digit(b[k]) { k += 1 }
+        if k > i {
+            for _ in k - i..12 { out.push("0") }
+            out.push(text[i..k])
+        } else {
+            while k < b.len() && !is_digit(b[k]) { k += 1 }
+            out.push(text[i..k])
+        }
+        i = k
+    }
+    core.mindmap.order_of(out)
+}
+
+/// The place of each note among those with hits, by path.
+priv fn ranks(x: Index, hits: Vec<Hit>) -> Vec<i64> {
+    let out: Vec<i64> = Vec.filled(x.sheets.len(), 0)
+    let used: Vec<(core.mindmap.Order, u64)> = []
+    for i in 0..hits.len() { if i == 0 || hits[i].note != hits[i - 1].note { used.push((name_order(x.sheets[hits[i].note].path), hits[i].note)) } }
+    used.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..used.len() { out[used[i].1] = i.to_i64() }
+    out
+}
+
+priv fn kind_rank(k: Kind) -> i64 { match k { .InProgress => 1, .Todo => 2, .OnHold => 3, .Done => 4, .Cancelled => 5, .NonTask => 6 } }
+
+priv fn key_of(by: By, n: Sheet, t: Task, place: i64, s: Settings, today: i64) -> Key {
+    match by {
+        .Status => Key { n: if s.status(t.symbol).kind.is_over() { 1 } else { 0 } }
+        .Kind => Key { n: kind_rank(s.status(t.symbol).kind) }
+        .StatusName => Key { n: 0, name: .Some(name_order(s.status(t.symbol).name)) }
+        .Priority => Key { n: t.priority.rank().to_i64() }
+        .Urgency => Key { n: -urgency(t, today) }
+        .Date(when) => Key { n: match t.day(when) { .Bad => -FAR, .On(d) => d, .None => FAR } }
+        .Repeats => Key { n: if t.repeats { 0 } else { 1 } }
+        // Marks of links and emphasis at the start don't count.
+        .Description => Key { n: 0, name: .Some(name_order(std.text.trim_bytes(t.description) { c => c == '[' || c == '*' || c == '_' || c == '=' })) }
+        .Heading => Key { n: 0, name: .Some(name_order(t.heading)) }
+        .Filename => Key { n: 0, name: .Some(name_order(place_of(n.path).filename)) }
+        .Tag(k) => if t.tags.len() >= k && k > 0 { Key { n: 0, name: .Some(name_order(t.tags[k - 1])) } } else { Key { n: if t.tags.is_empty() { 2 } else { 1 } } }
+        .Path | .Folder | .Root | .Backlink => Key { n: place }
+    }
+}
+
+/// The plugin's urgency in whole numbers: its value times 2 100 000.
+priv fn urgency(t: Task, today: i64) -> i64 {
+    let sum: i64 = match t.priority { .Highest => 18_900_000, .High => 12_600_000, .Medium => 8_190_000, .None => 4_095_000, .Low => 0, .Lowest => -3_780_000 }
+    if t.due is .On(d) {
+        let late = today - d
+        sum += if late >= 7 { 25_200_000 } else if late >= -14 { (late + 14) * 960_000 + 5_040_000 } else { 5_040_000 }
+    }
+    if t.scheduled is .On(d) && d <= today { sum += 10_500_000 }
+    if t.start is .On(d) && d > today { sum -= 6_300_000 }
+    sum
+}
+
+// ---- Groups
+
+/// Puts `some` of `hits` in the groups of level `level` and those inside them.
+priv fn Query.split(q: Query, x: Index, s: Settings, hits: Vec<Hit>, some: Vec<u64>, level: u64, mut rows: Vec<Row>, mut seen: Vec<bool>) {
+    if level == q.groups.len() {
+        for k in 0..std.num.min(some.len(), q.group_limit ?? some.len()) {
+            rows.push(.Task(hits[some[k]]))
+            seen[some[k]] = true
+        }
+        return
+    }
+    let at: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    let orders: Vec<Key> = []
+    let parts: Vec<Vec<u64>> = []
+    for i in some {
+        let n = hits[i].note
+        for (rank, name) in names_of(q.groups[level].by, x.sheets[n], x.sheets[n].tasks[hits[i].task], s) {
+            if at.lookup(name) is .Some(k) { parts[k].push(i); continue }
+            at.insert(name.clone(), names.len())
+            orders.push(Key { n: rank, name: .Some(name_order(name)) })
+            names.push(name.clone())
+            parts.push([i])
+        }
+    }
+    let order: Vec<u64> = [i for i in 0..names.len()]
+    let back = q.groups[level].reverse
+    order.sort_by { a, b => let c = orders[a].cmp(orders[b]); if back { flipped(c) } else { c } }
+    for k in order {
+        rows.push(.Head { level, name: names[k].clone() })
+        q.split(x, s, hits, parts[k], level + 1, mut rows, mut seen)
+    }
+}
+
+/// The groups that the task is in, each with a number that sorts before its name.
+priv fn names_of(by: By, n: Sheet, t: Task, s: Settings) -> Vec<(i64, str)> {
+    let place = place_of(n.path)
+    let title = std.text.strip_suffix(place.filename, ".md") ?? place.filename
+    match by {
+        .Status => [(0, if s.status(t.symbol).kind.is_over() { "Done" } else { "Todo" })]
+        .StatusName => [(0, s.status(t.symbol).name.clone())]
+        .Kind => { let k = s.status(t.symbol).kind; [(kind_rank(k), k.name())] }
+        .Priority => [(t.priority.rank().to_i64(), match t.priority { .Highest => "Highest priority", .High => "High priority", .Medium => "Medium priority", .None => "Normal priority", .Low => "Low priority", .Lowest => "Lowest priority" })]
+        .Date(when) => [date_name(t.day(when), when)]
+        .Repeats => [(0, if t.repeats { "Recurring" } else { "Not Recurring" })]
+        .Path => [(0, std.text.strip_suffix(n.path, ".md") ?? n.path)]
+        .Folder => [(0, place.folder.clone())]
+        .Root => [(0, place.root.clone())]
+        .Filename => [(0, title)]
+        .Backlink => [(0, if t.heading.is_empty() { title } else { "$title > ${t.heading}" })]
+        .Heading => [(0, if t.heading.is_empty() { "(No heading)" } else { t.heading.clone() })]
+        .Tag(_) => if t.tags.is_empty() { [(0, "(No tags)")] } else { [(0, tag.clone()) for tag in t.tags] }
+        .Urgency | .Description => []
+    }
+}
+
+priv fn date_name(d: Day, when: When) -> (i64, str) {
+    let what = match when { .Start => "start", .Scheduled => "scheduled", .Due => "due", .Done => "done", .Cancelled => "cancelled", .Created => "created", .Happens => "happens" }
+    match d {
+        .Bad => (-1, "Invalid $what date")
+        .None => (0, "No $what date")
+        .On(n) => {
+            let day = std.time.civil_from_days(n)
+            (0, "${std.time.format_date(day)} ${std.time.weekday_long(std.time.weekday(day))}")
+        }
+    }
+}

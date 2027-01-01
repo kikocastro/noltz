@@ -1,0 +1,304 @@
+/// The handles of blocks, with the real mouse.
+namespace app
+
+/// The page of the note in use has its top left here in the window.
+fn Rig.on_line(r: Rig, n: u64, x: f32) -> (f32, f32) {
+    let page = r.page()
+    let c = r.a.s.cur
+    (page.x + r.a.s.text_x(r.a.s.focus) + x, page.y + PAGE_TOP + r.a.s.docs[c].layout.tops[n] - r.a.s.docs[c].scroll + std.num.min(12.0, r.line(n).h / 2.0))
+}
+
+/// Points at line `n` and gives the middle of the handle that shows.
+fn Rig.hold_at(mut r: Rig, n: u64) -> (f32, f32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    // There are none while lines move.
+    r.frames(30)
+    let (x, y) = r.on_line(n, 40.0)
+    r.send(.Move { x, y })
+    r.frames(1)
+    let page = r.page()
+    let c = r.a.s.cur
+    for h in r.a.s.handles(c) {
+        if !(h.on is .Block(_)) { continue }
+        return (page.x + r.a.s.text_x(r.a.s.focus) + h.at.x + h.at.w / 2.0, page.y + PAGE_TOP - r.a.s.docs[c].scroll + h.at.y + h.at.h / 2.0)
+    }
+    (0.0, 0.0)
+}
+
+test "the handle follows the mouse and is beside the arrow, never on it" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("---\nk: v\n---\n# A\num\n\n- x\n    - y\n\n| a | b |\n| - | - |\n| c | d |\n")?
+        for wide in [true, false] {
+            // Three panes beside each other leave a narrow margin.
+            if !wide { r.a.s.win_w = 1500.0; r.a.s.sidebar = true; r.send(.Resize { width: 1500.0, height: 780.0 }); for _ in 0..2u64 { assert r.a.s.split(false); r.a.s.open_note("Two.md", .None) }; r.frames(3) }
+            let room = r.a.s.text_x(r.a.s.focus)
+            assert wide || room < 30.0
+            for (n, first) in [(3u64, 3u64), (4, 4), (6, 6), (7, 7), (9, 9), (11, 9)] {
+                let (x, y) = r.on_line(n, 40.0)
+                r.send(.Move { x, y })
+                let all = r.a.s.handles(r.a.s.cur)
+                let found = false
+                for h in all {
+                    if h.on != .Block(first) { continue }
+                    found = true
+                    // Beside its row, unless the marks of a heading that is edited are there.
+                    assert first == 3 || h.at.y >= r.a.s.docs[r.a.s.cur].layout.tops[first]
+                    assert h.at.w >= 5.5 && h.at.x + room >= 0.5
+                    if r.a.s.docs[r.a.s.cur].layout.arrow(first, room) is .Some(q) { assert h.at.x + h.at.w <= q.x - 3.0 || h.at.y + h.at.h <= r.a.s.docs[r.a.s.cur].layout.tops[first] + q.y }
+                    for o in all { if o.on != h.on && !(o.on is .Column { .. }) { assert h.at.x + h.at.w < o.at.x } }
+                }
+                assert found
+            }
+            // Not beside the properties.
+            let (x, y) = r.on_line(1, 40.0)
+            r.send(.Move { x, y })
+            assert r.a.s.handles(r.a.s.cur).is_empty()
+        }
+        r.sh.close()
+    }
+}
+
+test "a click on the handle selects the block and opens its menu" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("## Título\n\num\r\n\r\n- a\n    - b\n")?
+        let text = r.text()
+        let (x, y) = r.hold_at(2)
+        r.click(x, y)
+        assert r.picked() == "2-3" && r.a.s.context is .Some(c) && c.thing is .Block(_) && c.rows.len() == 13
+        r.choose("Turn into heading 2")
+        assert r.text() == text.replace("um", "## um") && r.picked() == "2-3"
+        r.cmd('z')
+        assert r.text() == text
+        // The keyboard works in the menu, and Escape leaves the block selected.
+        let (x2, y2) = r.hold_at(4)
+        r.click(x2, y2)
+        r.key(.Escape, NONE)
+        assert r.a.s.context is .None && r.picked() == "4-6"
+        r.click(x2, y2)
+        r.choose("Duplicate")
+        assert r.text() == "${text}- a\n    - b\n" && r.picked() == "6-8"
+        r.frames(30)
+        r.click(x2, y2)
+        r.choose("Delete")
+        assert r.text() == text
+        let (x3, y3) = r.hold_at(0)
+        r.click(x3, y3)
+        r.choose("Copy link to heading")
+        assert r.a.s.held_text == .Some("[[Two#Título]]")
+        // The right button does the same, and one with shift adds blocks.
+        r.key(.Escape, NONE)
+        let (x4, y4) = r.hold_at(2)
+        r.w.input_with(mut r.a, .Move { x: x4, y: y4 }, draw_desk, keep)
+        r.apply(.Context(.Open { on: .Block { pane: r.a.s.focus, line: 2 }, x: x4, y: y4 }))
+        assert r.picked() == "2-3" && r.a.s.context is .Some(_)
+        r.key(.Escape, NONE)
+        r.apply(.Grab(.Down { pane: r.a.s.focus, line: 5, x: x4, y: y4, extend: true }))
+        r.apply(.Grab(.Up))
+        assert r.picked() == "2-6" && r.a.s.context is .None
+        r.sh.close()
+    }
+}
+
+test "no handles in read-only mode or while typing, and a click takes no more than the handle" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("um\n\ndois\n")?
+        let (x, y) = r.hold_at(2)
+        assert x > 0.0
+        r.type("a")
+        assert r.a.s.handles(r.a.s.cur).is_empty()
+        let (x2, y2) = r.hold_at(2)
+        assert (x2 - x).abs() < 0.5 && (y2 - y).abs() < 0.5
+        // Beside it the page takes the click.
+        r.click(x + 40.0, y)
+        assert r.picked() == "none" && r.head().line == 2 && r.a.s.context is .None
+        r.a.s.set_read_only(true)
+        r.send(.Move { x: x + 1.0, y })
+        r.frames(1)
+        assert r.a.s.handles(r.a.s.cur).is_empty()
+        r.click(x, y)
+        assert r.a.s.context is .None && r.picked() == "none"
+        r.sh.close()
+    }
+}
+
+/// Presses the handle of line `n` and moves to `dx`, `dy` from there in a few steps.
+fn Rig.pull(mut r: Rig, n: u64, dx: f32, dy: f32) -> (f32, f32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let (x, y) = r.hold_at(n)
+    r.send(.Move { x, y })
+    r.send(.Down { x, y })
+    for k in 1..5u64 { r.send(.Move { x: x + dx * k.to_f32() / 4.0, y: y + dy * k.to_f32() / 4.0 }); r.tick(2) }
+    (x + dx, y + dy)
+}
+
+fn Rig.tick(mut r: Rig, n: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } { for _ in 0..n { r.frames(1); r.apply(.Tick) } }
+
+/// From the top of line `a` to that of line `b`, on the page.
+fn Rig.between(r: Rig, a: u64, b: u64) -> f32 { let c = r.a.s.cur; r.a.s.docs[c].layout.tops[b] - r.a.s.docs[c].layout.tops[a] }
+
+test "a block is dragged to another place, as one step to undo" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "# Olá\r\n\r\num\r\n\r\ndois\r\n\r\n```\r\na\r\n\r\nb\r\n```\r\n\r\nfim\r\n"
+        r.open_text(text)?
+        // Over the code, nothing can land in it: it goes above or below.
+        let (x, y) = r.pull(2, 0.0, r.between(2, 9))
+        assert r.a.s.carry is .Some(c) && c.moved && c.spot is .Some(q) && (q.at == 6 || q.at == 12) && q.good
+        assert r.text() == text
+        r.send(.Up { x, y })
+        r.frames(2)
+        assert r.a.s.carry is .None && r.text() == "# Olá\r\n\r\ndois\r\n\r\n```\r\na\r\n\r\nb\r\n```\r\n\r\num\r\n\r\nfim\r\n" && r.picked() == "10-11"
+        r.cmd('z')
+        assert r.text() == text
+        // Back where it was changes nothing.
+        let (x2, y2) = r.pull(4, 0.0, 8.0)
+        r.send(.Up { x: x2, y: y2 })
+        r.frames(2)
+        assert r.text() == text && r.a.s.carry is .None && r.a.s.context is .None
+        // Escape puts it back, and letting go after that does nothing.
+        let (x3, y3) = r.pull(12, 0.0, 0.0 - r.between(2, 12))
+        assert r.a.s.carry is .Some(c) && c.spot is .Some(q) && q.good
+        r.key(.Escape, NONE)
+        assert r.a.s.carry is .None && r.picked() == "12-13"
+        r.send(.Up { x: x3, y: y3 })
+        r.frames(2)
+        assert r.text() == text && r.a.s.context is .None
+        r.sh.close()
+    }
+}
+
+test "in a list, moving sideways picks the level" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("- a\n- b\n- c\n\nfim\n")?
+        let (x, y) = r.pull(2, 40.0, 0.0)
+        r.send(.Up { x, y })
+        r.frames(2)
+        assert r.text() == "- a\n- b\n    - c\n\nfim\n" && r.picked() == "2-3"
+        // And out again.
+        let (x2, y2) = r.pull(2, 0.0 - 40.0, 0.0)
+        r.send(.Up { x: x2, y: y2 })
+        r.frames(2)
+        assert r.text() == "- a\n- b\n- c\n\nfim\n"
+        let (x3, y3) = r.pull(2, 40.0, 0.0 - r.between(1, 2) - 8.0)
+        r.send(.Up { x: x3, y: y3 })
+        r.frames(2)
+        assert r.text() == "- a\n    - c\n- b\n\nfim\n"
+        r.sh.close()
+    }
+}
+
+test "several selected blocks and folded sections are dragged together" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("um\n\ndois\n\n## A\ntexto\n\n## B\nmais\n")?
+        r.caret(0, 0)
+        r.key(.Escape, NONE)
+        r.key(.Down, SHIFT)
+        assert r.picked() == "0-3"
+        let (x, y) = r.pull(2, 0.0, r.between(2, 9))
+        r.send(.Up { x, y })
+        r.frames(2)
+        assert r.text() == "## A\ntexto\n\n## B\nmais\n\num\n\ndois\n"
+        r.cmd('z')
+        // An open heading goes alone, a folded one with its section.
+        r.key(.Enter, NONE)
+        let (x2, y2) = r.pull(4, 0.0, 0.0 - r.between(0, 4) - 10.0)
+        r.send(.Up { x: x2, y: y2 })
+        r.frames(2)
+        assert r.text().starts_with("## A\n\num\n\ndois\n\ntexto\n")
+        r.cmd('z')
+        r.key(.Enter, NONE)
+        r.fold(4)
+        let (x3, y3) = r.pull(4, 0.0, 0.0 - r.between(0, 4) - 10.0)
+        r.send(.Up { x: x3, y: y3 })
+        r.frames(2)
+        assert r.text() == "## A\ntexto\n\num\n\ndois\n\n## B\nmais\n"
+        // What it is above now belongs to it, so it opens: nothing that was in sight is hidden.
+        assert r.line(0).fold_to == 0 && !r.line(3).away
+        r.sh.close()
+    }
+}
+
+test "a drag scrolls near the edges and ends with an edit or read-only mode" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = ""
+        for k in 0..200u64 { text.push("p$k\n\n") }
+        r.open_text(text)?
+        let page = r.page()
+        let (_, y0) = r.hold_at(0)
+        let (x, y) = r.pull(0, 0.0, page.y + page.h - 6.0 - y0)
+        r.tick(60)
+        assert r.a.s.docs[r.a.s.cur].scroll > 400.0
+        r.send(.Up { x, y })
+        r.frames(2)
+        // It lands where the mouse was, and what was on screen stays there.
+        let .Some(p) = r.a.s.picked else { assert false; return }
+        let at = page.y + PAGE_TOP + r.a.s.docs[r.a.s.cur].layout.tops[p.run.first] - r.a.s.docs[r.a.s.cur].scroll
+        assert (at - y).abs() < 60.0 && p.run.first > 20
+        r.cmd('z')
+        assert r.text() == text
+        r.a.s.docs[r.a.s.cur].scroll = 0.0
+        r.frames(2)
+        let _ = r.pull(4, 0.0, 60.0)
+        r.a.s.docs[r.a.s.cur].buf.set_caret(core.buffer.Pos { line: 0, col: 0 }, false)
+        r.a.s.edited(r.a.s.docs[r.a.s.cur].buf.insert("x"))
+        r.frames(1)
+        assert r.a.s.carry is .None
+        r.send(.Up { x, y })
+        r.frames(1)
+        let _ = r.pull(4, 0.0, 60.0)
+        assert r.a.s.carry is .Some(_)
+        r.a.s.set_read_only(true)
+        r.frames(1)
+        assert r.a.s.carry is .None && r.text() == "x$text"
+        r.sh.close()
+    }
+}
+
+test "others make room and settle, and with Reduce Motion nothing slides" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("um\n\ndois\n\ntrês\n\nfim\n")?
+        r.w.prefer(.Full)
+        let (x, y) = r.pull(0, 5.0, r.between(0, 4))
+        r.tick(30)
+        let d = r.a.s.cur
+        let .Some(apart) = r.a.s.room_strips(d, 8) else { assert false; return }
+        assert apart.len() == 2 && apart[0].start == 0.0 && apart[1].start == r.a.s.docs[d].layout.size
+        r.send(.Up { x, y })
+        assert r.a.s.slide is .Some(q) && q.strips.len() >= 2
+        r.frames(60)
+        assert r.a.s.slide is .None
+        // The keys move them too.
+        r.send(.Key { key: .Up, mods: OPT })
+        assert r.a.s.slide is .Some(_)
+        r.a.s.still = true
+        r.frames(1)
+        assert r.a.s.slide is .None
+        r.send(.Key { key: .Up, mods: OPT })
+        assert r.a.s.slide is .None
+        let (x2, y2) = r.pull(0, 5.0, r.between(0, 4))
+        r.send(.Up { x: x2, y: y2 })
+        assert r.a.s.slide is .None
+        r.sh.close()
+    }
+}

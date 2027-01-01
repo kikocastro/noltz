@@ -1,0 +1,9 @@
+#!/bin/bash
+# Git sends one line per update. Dispatch once for the destination branch.
+set -euo pipefail
+while read -r local_ref oid remote_ref remote_oid; do
+    [ "$remote_ref" = refs/heads/main ] || continue
+    # Keep Git's push context out of the temporary repositories in the test suite.
+    unset $(git rev-parse --local-env-vars)
+    exec scripts/check-main.sh "$oid" </dev/null
+done

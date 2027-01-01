@@ -1,0 +1,91 @@
+/// The queue is a projection of the filtered review order. Every file retains
+/// its position even when hidden behind a folded header. The first file in
+/// each group owns the disclosure state, including for a sticky header.
+namespace app
+
+@derive(Copy)
+pub struct ReviewFolder { pub start: u64, pub count: u64, pub folded: bool = false }
+const REVIEW_FILE_H: f32 = 36.0
+const REVIEW_FOLDER_H: f32 = 33.0
+const REVIEW_QUEUE_INSET: f32 = 204.0
+
+fn ReviewDesk.folded(d: ReviewDesk, k: u64) -> bool {
+    k < d.folders.len() && d.folders[d.folders[k].start].folded
+}
+
+fn ReviewDesk.queue_neighbor(d: ReviewDesk, k: u64, forward: bool) -> u64 {
+    if forward {
+        if d.folded(k) { return d.folders[k].start + d.folders[k].count }
+        return k + 1
+    }
+    if k == 0 { return 0 }
+    if d.folded(k - 1) { return d.folders[k - 1].start }
+    k - 1
+}
+
+fn ReviewDesk.queue_step(d: ReviewDesk, forward: bool) -> u64 {
+    let k = if d.folded(d.pos) { d.folders[d.pos].start } else { d.pos }
+    while forward || k > 0 {
+        k = d.queue_neighbor(k, forward)
+        if k >= d.order.len() { break }
+        if !d.folded(k) { return k }
+    }
+    d.pos
+}
+
+/// Fill the viewport up to and including pos. Account for the pinned header
+/// once when several visible files share the same parent.
+fn ReviewDesk.folder_start(d: ReviewDesk, pos: u64, height: f32) -> u64 {
+    if pos >= d.order.len() { return 0 }
+    let first = if d.folded(pos) { d.folders[pos].start } else { pos }
+    let used = if d.folders.is_empty() { 0.0 } else { REVIEW_FOLDER_H }
+    if !d.folded(first) { used += REVIEW_FILE_H }
+    while first > 0 {
+        let prev = d.queue_neighbor(first, false)
+        if !d.folded(prev) { used += REVIEW_FILE_H }
+        if !d.folders.is_empty() && d.folders[first].start == first { used += REVIEW_FOLDER_H }
+        if used > height - REVIEW_QUEUE_INSET { break }
+        first = prev
+    }
+    first
+}
+
+fn ReviewDesk.folder_end(d: ReviewDesk, height: f32) -> u64 {
+    let used: f32 = 0.0
+    let i = d.first
+    while i < d.order.len() {
+        if !d.folders.is_empty() && (i == d.first || d.folders[i].start == i) { used += REVIEW_FOLDER_H }
+        if !d.folded(i) { used += REVIEW_FILE_H }
+        if used > height - REVIEW_QUEUE_INSET && i > d.first { break }
+        i = d.queue_neighbor(i, true)
+    }
+    i
+}
+
+fn ReviewDesk.queue_scroll(mut d: ReviewDesk, dy: f32, height: f32) {
+    if d.order.is_empty() || dy == 0.0 { return }
+    let last = d.folder_start(d.order.len() - 1, height)
+    let steps = std.num.max(1, (dy.abs() / REVIEW_FILE_H).to_u64())
+    for _ in 0..steps {
+        if dy > 0.0 && d.first >= last || dy < 0.0 && d.first == 0 { break }
+        d.first = d.queue_neighbor(d.first, dy > 0.0)
+    }
+    d.first = std.num.min(d.first, last)
+}
+
+fn ReviewDesk.toggle_folder(mut d: ReviewDesk, k: u64, height: f32) {
+    if k >= d.folders.len() { return }
+    let start = d.folders[k].start
+    d.folders[start].folded = !d.folders[start].folded
+    d.first = std.num.min(d.first, start)
+    d.first = std.num.min(d.first, d.folder_start(d.order.len() - 1, height))
+}
+
+fn ReviewDesk.reveal_file(mut d: ReviewDesk, height: f32) {
+    if d.pos >= d.order.len() { return }
+    if d.folded(d.pos) {
+        let start = d.folders[d.pos].start
+        d.folders[start].folded = false
+    }
+    d.first = std.num.max(std.num.min(d.first, d.pos), d.folder_start(d.pos, height))
+}

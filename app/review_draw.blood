@@ -1,0 +1,326 @@
+/// One transient desk. At small widths the queue and paper share the same space.
+namespace app
+
+priv fn review_input(e: ui.InputEvent, editing: bool) -> ui.Reply<Msg> {
+    let action: ReviewMsg = match e.kind {
+        .Wheel { dy, .. } => .Scroll(dy)
+        .Key { key, .. } => {
+            if e.mods.cmd || e.mods.ctrl || e.mods.opt { return .Pass }
+            if editing && key is .Left | .Right | .Up | .Down | .PageUp | .PageDown { return .Take }
+            match key {
+                .Escape => .Escape, .Enter => .Submit, .Backspace => .Erase
+                .Up => .Step(false), .Down => .Step(true), .PageUp => .Scroll(-420.0), .PageDown => .Scroll(420.0)
+                .Left => .By(false), .Right => .By(true)
+                _ => return .Pass
+            }
+        }
+        .Text { text } => if editing { .Input(text.clone()) } else { return .Take }
+        .Composing { .. } => return .Take
+        _ => return .Pass
+    }
+    .Send(.Changes(move action))
+}
+
+priv fn review_chip(p: Palette, key: str, text: str, on: bool, move action: ReviewMsg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(if on { p.bg.over_srgb(p.accent, 0.13) } else { ui.Color.clear() }),
+        hover_bg: .Some(p.active), radius: 7.0, pad: ui.Insets.xy(9.0, 6.0), color: .Some(if on { p.accent } else { p.text }),
+        font: font(12.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }) })
+    v.button_styled(key, text, st, .Changes(move action))
+    v.describe_label(text)
+}
+
+priv fn scope_title(d: ReviewDesk) -> str {
+    match d.query.scope {
+        "tree" => "Worktree", "since" => if d.query.last { "Since last review" } else { "Since checkpoint" }, "working" => "Local changes", "staged" => "Staged", "unstaged" => "Unstaged", "worktrees" => "Worktrees"
+        "history" => if d.phrase.is_empty() { "History" } else { "Text history" }
+        "today" => "Today", "yesterday" => "Yesterday", "week" => "Last 7 days", "disk" => "Unsaved"
+        "branch" => "Branch", "tips" => "Revisions", "checkout" => "Checkouts", _ => "Commit"
+    }
+}
+
+fn draw_review(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let d = s.review
+    let slim = s.win_w < 850.0
+    let editing = d.editing()
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.bg), fade_enter: true, clip_children: true })
+    v.col("viewer", ui.Box { h: .Fill, style: shade }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Changes(.Escape))
+        let cmd = ui.Mods { cmd: true }
+        if d.return_draft { v.key(.Char { ch: 'd' }, cmd, .Changes(.Close)) }
+        v.key(.Char { ch: 'w' }, cmd, .Changes(.Close))
+        v.key(.Char { ch: 'r' }, cmd, .Changes(.Refresh))
+
+        if d.menu.is_empty() {
+            v.key(.Tab, ui.Mods {}, .Changes(.Queue))
+            v.key(.Tab, ui.Mods { shift: true }, .Changes(.Queue))
+        }
+        if !editing && !d.queue_focus && d.menu != "visit" && d.menu != "visiting" {
+            for c in [Cmd.QuickOpen, .Palette, .ToggleTheme] { let b = parse_keys(c.keys()); v.key(b.key(), b.mods, .Run(c)) }
+            v.key(.Char { ch: 'f' }, cmd, .Changes(.Menu("filter")))
+            v.key(.Char { ch: 'c' }, cmd, .Changes(.Copy("change")))
+            for i in 0..REVIEW_MODES.len() { v.key(.Char { ch: '1' + i.to_u32() }, ui.Mods {}, .Changes(.Mode(i))) }
+            v.key(.Char { ch: 'g' }, ui.Mods {}, .Changes(.Group(if d.group == 2 { 0 } else { 2 })))
+            v.key(.Char { ch: 'b' }, ui.Mods {}, .Changes(.Menu("branches")))
+            v.key(.Char { ch: 'j' }, ui.Mods {}, .Changes(.By(true)))
+            v.key(.Char { ch: 'k' }, ui.Mods {}, .Changes(.By(false)))
+            v.key(.Char { ch: 'n' }, ui.Mods {}, .Changes(.Step(true)))
+            v.key(.Char { ch: 'p' }, ui.Mods {}, .Changes(.Step(false)))
+            v.key(.Char { ch: 'r' }, ui.Mods {}, .Changes(.Mark))
+            v.key(.Char { ch: 'f' }, ui.Mods {}, .Changes(.Rail))
+            v.key(.Char { ch: 'c' }, ui.Mods {}, .Changes(.Menu("comment")))
+            v.key(.Char { ch: 'h' }, ui.Mods {}, .Changes(.Scope("history")))
+            v.key(.Char { ch: 'o' }, ui.Mods {}, .Changes(.Menu("outline")))
+        }
+        let pad = v.style(ui.Style { pad: ui.Insets { left: 86.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true } })
+        v.row("top", ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, gap: 5.0, style: pad }) { mut v =>
+            map_button(s, p, "rail", "sidebar.left", "Toggle files · F", .Changes(.Rail), mut v)
+            let title = scope_title(d)
+            if !slim {
+                let name = if d.query.tip.starts_with("refs/heads/") { d.query.tip[11..].clone() }
+                    else if d.current() is .Some(f) && d.query.scope != "worktrees" { f.branch.clone() } else { "" }
+                if !name.is_empty() { title.push("  ·  ${clip(core.review.visible(name), 24)}") }
+            }
+            review_drop(s, p, "scope", title, d.menu == "scope", "scope", mut v)
+            v.space()
+            let mode = d.options.mode
+            let src = mode == 1 || mode == 5
+            if s.win_w >= 620.0 || s.win_w >= 500.0 && (mode == 0 || mode == 2) {
+                let segment = v.style(ui.Style { bg: .Some(p.side), radius: 9.0, pad: ui.Insets.all(3.0) })
+                v.row("layout", ui.Box { w: .Hug, h: .Hug, style: segment, align: .Center }) { mut v =>
+                    review_chip(p, "inline", "Inline", mode == 0 || mode == 1, .Mode(if src { 1 } else { 0 }), mut v)
+                    review_chip(p, "split", "Split", mode == 2 || mode == 5, .Mode(if src { 5 } else { 2 }), mut v)
+                }
+                if src || mode == 3 || mode == 4 {
+                    review_drop(s, p, "mode", if src { "Source" } else { REVIEW_MODES[mode] }, true, "modes", mut v)
+                }
+            } else { review_drop(s, p, "mode", REVIEW_MODES[mode], true, "modes", mut v) }
+            map_button(s, p, "more", "ellipsis.circle", "Review options", .Changes(.Menu("actions")), mut v)
+            map_button(s, p, "close", "xmark", "Leave review · Esc", .Changes(.Close), mut v)
+        }
+        if !d.menu.is_empty() && !d.popup() { review_menu(s, p, d, mut v) }
+        else {
+            v.row("desk", ui.Box { h: .Fill }) { mut v =>
+                if d.rail { review_queue(s, p, d, mut v) }
+                if !slim || !d.rail { review_document(s, p, d, mut v) }
+            }
+        }
+        review_footer(s, p, d, mut v)
+    }
+    v.describe_label("Read-only review. J and K switch files. N and P switch changes. R marks reviewed.")
+    v.on_input { move e => review_input(e, editing) }
+    if d.popup() { review_popover(s, p, d, mut v) }
+}
+
+priv fn review_document(s: State, p: Palette, d: ReviewDesk, mut v: ui.View<Msg>) {
+    v.col("paper", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let pad = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) })
+        v.row("meta", ui.Box { h: .Fixed { pt: 42.0 }, gap: 9.0, align: .Center, style: pad }) { mut v =>
+            if d.current() is .Some(f) {
+                let name = if f.old.is_empty() { f.path.clone() } else { "${f.old} → ${f.path}" }
+                let project = std.path.file_name(f.root) ?? ""
+                let sides = core.review.visible("${f.left}  →  ${f.right}".replace("refs/heads/", ""))
+                if s.win_w >= 850.0 {
+                    fitted(mut v, "path", core.review.visible("$project / $name"), .Fill, 13.0, ui.FACE_SEMIBOLD, p.text)
+                    fitted(mut v, "sides", sides, .Fill, 12.0, ui.FACE_MEDIUM, p.muted)
+                } else {
+                    v.col("both", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        fitted(mut v, "path", core.review.visible("$project / $name"), .Fill, 12.0, ui.FACE_SEMIBOLD, p.text)
+                        fitted(mut v, "sides", sides, .Fill, 11.5, ui.FACE_MEDIUM, p.accent)
+                    }
+                }
+                if s.win_w >= 955.0 { label(mut v, "stats", "+${d.book.diff.added}   −${d.book.diff.removed}", 12.0, ui.FACE_MEDIUM, p.muted) }
+            } else { fitted(mut v, "root", d.query.root, .Fill, 12.0, ui.FACE_MEDIUM, p.muted) }
+        }
+        let clipper = v.style(ui.Style { clip_children: true })
+        v.stack("document", ui.Box { h: .Fill, style: clipper }) { mut v =>
+            let empty_a = d.book.a.len() == 1 && d.book.a[0].is_empty()
+            let empty_b = d.book.b.len() == 1 && d.book.b[0].is_empty()
+            let blank = (empty_a && empty_b) || (d.options.mode == 3 && empty_a) || (d.options.mode == 4 && empty_b)
+            if d.loading || d.spread.is_none() || blank {
+                let reason = if d.loading { "Reading local changes…" } else if !d.book.error.is_empty() { d.book.error.clone() }
+                    else if blank { if empty_a && empty_b { "Neither version contains text" } else if empty_a { "No text in the earlier version" } else { "No text in the later version" } }
+                    else if d.kind == 2 && d.hidden_done == d.list.rows.len() && d.list.notes.is_empty() { "No reviews remaining" } else if !d.list.rows.is_empty() { "No matching files" } else if !d.list.notes.is_empty() { d.list.notes[0].clone() } else { "No changes in this comparison" }
+                v.col("blank", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+                    v.system_symbol("icon", if d.loading { "clock" } else { "doc.text.magnifyingglass" }, 34.0, 28.0, 1, .Color { color: p.accent })
+                    label(mut v, "why", clip(reason, if s.win_w < 990.0 { 53 } else { 77 }), 14.0, ui.FACE_MEDIUM, p.text)
+                    if !d.loading && !blank { review_chip(p, "scope", "Choose comparison", true, .Menu("scope"), mut v) }
+                }
+            } else if d.spread is .Some(sp) {
+                let width = s.win_w - s.review_rail()
+                let col = if sp.other.is_some() { width / 2.0 } else { width }
+                if sp.other is .Some(other) {
+                    v.row("parallel", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.stack("before", ui.Box { w: .Fixed { pt: col }, h: .Fill, style: clipper }) { mut v =>
+                            paint_review(s, p, d, sp.main, "left", col, mut v)
+                        }
+                        v.stack("after", ui.Box { w: .Fill, h: .Fill, style: clipper }) { mut v =>
+                            mark(mut v, 0.0, 0.0, 1.0, s.review_height(), p.line, 0.0)
+                            paint_review(s, p, d, other, "right", col, mut v)
+                        }
+                    }
+                } else { paint_review(s, p, d, sp.main, "rev", col, mut v) }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Down)) { move e => .Send(.Changes(.Point(e.y))) }
+    }
+}
+
+priv fn paint_review(s: State, p: Palette, d: ReviewDesk, page: ReviewPage, key: str, col: f32, mut v: ui.View<Msg>) {
+    let l = page.layout
+    let x = (col - l.width) / 2.0 + 5.0
+    let y = 22.0 - d.scroll
+    let bottom = s.review_height()
+    let from = l.line_at(std.num.max(0.0, 0.0 - y))
+    let end = std.num.min(page.lines.len(), l.line_at(bottom - y) + 1)
+    let doc = d.options.mode >= 2 && d.options.mode <= 4
+    if doc || d.options.mode == 0 { paint_blocks(p, l, from, end, false, x, y, mut v) }
+    for i in from..end {
+        let q = page.lines[i]
+        let top = y + l.tops[i]
+        let h = l.lines[i].h
+        if h <= 0.0 { continue }
+        let chosen = q.row == d.row
+        if l.lines[i].role is .Shown && l.framed_at(i) is .Some(k) && l.framed[k].to <= page.lines.len() {
+            chosen = d.row >= q.row && d.row <= page.lines[l.framed[k].to - 1].row
+        }
+        if chosen {
+            mark(mut v, x - 31.0, top, 2.5, h, p.accent, 1.25)
+        }
+        if !q.sign.is_empty() && (q.sign != "±" || q.literal) {
+            let color = match q.sign { "+" => p.good, "−" => p.bad, _ => p.accent }
+            let center = if l.lines[i].rows.is_empty() { l.lines[i].top + 12.5 } else { l.lines[i].rows[0].y + l.lines[i].rows[0].h * 0.5 }
+            words(mut v, q.sign, x - 22.0, top + center - 9.5, 18.0, 19.0, 14.0, ui.FACE_SEMIBOLD, color)
+        }
+        if doc || d.options.mode == 0 { paint_back(s, p, l, i, x, y, mut v) }
+    }
+    for m in page.marks {
+        let ink = if m.added { p.good } else { p.bad }
+        mark(mut v, x + m.x - 1.0, y + m.y + 2.0, m.w + 2.0, m.h - 4.0, ink.with_alpha(0.13), 3.0)
+        if m.added { mark(mut v, x + m.x, y + m.y + m.h * 0.87, m.w, 1.25, ink, 0.0) }
+    }
+    for i in from..end { paint_line(s, p, l, page.buf, i, x, y, mut v) }
+    for m in page.marks {
+        if !m.added { mark(mut v, x + m.x, y + m.y + m.h * 0.53, m.w, 1.1, p.bad.with_alpha(0.8), 0.0) }
+    }
+    if doc || d.options.mode == 0 {
+        for i in from..end {
+            draw_callout_icon(s, p, l, key, i, x, y, mut v)
+            if doc { draw_drawing(s, p, l, key, i, x, y, bottom, mut v) }
+        }
+    }
+}
+
+priv fn review_footer(s: State, p: Palette, d: ReviewDesk, mut v: ui.View<Msg>) {
+    let pad = v.style(ui.Style { bg: .Some(p.side), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("status", ui.Box { h: .Fixed { pt: 50.0 }, style: pad, align: .Center, gap: 5.0 }) { mut v =>
+        let alert = if d.stale { "Checkout changed · ⌘R to refresh" } else if !s.review_store.warning.is_empty() { s.review_store.warning.clone() } else if !d.list.notes.is_empty() { d.list.notes[0].clone() } else { "" }
+        let status = "Local snapshot  ·  ⌘R refresh"
+        if d.current() is .Some(f) {
+            status = if s.win_w < 850.0 { f.path.clone() } else if f.subject.is_empty() { "${f.branch}  ·  ${f.kind}" } else { "${f.subject}  ·  ${f.author}  ${f.date}" }
+            if d.row < d.book.diff.rows.len() {
+                let r = d.book.diff.rows[d.row]
+                let line = if r.b is .Some(i) { "L${i + 1}" } else if r.a is .Some(i) { "Old L${i + 1}" } else { "" }
+                let note = if !r.note.is_empty() { r.note.clone() } else { r.heading.clone() }
+                status = "$line  $note    ·    $status"
+            }
+        }
+        if d.spread is .Some(sp) && sp.folded > 0 { status = "${sp.folded} formatting changes hidden   ·   $status" }
+        let visible = d.menu.is_empty() || d.popup()
+        let paper = visible && (!d.rail || s.win_w >= 850.0)
+        if paper && !d.book.steps.is_empty() {
+            map_button(s, p, "up", "chevron.up", "Previous change · P", .Changes(.Step(false)), mut v)
+            let lo: u64 = 0
+            let hi = d.book.steps.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if d.book.steps[mid] <= d.row { lo = mid + 1 } else { hi = mid }
+            }
+            let prefix = if s.win_w >= 745.0 { "Change " } else { "" }
+            label(mut v, "changes", "${prefix}${lo} / ${d.book.steps.len()}", 12.0, ui.FACE_MEDIUM, p.text)
+            map_button(s, p, "down", "chevron.down", "Next change · N", .Changes(.Step(true)), mut v)
+        }
+        let message = if !d.info.is_empty() && !d.stale && s.review_store.warning.is_empty() { d.info.clone() } else if !alert.is_empty() { alert.clone() } else { status }
+        fitted(mut v, "detail", message, .Fill, 12.0, ui.FACE_MEDIUM, if alert.is_empty() { p.muted } else { p.warning })
+        if paper && d.spread.is_some() && !d.loading && !d.stale && d.pos < d.order.len() {
+            if s.win_w >= 745.0 { review_chip(p, "comment", "Comment", false, .Menu("comment"), mut v) }
+            else { map_button(s, p, "comment", "bubble.left", "Comment · C", .Changes(.Menu("comment")), mut v) }
+            if d.buffer.is_none() {
+                let done = d.reviewed[d.order[d.pos]]
+                let action = if done { "Undo review" } else if d.done + 1 == d.order.len() { "Finish review" } else { "Review & next  →" }
+                let st = v.style(ui.Style { bg: .Some(if done { p.active } else { p.accent }),
+                    hover_bg: .Some(if done { p.hover } else { p.accent.over_srgb(p.text, 0.1) }), radius: 7.0,
+                    pad: ui.Insets.xy(13.0, 8.0), color: .Some(if done { p.text } else { p.bg }), font: font(12.5, ui.FACE_SEMIBOLD) })
+                v.button_styled("done", action, st, .Changes(if done { .Mark } else { .Advance }))
+                v.describe_label(action)
+            }
+        } else if !visible { review_chip(p, "back", "Back   Esc", false, .Escape, mut v) }
+    }
+}
+
+priv fn review_menu(s: State, p: Palette, d: ReviewDesk, mut v: ui.View<Msg>) {
+    let width = std.num.min(680.0, s.win_w - 48.0)
+    let w = ui.Sizing.Fixed { pt: width }
+    let h = ui.Sizing.Fixed { pt: if s.win_h < 470.0 { 32.0 } else { 42.0 } }
+    let title = match d.menu {
+        "outline" => "Changed sections", "comment" => "Comment on this line", "feedback" => "All local feedback"
+        "branch" => "Base branch · merge base to HEAD", "tips" => "Compare two revisions directly", "commit" => "Review one commit"
+        "trace" => "Find when text was introduced or removed", "checkout" => "Compare with another checkout"
+        "branches" => "Branches and worktrees", "visit" | "visiting" => "Open workspace", "modes" => "View", _ => "Review options"
+    }
+    v.col("options", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.row("heading", ui.Box { w, h, align: .Center }) { mut v =>
+            fitted(mut v, "title", title, .Fill, 17.0, ui.FACE_SEMIBOLD, p.text)
+            if d.menu == "feedback" { review_chip(p, "copy", "Copy feedback", true, .Copy("feedback"), mut v) }
+        }
+        if d.editing() {
+            let placeholder = match d.menu {
+                "branches" => "Filter by branch or checkout folder", "branch" => "main", "tips" => "main..HEAD"
+                "commit" => "SHA or revision", "checkout" => "/absolute/path/to/checkout"
+                "trace" => "Exact text on a single line", _ => "What should the agent change?"
+            }
+            if d.menu == "comment" {
+                fitted(mut v, "old", "− ${d.book.original(d.row, true)}", w, 13.0, ui.FACE_REGULAR, p.muted)
+                fitted(mut v, "new", "+ ${d.book.original(d.row, false)}", w, 13.0, ui.FACE_REGULAR, p.text)
+            }
+            let st = v.style(ui.Style { bg: .Some(p.side), radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
+            v.row("input", ui.Box { w, h: .Fixed { pt: 52.0 }, style: st, align: .Center, gap: 8.0 }) { mut v =>
+                let field = v.style(ui.Style { font: font(15.0, ui.FACE_REGULAR), color: .Some(p.text), caret_ink: .Some(p.accent) })
+                v.field("text", placeholder, d.typed, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 42.0 }, style: field }) { move text => .Changes(.Field(move text)) }
+                if d.menu == "branches" {
+                    v.on_key(.Up, ui.Mods {}, .Changes(.BranchStep(false)))
+                    v.on_key(.Down, ui.Mods {}, .Changes(.BranchStep(true)))
+                }
+                v.on_key(.Enter, ui.Mods {}, .Changes(.Submit))
+                v.on_key(.Escape, ui.Mods {}, .Changes(.Escape))
+                review_chip(p, "ok", if d.menu == "comment" { "Save locally  ↵" } else if d.menu == "branches" { "Review  ↵" } else { "Apply  ↵" }, true, .Submit, mut v)
+            }
+            if d.menu == "branches" { review_switcher(s, p, d, width, mut v) }
+        } else if d.menu == "visit" || d.menu == "visiting" {
+            review_confirm(p, d, width, mut v)
+        } else if d.menu == "outline" || d.menu == "feedback" {
+            let feedback = d.menu == "feedback"
+            let n = if feedback { s.review_store.log.comments.len() } else { d.book.sections.len() }
+            if n == 0 { fitted(mut v, "empty", if feedback { "No outstanding comments" } else { "No changed sections" }, w, 14.0, ui.FACE_MEDIUM, p.muted) }
+            for k in d.menu_first..std.num.min(n, d.menu_first + s.review_capacity()) {
+                v.row_at("entry", k, ui.Box { w, h: .Fixed { pt: 55.0 }, align: .Center, gap: 9.0 }) { mut v =>
+                    if feedback {
+                        let c = s.review_store.log.comments[k]
+                        v.col("text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            fitted(mut v, "body", c.text, .Fill, 14.0, ui.FACE_MEDIUM, p.text)
+                            fitted(mut v, "ref", c.reference, .Fill, 12.0, ui.FACE_REGULAR, p.muted)
+                        }
+                        review_chip(p, "resolve", "Resolve", false, .Resolve(k), mut v)
+                    } else {
+                        let i = d.book.sections[k]
+                        let row = d.book.diff.rows[i]
+                        let name = if row.heading.is_empty() { "Opening lines" } else { row.heading.clone() }
+                        review_chip(p, "section", clip(name, 44), false, .Jump(i), mut v)
+                        v.space()
+                        label(mut v, "reason", row.note, 12.0, ui.FACE_REGULAR, p.muted)
+                    }
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => if e.kind is .Wheel { dy, .. } { .Send(.Changes(.ListScroll(dy))) } else { .Pass } }
+}

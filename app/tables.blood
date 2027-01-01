@@ -1,0 +1,549 @@
+/// Editing tables on the page: which cells the caret and the selection mean, how keys move between
+/// cells, and what typing, deleting and commands do there. What it does to the text is in `core.table`.
+///
+/// In a table the caret is always in the text of a cell; `State.seat_caret` sees to that. A selection inside one
+/// cell is text, one from cell to cell is a block of cells, and one that comes from outside takes whole rows.
+namespace app
+
+/// The cells that the selection means, where its bytes can't say so: a row may end before the cell.
+/// Good for as long as neither the text nor the selection changes.
+@derive(Eq)
+pub struct Held { pub rev: u64, pub sel: core.buffer.Sel, pub from: (u64, u64), pub to: (u64, u64) }
+
+/// The selection as cells: line and column of its start, `from`, and of the caret, `to`.
+pub struct CellSpot {
+    pub t: core.table.Table
+    pub from: (u64, u64)
+    pub to: (u64, u64)
+    /// The row of the caret ends before its cell.
+    pub gone: bool
+}
+
+pub const NOT_IN_TABLE: str = "That does not work inside a table"
+
+/// Whether it is inside one cell.
+pub fn CellSpot.inside(q: CellSpot) -> bool { q.from == q.to }
+
+pub fn CellSpot.range(q: CellSpot) -> core.table.Range {
+    core.table.Range {
+        r0: std.num.min(q.from.0, q.to.0), r1: std.num.max(q.from.0, q.to.0)
+        c0: std.num.min(q.from.1, q.to.1), c1: std.num.max(q.from.1, q.to.1)
+    }
+}
+
+// ---- Where the selection is
+
+/// The cells of the selection; `.None` if any of it is outside a table.
+pub fn Layout.cell_spot(l: Layout, b: core.buffer.Buffer, held: Option<Held>) -> Option<CellSpot> {
+    let sel = b.sel
+    let .Some(t) = l.table_at(b, sel.head.line) else { return .None }
+    if sel.anchor.line < t.top || sel.anchor.line >= t.end || l.by_hand == .Some(sel.anchor.line) { return .None }
+    if held is .Some(h) && h.rev == b.rev && h.sel == sel {
+        let gone = h.to.1 >= core.table.cells(b.line(h.to.0), t.width()).len()
+        return .Some(CellSpot { t, from: h.from, to: h.to, gone })
+    }
+    let .Some(a) = cell_under(b, t, sel.anchor) else { return .None }
+    let .Some(z) = cell_under(b, t, sel.head) else { return .None }
+    .Some(CellSpot { t, from: (sel.anchor.line, a), to: (sel.head.line, z), gone: false })
+}
+
+/// The cell whose bytes `p` is in.
+priv fn cell_under(b: core.buffer.Buffer, t: core.table.Table, p: core.buffer.Pos) -> Option<u64> {
+    if p.line == t.top + 1 { return .None }
+    let all = core.table.cells(b.line(p.line), t.width())
+    if all.is_empty() || p.col < all[0].from || p.col > all[all.len() - 1].to { return .None }
+    core.table.at(all, p.col)
+}
+
+/// Where a caret belongs that is in a table, but not in the text of a cell; `.None` if it can stay.
+pub fn Layout.seat(l: Layout, b: core.buffer.Buffer, held: Option<Held>) -> Option<core.buffer.Pos> {
+    let sel = b.sel
+    if sel.anchor != sel.head || (held is .Some(h) && h.rev == b.rev && h.sel == sel) { return .None }
+    let .Some(t) = l.table_at(b, sel.head.line) else { return .None }
+    let n = if sel.head.line == t.top + 1 { t.top } else { sel.head.line }
+    let all = core.table.cells(b.line(n), t.width())
+    let .Some(k) = core.table.at(all, sel.head.col) else { return .None }
+    let at = core.buffer.Pos { line: n, col: resting(b.line(n), all[k], sel.head.col) }
+    if at != sel.head { .Some(at) } else { .None }
+}
+
+pub fn State.seat_caret(mut s: State) {
+    let i = s.cur
+    if s.docs[i].layout.seat(s.docs[i].buf, s.docs[i].held) is .Some(p) { s.docs[i].buf.set_caret(p, false) }
+}
+
+/// The place in cell `c` nearest to `col`. Blanks after the text count while they are being typed.
+priv fn resting(line: str, c: core.table.Cell, col: u64) -> u64 {
+    if col <= c.start { return c.start }
+    if col > c.to { return c.end }
+    if splits_bar(line, c, col) { col - 1 } else { col }
+}
+
+/// Whether `col` is between a `\` and the `|` it belongs to.
+priv fn splits_bar(line: str, c: core.table.Cell, col: u64) -> bool {
+    col > c.start && col < c.to && line.byte(col) == '|' && line.byte(col - 1) == '\\'
+}
+
+/// The selection with whole rows where it takes in part of a table from outside. What is painted, copied
+/// and replaced is this.
+pub fn Layout.snapped(l: Layout, b: core.buffer.Buffer) -> core.buffer.Sel {
+    let sel = b.sel
+    if sel.anchor == sel.head { return sel }
+    let down = sel.anchor < sel.head
+    let (a, z) = if down { (sel.anchor, sel.head) } else { (sel.head, sel.anchor) }
+    if l.table_at(b, a.line) is .Some(t) { a = core.buffer.Pos { line: if a.line == t.top + 1 { t.top } else { a.line }, col: 0 } }
+    // At the start of a line, nothing of it is selected.
+    if z.col > 0 && l.table_at(b, z.line) is .Some(t) {
+        // The heading takes the line below it along.
+        let n = if z.line == t.top { t.top + 1 } else { z.line }
+        z = core.buffer.Pos { line: n, col: b.line(n).len() }
+    }
+    if down { core.buffer.Sel { anchor: a, head: z } } else { core.buffer.Sel { anchor: z, head: a } }
+}
+
+pub fn State.cell_spot(s: State) -> Option<CellSpot> {
+    if !s.has_doc() { return .None }
+    s.docs[s.cur].layout.cell_spot(s.docs[s.cur].buf, s.docs[s.cur].held)
+}
+
+/// Selects what `snapped` says.
+pub fn State.snap(mut s: State) {
+    let i = s.cur
+    if s.cell_spot() is .Some(_) { return }
+    let to = s.docs[i].layout.snapped(s.docs[i].buf)
+    if to == s.docs[i].buf.sel { return }
+    s.docs[i].buf.set_caret(to.anchor, false)
+    s.docs[i].buf.set_caret(to.head, true)
+}
+
+/// Which cell shows its Markdown.
+pub fn Layout.live_cell(l: Layout, b: core.buffer.Buffer, held: Option<Held>) -> Option<Live> {
+    let .Some(q) = l.cell_spot(b, held) else { return .None }
+    if !q.inside() || q.gone { return .None }
+    .Some(Live { line: q.to.0, cell: q.to.1, to: std.num.max(b.sel.head.col, b.sel.anchor.col) })
+}
+
+/// Text that was typed as such stays so until the caret goes to another line.
+pub fn Layout.leave_by_hand(mut l: Layout, b: core.buffer.Buffer) {
+    if l.by_hand is .Some(n) && (n != b.sel.head.line || b.sel.anchor.line != n) { l.write_by_hand(.None) }
+}
+
+// ---- Moving
+
+/// How many cells row `n` shows.
+pub fn State.row_width(s: State, t: core.table.Table, n: u64) -> u64 {
+    std.num.max(t.width(), core.table.cells(s.docs[s.cur].buf.line(n), t.width()).len())
+}
+
+/// Where the text of a cell starts or ends; the end of the line if it has no such cell.
+priv fn State.cell_edge(s: State, t: core.table.Table, at: (u64, u64), end: bool) -> core.buffer.Pos {
+    let line = s.docs[s.cur].buf.line(at.0)
+    let all = core.table.cells(line, t.width())
+    core.buffer.Pos { line: at.0, col: if at.1 >= all.len() { line.len() } else if end { all[at.1].end } else { all[at.1].start } }
+}
+
+/// Puts the caret in a cell, at the start or the end of its text.
+pub fn State.go_to_cell(mut s: State, t: core.table.Table, at: (u64, u64), end: bool) {
+    let i = s.cur
+    let p = s.cell_edge(t, at, end)
+    s.docs[i].buf.set_caret(p, false)
+    s.docs[i].held = .Some(Held { rev: s.docs[i].buf.rev, sel: s.docs[i].buf.sel, from: at, to: at })
+}
+
+/// Selects from one cell to another, with the caret in the second. One cell alone has its text selected.
+pub fn State.select_cells(mut s: State, t: core.table.Table, from: (u64, u64), to: (u64, u64)) {
+    let i = s.cur
+    let a = s.cell_edge(t, from, false)
+    let z = s.cell_edge(t, to, true)
+    s.docs[i].buf.set_caret(a, false)
+    s.docs[i].buf.set_caret(z, true)
+    s.docs[i].held = .Some(Held { rev: s.docs[i].buf.rev, sel: s.docs[i].buf.sel, from, to })
+}
+
+/// Puts the caret at `near`, which was found at `x` from the text column, or selects up to there.
+pub fn State.point_to(mut s: State, near: core.buffer.Pos, x: f32, extend: bool) {
+    let i = s.cur
+    let was = s.cell_spot()
+    let p = s.docs[i].layout.rested(s.docs[i].buf, near)
+    let .Some(t) = s.docs[i].layout.table_at(s.docs[i].buf, p.line) else { s.docs[i].buf.set_caret(p, extend); return }
+    let n = if p.line == t.top + 1 { t.top } else { p.line }
+    let to = (n, s.docs[i].layout.column_at(n, x) ?? 0)
+    let at = if n == p.line { p } else { s.cell_edge(t, to, true) }
+    s.docs[i].buf.set_caret(at, extend)
+    let from = to
+    if extend {
+        let .Some(w) = was else { return }
+        if w.t.top != t.top { return }
+        from = w.from
+    }
+    s.docs[i].held = .Some(Held { rev: s.docs[i].buf.rev, sel: s.docs[i].buf.sel, from, to })
+}
+
+/// Selects the text of the cell at `p`. False if it is in none.
+pub fn State.select_cell_at(mut s: State, p: core.buffer.Pos, x: f32) -> bool {
+    s.point_to(p, x, false)
+    let .Some(q) = s.cell_spot() else { return false }
+    s.select_cells(q.t, q.to, q.to)
+    true
+}
+
+/// Keeps a selected word inside its cell.
+pub fn State.select_word_at(mut s: State, p: core.buffer.Pos, x: f32) {
+    let i = s.cur
+    s.point_to(p, x, false)
+    let q = s.cell_spot()
+    if q is .Some(w) && w.gone { return }
+    if !s.markdown { return s.select_seen_word() }
+    let here = s.docs[i].buf.sel.head
+    s.docs[i].buf.select_word(here)
+    let .Some(w) = q else { return }
+    let lo = s.cell_edge(w.t, w.to, false)
+    let hi = s.cell_edge(w.t, w.to, true)
+    let sel = s.docs[i].buf.sel
+    let a = std.num.clamp(sel.anchor.col, lo.col, hi.col)
+    let z = std.num.clamp(sel.head.col, lo.col, hi.col)
+    if sel.anchor.line != lo.line || sel.head.line != lo.line { a = lo.col; z = hi.col }
+    s.docs[i].buf.set_caret(core.buffer.Pos { line: lo.line, col: a }, false)
+    s.docs[i].buf.set_caret(core.buffer.Pos { line: lo.line, col: z }, true)
+}
+
+/// Leaves the table by its end or its start.
+priv fn State.step_out(mut s: State, t: core.table.Table, down: bool, extend: bool) {
+    let i = s.cur
+    let last = t.end - 1
+    if if down { t.end >= s.docs[i].buf.line_count() } else { t.top <= s.docs[i].layout.first_line() } { return }
+    let edge = if down { core.buffer.Pos { line: last, col: s.docs[i].buf.line(last).len() } } else { core.buffer.Pos { line: t.top, col: 0 } }
+    s.docs[i].buf.set_caret(edge, extend)
+    s.move_caret(if down { .Right } else { .Left }, extend)
+}
+
+/// The row below or above, past the `|---|` line; `.None` at the end of the table.
+priv fn row_beyond(t: core.table.Table, n: u64, down: bool) -> Option<u64> {
+    if !down && n <= t.top { return .None }
+    let to = if down { n + 1 } else { n - 1 }
+    if to == t.top + 1 { to = if down { to + 1 } else { t.top } }
+    if to >= t.end { .None } else { .Some(to) }
+}
+
+/// The arrow keys, ⌘ and ⌥ with them, Home and End.
+priv fn State.go_in_table(mut s: State, q: CellSpot, m: core.buffer.Move, extend: bool) needs { ui.WindowHost } {
+    let i = s.cur
+    if m is .Up | .Down { return s.step_row(q, m is .Down, extend) }
+    s.goal_x = .None
+    let (n, c) = q.to
+    let ahead = m is .Right | .WordRight | .LineEnd
+    if !q.inside() {
+        if !extend { s.go_to_cell(q.t, q.to, ahead) }
+        else if m is .LineStart { s.select_cells(q.t, q.from, (n, 0)) }
+        else if m is .LineEnd { s.select_cells(q.t, q.from, (n, s.row_width(q.t, n) - 1)) }
+        else if if ahead { c + 1 < s.row_width(q.t, n) } else { c > 0 } { s.select_cells(q.t, q.from, (n, if ahead { c + 1 } else { c - 1 })) }
+        return s.reveal(false)
+    }
+    let sel = s.docs[i].buf.sel
+    let lo = s.cell_edge(q.t, q.to, false).col
+    // Blanks that were typed after the text.
+    let hi = std.num.max(s.cell_edge(q.t, q.to, true).col, sel.head.col)
+    if !extend && sel.anchor != sel.head && (m is .Left | .Right) {
+        s.docs[i].buf.move_to(m, false)
+        return s.reveal(false)
+    }
+    if !s.markdown && !q.gone {
+        let f = s.face(sel.head)
+        if step_in(f, f.index(sel.head.col), m) is .Some(k) {
+            s.docs[i].buf.set_caret(core.buffer.Pos { line: n, col: f.stops[k].rest }, extend)
+            return s.reveal(false)
+        }
+        if m is .LineStart | .LineEnd { s.docs[i].buf.set_caret(sel.head, extend); return s.reveal(false) }
+    }
+    let at_edge = !s.markdown || q.gone || (if ahead { sel.head.col >= s.cell_edge(q.t, q.to, true).col } else { sel.head.col <= lo })
+    if !at_edge || (m is .LineStart | .LineEnd) {
+        if q.gone { return }
+        s.docs[i].buf.move_to(m, extend)
+        let p = s.docs[i].buf.sel.head
+        let col = if p.line != n { if ahead { hi } else { lo } } else { std.num.clamp(p.col, lo, if ahead { s.cell_edge(q.t, q.to, true).col } else { hi }) }
+        let all = core.table.cells(s.docs[i].buf.line(n), q.t.width())
+        if splits_bar(s.docs[i].buf.line(n), all[c], col) { col = if ahead { col + 1 } else { col - 1 } }
+        if p != (core.buffer.Pos { line: n, col }) { s.docs[i].buf.set_caret(core.buffer.Pos { line: n, col }, extend) }
+        return s.reveal(false)
+    }
+    if extend {
+        if if ahead { c + 1 < s.row_width(q.t, n) } else { c > 0 } { s.select_cells(q.t, q.from, (n, if ahead { c + 1 } else { c - 1 })) }
+    } else {
+        s.step_cell(q, ahead, !ahead)
+    }
+    s.reveal(false)
+}
+
+/// To the next or previous cell, row after row, and out of the table at its ends.
+priv fn State.step_cell(mut s: State, q: CellSpot, ahead: bool, end: bool) {
+    let (n, c) = q.to
+    if ahead && c + 1 < s.row_width(q.t, n) { return s.go_to_cell(q.t, (n, c + 1), end) }
+    if !ahead && c > 0 { return s.go_to_cell(q.t, (n, c - 1), end) }
+    if row_beyond(q.t, n, ahead) is .Some(r) { return s.go_to_cell(q.t, (r, if ahead { 0 } else { s.row_width(q.t, r) - 1 }), end) }
+    s.step_out(q.t, ahead, false)
+}
+
+/// Up and down: through the lines of a cell that wraps, then to the cell in the next row.
+priv fn State.step_row(mut s: State, q: CellSpot, down: bool, extend: bool) needs { ui.WindowHost } {
+    let i = s.cur
+    let (n, c) = q.to
+    let lay = std.mem.replace(mut s.docs[i].layout, Layout {})
+    lay.ensure(s.docs[i].buf, mut s.ruler, n)
+    let at = lay.cell_caret(s.docs[i].buf.line(n), n, c, s.docs[i].buf.sel.head.col, mut s.ruler)
+    let x = s.goal_x ?? at.x
+    let to: Option<core.buffer.Pos> = .None
+    let cell: Option<u64> = .None
+    if q.inside() && lay.row_beside(n, c, at.y, down) is .Some(y) {
+        to = .Some(core.buffer.Pos { line: n, col: lay.cell_hit(s.docs[i].buf.line(n), n, c, x, y + 1.0, mut s.ruler) })
+    } else if row_beyond(q.t, n, down) is .Some(r) {
+        cell = .Some(r)
+        lay.ensure(s.docs[i].buf, mut s.ruler, r)
+        if !extend && c < core.table.cells(s.docs[i].buf.line(r), q.t.width()).len() {
+            to = .Some(core.buffer.Pos { line: r, col: lay.cell_hit(s.docs[i].buf.line(r), r, c, x, if down { 0.0 } else { std.f32.MAX }, mut s.ruler) })
+        }
+    } else if !extend {
+        let edge = if down { q.t.end - 1 } else { q.t.top }
+        if lay.next_row(s.docs[i].buf, mut s.ruler, edge, if down { std.f32.MAX } else { -1.0 }, down) is .Some((r, k)) {
+            to = .Some(core.buffer.Pos { line: r, col: lay.hit(s.docs[i].buf.line(r), r, x - lay.lines[r].inset, lay.lines[r].rows[k].y + 1.0, mut s.ruler) })
+        }
+    }
+    s.docs[i].layout = move lay
+    if to is .Some(p) { s.docs[i].buf.set_caret(s.docs[i].layout.rested(s.docs[i].buf, p), extend) }
+    else if cell is .Some(r) { if extend { s.select_cells(q.t, q.from, (r, c)) } else { s.go_to_cell(q.t, (r, c), true) } }
+    else if extend { s.step_out(q.t, down, true) }
+    s.reveal(false)
+    s.goal_x = .Some(x)
+}
+
+// ---- Changing
+
+/// Puts `text` in place of the selection. In a table it stays in its cell, whatever it is, and the other
+/// cells stay as they are.
+pub fn State.put_in(mut s: State, text: str) -> Option<core.buffer.Change> {
+    let i = s.cur
+    let .Some(q) = s.cell_spot() else {
+        s.snap()
+        return if s.markdown || s.by_hand() { s.docs[i].buf.insert(text) } else { s.put_rich(text, .Typing) }
+    }
+    let width = q.t.width()
+    if !q.inside() {
+        let g = q.range()
+        let .Some(p) = core.table.plan(s.docs[i].buf, q.t, g, .Clear) else { return .None }
+        if text.is_empty() { return s.docs[i].buf.set_lines(q.t.top, q.t.end - q.t.top, p.lines.clone(), p.sel) }
+        let lines = p.lines.clone()
+        let k = g.r0 - q.t.top
+        let (line, col) = put_cell(lines[k], width, g.c0, text)
+        lines[k] = move line
+        return s.docs[i].buf.set_lines(q.t.top, q.t.end - q.t.top, move lines, caret_in(g.r0, col))
+    }
+    let n = q.to.0
+    let was: str = s.docs[i].buf.line(n).to_owned()
+    if q.gone {
+        if text.is_empty() { return .None }
+        let (line, col) = put_cell(was, width, q.to.1, text)
+        return s.docs[i].buf.set_lines(n, 1, [move line], caret_in(n, col))
+    }
+    if !s.markdown { return s.put_rich(text, .Typing) }
+    let sel = s.docs[i].buf.sel
+    let lo = std.num.min(sel.anchor.col, sel.head.col)
+    let hi = std.num.max(sel.anchor.col, sel.head.col)
+    let (now, col) = core.table.put(was, width, lo, hi, text)
+    // As in other text, so that a word typed is one step to undo.
+    if now == "${was[..lo]}$text${was[hi..]}" { return s.docs[i].buf.insert(text) }
+    s.docs[i].buf.set_lines(n, 1, [move now], caret_in(n, col))
+}
+
+priv fn caret_in(line: u64, col: u64) -> core.buffer.Sel {
+    let p = core.buffer.Pos { line, col }
+    core.buffer.Sel { anchor: p, head: p }
+}
+
+/// `line` with `text` at the end of cell `c`, which it may not have yet, and where that ends.
+priv fn put_cell(line: str, width: u64, c: u64, text: str) -> (str, u64) {
+    let all = core.table.cells(line, width)
+    if c < all.len() { return core.table.put(line, width, all[c].end, all[c].end, text) }
+    let (longer, col) = core.table.reach(line, width, c)
+    core.table.put(longer, width, col, col, text)
+}
+
+/// Deletes inside a cell; its edges are the end of it.
+priv fn State.erase_in_table(mut s: State, q: CellSpot, m: core.buffer.Move) needs { ui.WindowHost } {
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    if !q.inside() || sel.anchor != sel.head { return s.edited(s.put_in("")) }
+    if q.gone { return }
+    let n = q.to.0
+    let was: str = s.docs[i].buf.line(n).to_owned()
+    let all = core.table.cells(was, q.t.width())
+    let c = all[q.to.1]
+    let ahead = m is .Right | .WordRight | .LineEnd
+    if !s.markdown {
+        // Its edges are the end of it, as for the rest.
+        let f = s.face(sel.head)
+        if step_in(f, f.index(sel.head.col), m) is .Some(_) { s.erase_rich(m) }
+        return
+    }
+    s.docs[i].buf.move_to(m, false)
+    let p = s.docs[i].buf.sel.head
+    s.docs[i].buf.set_caret(sel.head, false)
+    let to = if p.line != n { if ahead { c.end } else { c.start } } else { std.num.clamp(p.col, c.start, std.num.max(c.end, sel.head.col)) }
+    if splits_bar(was, c, to) { to = if ahead { to + 1 } else { to - 1 } }
+    let lo = std.num.min(to, sel.head.col)
+    let hi = std.num.max(to, sel.head.col)
+    if lo == hi { return }
+    let (now, col) = core.table.put(was, q.t.width(), lo, hi, "")
+    let same = now == "${was[..lo]}${was[hi..]}"
+    s.edited(if same && p == (core.buffer.Pos { line: n, col: to }) { s.docs[i].buf.delete(m) }
+        else { s.docs[i].buf.set_lines(n, 1, [move now], caret_in(n, col)) })
+}
+
+/// A delete at the edge of the line beside a table. It never joins that line to a row: an empty line goes,
+/// from any other the caret goes to the table. False if there is no table there.
+priv fn State.erase_beside_table(mut s: State, m: core.buffer.Move) -> bool needs { ui.WindowHost } {
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    if sel.anchor != sel.head { return false }
+    let n = sel.head.line
+    let len = s.docs[i].buf.line(n).len()
+    let ahead = m is .Right | .WordRight | .LineEnd
+    if if ahead { sel.head.col < len || n + 1 >= s.docs[i].buf.line_count() } else { sel.head.col > 0 || n == 0 } { return false }
+    let beside = if ahead { n + 1 } else { n - 1 }
+    let .Some(t) = s.docs[i].layout.table_at(s.docs[i].buf, beside) else { return false }
+    let row = if beside == t.top + 1 { t.top } else { beside }
+    let p = s.cell_edge(t, (row, if ahead { 0 } else { s.row_width(t, row) - 1 }), !ahead)
+    if len > 0 {
+        if !ahead { s.docs[i].buf.set_caret(p, false); s.reveal(false) }
+        return true
+    }
+    if ahead { p.line -= 1 }
+    s.edited(s.docs[i].buf.set_lines(n, 1, [], caret_in(p.line, p.col)))
+    true
+}
+
+/// Goes to the cell below, or to the line after the table, which is made if the note ends there.
+priv fn State.enter_in_table(mut s: State, q: CellSpot) needs { ui.WindowHost } {
+    let i = s.cur
+    if row_beyond(q.t, q.to.0, true) is .Some(r) { s.go_to_cell(q.t, (r, q.to.1), true); return s.reveal(false) }
+    if q.t.end < s.docs[i].buf.line_count() { s.step_out(q.t, true, false); return s.reveal(false) }
+    let last = q.t.end - 1
+    s.edited(s.docs[i].buf.set_lines(last, 1, [s.docs[i].buf.line(last).to_owned(), ""], caret_in(q.t.end, 0)))
+}
+
+priv fn State.tab_in_table(mut s: State, q: CellSpot, back: bool) needs { ui.WindowHost } {
+    let last = q.to.1 + 1 >= s.row_width(q.t, q.to.0)
+    if !back && last && row_beyond(q.t, q.to.0, true) is .None {
+        return s.change_table(q.t, core.table.Range { r0: q.to.0, r1: q.to.0, c0: 0, c1: 0 }, .RowBelow)
+    }
+    if !(back && q.to == (q.t.top, 0)) { s.step_cell(q, !back, true) }
+    s.goal_x = .None
+    s.reveal(false)
+}
+
+/// Does `op` to the cells `g` of table `t`, as one step to undo.
+pub fn State.change_table(mut s: State, t: core.table.Table, g: core.table.Range, op: core.table.Op) needs { ui.WindowHost } {
+    if s.vault.read_only { return s.say(READ_ONLY, true) }
+    if s.fold_stops(t.top, t.end - 1, false) { return }
+    let i = s.cur
+    let .Some(p) = core.table.plan(s.docs[i].buf, t, g, op) else { return s.say(why_not(t, g, op), false) }
+    let shown = if op is .RowUp | .RowDown { s.shown_now() } else { Option<Shown>.None }
+    let done = s.docs[i].buf.set_lines(t.top, t.end - t.top, p.lines.clone(), p.sel)
+    if done is .None && op is .Sort { .. } { s.say("The rows are already in that order", false) }
+    if op is .RowUp | .RowDown { return s.edited_places(move shown, done, g.r0, g.r1, op is .RowDown) }
+    s.edited(done)
+}
+
+/// Why `op` can't be done.
+priv fn why_not(t: core.table.Table, g: core.table.Range, op: core.table.Op) -> str {
+    match op {
+        .RowAbove | .RowTwice | .RowDelete => "The heading stays the first row of its table"
+        .RowUp | .RowDown => if g.r0 < t.top + 2 { "The heading stays the first row of its table" } else { "The row is already at the end" }
+        .ColumnLeft | .ColumnRight => "The column is already at the end"
+        .ColumnDelete => "A table needs a column. Delete the table instead."
+        .Sort { .. } => "There are no rows to sort"
+        _ => "This column has no heading"
+    }
+}
+
+/// What keys do in a table. False if they do what they do elsewhere.
+pub fn State.table_msg(mut s: State, m: Msg) -> bool needs { ui.WindowHost } {
+    s.seat_caret()
+    // The keys are for the list then.
+    if s.complete is .Some(_) && (m is .Enter | .TabKey(_) || m is .Go { to, .. } && (to is .Up | .Down)) { return false }
+    let .Some(q) = s.cell_spot() else {
+        if m is .Erase(to) && s.erase_beside_table(to) { return true }
+        if m is .Insert(_) | .Enter | .Erase(_) | .Cut | .Copy { s.snap() }
+        return false
+    }
+    match m {
+        .Insert(t) => { s.composing = ""; s.edited(s.put_in(t)); s.suggest(t) }
+        .Enter => s.enter_in_table(q)
+        .TabKey(back) => s.tab_in_table(q, back)
+        .Erase(to) => { s.erase_in_table(q, to); s.suggest("") }
+        .Go { to, extend } => {
+            if to is .DocStart | .DocEnd { return false }
+            s.complete = .None
+            s.go_in_table(q, to, extend)
+        }
+        .Copy => { let _ = s.keep_text(s.cells_out(q), false) }
+        .Cut => { let t = s.cells_out(q); if s.keep_text(t, true) { s.edited(s.put_in("")) } }
+        _ => return false
+    }
+    true
+}
+
+/// What Copy takes: the text of one cell as it reads, or several cells as a table.
+priv fn State.cells_out(s: State, q: CellSpot) -> str {
+    let i = s.cur
+    if q.inside() { s.copied().replace("\\|", "|") } else { "${core.table.copy(s.docs[i].buf, q.t, q.range())}\n" }
+}
+
+/// What commands do in a table. False if they do what they do elsewhere.
+pub fn State.table_cmd(mut s: State, c: Cmd) -> bool needs { ui.WindowHost } {
+    s.seat_caret()
+    let .Some(q) = s.cell_spot() else { return false }
+    let g = q.range()
+    match c {
+        .Bold => return s.wrap_cells(q, "**")
+        .Italic => return s.wrap_cells(q, "*")
+        .Strike => return s.wrap_cells(q, "~~")
+        .Highlight => return s.wrap_cells(q, "==")
+        .InlineCode => return s.wrap_cells(q, "`")
+        .InsertLink => {
+            if q.inside() && !q.gone { return false }
+            s.say(if q.gone { "Type something in this cell first" } else { "Select words in one cell to link them" }, false)
+        }
+        .LineUp => s.change_table(q.t, g, .RowUp)
+        .LineDown => s.change_table(q.t, g, .RowDown)
+        .DuplicateLine => s.change_table(q.t, g, .RowTwice)
+        .DeleteLine => s.change_table(q.t, g, .RowDelete)
+        .SelectLine => { s.select_cells(q.t, (q.to.0, 0), (q.to.0, s.row_width(q.t, q.to.0) - 1)); s.reveal(false) }
+        .Table(op) => s.change_table(q.t, g, op)
+        .Heading(_) | .ToggleTask | .ToggleBullet | .ToggleOrdered | .ToggleQuote | .CodeBlock | .Indent | .Outdent | .InsertTemplate => {
+            s.say(if s.vault.read_only { READ_ONLY } else { NOT_IN_TABLE }, s.vault.read_only)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Whether a command for tables would do something where the caret is.
+pub fn State.can_change_table(s: State, op: core.table.Op) -> bool { s.cell_spot() is .Some(q) && core.table.can(q.t, q.range(), op) }
+
+/// Bold and the like on each cell of several. Inside one cell they work as elsewhere, and this is false.
+priv fn State.wrap_cells(mut s: State, q: CellSpot, mark: str) -> bool needs { ui.WindowHost } {
+    let i = s.cur
+    if q.inside() {
+        if !q.gone { return false }
+        if !s.markdown { s.say("Type something in this cell first", false); return true }
+        let c = s.put_in("$mark$mark")
+        if c is .Some(_) {
+            let p = s.docs[i].buf.sel.head
+            s.docs[i].buf.set_caret(core.buffer.Pos { line: p.line, col: p.col - mark.len() }, false)
+        }
+        s.edited(c)
+        return true
+    }
+    let p = core.table.wrap(s.docs[i].buf, q.t, q.range(), mark)
+    s.edited(s.docs[i].buf.set_lines(q.t.top, q.t.end - q.t.top, p.lines.clone(), p.sel))
+    true
+}

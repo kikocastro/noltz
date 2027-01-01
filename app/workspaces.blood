@@ -1,0 +1,585 @@
+/// Workspaces: a folder of notes and how it was left. Two can share a folder.
+///
+/// `State.spaces.list` has them all, the one in use first and then by when they were last used. What the first
+/// one holds is only current after `State.keep_space`. Going to another saves every note, or stays if that
+/// fails, and starts from a new `State`, so that nothing about the old folder is left: no undo of a rename, no
+/// images on their way, no drop, no menu.
+///
+/// They are kept in the file `workspaces`, outside the vaults. `session`, the file from before there were
+/// workspaces, is read if that one is not there, and never written.
+namespace app
+
+pub struct Workspace { pub name: str, pub was: Session }
+
+pub struct Spaces {
+    pub list: Vec<Workspace> = []
+    /// Names of commands, the last used first. The same in all workspaces.
+    pub recent: Vec<str> = []
+    /// What the panels for a list or a name are about to do.
+    pub task: Cmd = .SwitchSpace
+    /// The workspace that the palette is about, if it was picked in the list.
+    pub on: Option<str> = .None
+    /// The one to go to first, whose folder is gone. The next tick says so.
+    pub missing: Option<str> = .None
+    /// Goes up with every change that must be in the file at once.
+    pub changes: u64 = 0
+}
+
+/// The rows of the panels: go to a workspace, or do `task` to it; pick one for a command; start one with the
+/// name that was typed; and what the panels for a name, for deleting and for a missing folder go ahead with.
+@derive(Copy)
+pub enum SpaceRow { Go(u64), Act(u64), Which(Cmd), Called, Here, Elsewhere, Name, Drop, Find }
+
+// ---- The file
+
+/// What goes into the file. The commands stand before the first workspace.
+pub fn Spaces.encode(a: Spaces) -> str {
+    let out = ""
+    for name in a.recent { out.push("recent $name\n") }
+    for w in a.list { out.push("workspace ${w.name}\n${w.was.encode()}") }
+    out
+}
+
+/// Reads that, or a session from before there were workspaces, which becomes the only one.
+pub fn Spaces.decode(text: str) -> Spaces {
+    let a = Spaces {}
+    let name = ""
+    let part = ""
+    for line in text.lines() {
+        if line.starts_with("workspace ") {
+            a.take_part(name, part)
+            name = line["workspace ".len()..].clone()
+            part = ""
+        } else { part.push("$line\n") }
+    }
+    a.take_part(name, part)
+    a
+}
+
+priv fn Spaces.take_part(mut a: Spaces, name: str, part: str) {
+    let was = Session.decode(part)
+    if a.recent.is_empty() { a.recent = was.recent.clone() }
+    was.recent = []
+    // Without a folder but with a name it can still be found again.
+    if was.root.is_empty() && name.trim().is_empty() { return }
+    let called = a.free_name(if name.trim().is_empty() { vault_name(was.root) } else { name.clone() })
+    a.list.push(Workspace { name: called, was: move was })
+}
+
+/// Reads the workspaces kept in `dir`. A file that makes no sense is set aside as `workspaces.damaged`.
+pub fn Spaces.load_from(dir: str) -> Spaces needs { std.sys.Fs } {
+    let at = "$dir/workspaces"
+    if (try std.sys.Fs.read(at)) is .Ok(bytes) {
+        let text = std.text.from_utf8_lossy(bytes)
+        let a = Spaces.decode(text)
+        // Every name but the damaged one is still good.
+        if a.list.is_empty() || text.contains("\u{FFFD}") { let _ = (try write_private("$dir/workspaces.damaged", bytes)).ok() }
+        if !a.list.is_empty() { return a }
+    }
+    if (try std.sys.Fs.read("$dir/session")) is .Ok(bytes) { return Spaces.decode(std.text.from_utf8_lossy(bytes)) }
+    Spaces {}
+}
+
+pub fn Spaces.store_in(a: Spaces, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir(dir)?
+    write_private("$dir/workspaces", a.encode())?
+}
+
+pub fn spaces_dir() -> Option<str> needs { std.sys.Env } {
+    // An override names a dedicated app support folder for a separate preview.
+    if std.sys.Env.var("NOLTZ_DATA_DIR") is .Some(dir) {
+        if !dir.starts_with("/") || dir == "/" || dir.contains("/../") || dir.ends_with("/..") || dir.ends_with("/.") { return .None }
+        return .Some(dir.clone())
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    .Some("$home/Library/Application Support/Noltz")
+}
+
+pub fn Spaces.load() -> Spaces needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = spaces_dir() else { return Spaces {} }
+    Spaces.load_from(dir)
+}
+
+pub fn State.store_spaces(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    s.keep_space()
+    let .Some(dir) = spaces_dir() else { return }
+    if (try s.spaces.store_in(dir)).err() is .Some(e) { s.say("Could not remember the workspaces: ${e.kind.message()}", true) }
+}
+
+// ---- Names and folders
+
+pub fn Spaces.at(a: Spaces, name: str) -> Option<u64> {
+    for k in 0..a.list.len() { if std.text.eq_ignore_ascii_case(a.list[k].name, name) { return .Some(k) } }
+    .None
+}
+
+/// `want`, with a number if another workspace is called that.
+pub fn Spaces.free_name(a: Spaces, want: str) -> str {
+    let base = tidy_name(want)
+    if base.is_empty() { base = "Notes" }
+    let name = base.clone()
+    let n: u64 = 2
+    while a.at(name) is .Some(_) { name = "$base $n"; n += 1 }
+    name
+}
+
+priv fn tidy_name(text: str) -> str { std.text.join(std.text.split_whitespace(text), " ") }
+
+priv fn open_folder(root: str) -> Option<core.vault.Vault> needs { std.sys.Fs } {
+    if root.is_empty() { return .None }
+    (try core.vault.Vault.open(root)).ok()
+}
+
+/// Whether `a` is the folder `b`, however both are spelled.
+priv fn same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a.is_empty() || b.is_empty() { return false }
+    if a == b { return true }
+    let (c, d) = (std.sys.Fs.resolve(a) ?? a, std.sys.Fs.resolve(b) ?? b)
+    if c == d { return true }
+    // Letters in another case are the same folder on most disks.
+    let (x, y) = ((try std.sys.Fs.stat(c)).ok(), (try std.sys.Fs.stat(d)).ok())
+    x is .Some(p) && y is .Some(q) && p.inode == q.inode && p.inode_hi == q.inode_hi && p.dev == q.dev
+}
+
+/// Whether a workspace has read-only mode on for the folder of `v`, or for one around it.
+priv fn Spaces.locks(a: Spaces, v: core.vault.Vault) -> bool needs { std.sys.Fs } {
+    let dir = v.folder()
+    for w in a.list {
+        if !w.was.read_only || w.was.root.is_empty() { continue }
+        let root = std.sys.Fs.resolve(w.was.root) ?? w.was.root
+        if same_folder(root, dir) || dir.starts_with("${std.text.strip_suffix(root, "/") ?? root}/") { return true }
+    }
+    false
+}
+
+/// The end of a path, for the side of a row.
+priv fn short_path(root: str) -> str {
+    let above = std.path.parent(root) ?? ""
+    let name = vault_name(root)
+    if vault_name(above).is_empty() { name } else { "${vault_name(above)}/$name" }
+}
+
+priv fn Spaces.to_front(mut a: Spaces, k: u64) { a.bring(k, 0) }
+
+/// Moves the one at `from` up to `to`; those in between go down.
+priv fn Spaces.bring(mut a: Spaces, from: u64, to: u64) {
+    let i = from
+    while i > to { a.list.swap(i - 1, i); i -= 1 }
+}
+
+// ---- Launch
+
+/// Opens the first workspace whose folder is there, and brings it to the front.
+pub fn Spaces.open_first(mut a: Spaces) -> Option<core.vault.Vault> needs { std.sys.Fs } {
+    for k in 0..a.list.len() {
+        let .Some(v) = open_folder(a.list[k].was.root) else { continue }
+        if k > 0 { a.missing = .Some(a.list[0].name.clone()); a.to_front(k) }
+        return .Some(move v)
+    }
+    .None
+}
+
+/// Opens `root` in the workspace that was last used with it, or in a new one with the settings of the first.
+pub fn Spaces.open_at(mut a: Spaces, root: str) -> Option<core.vault.Vault> needs { std.sys.Fs } {
+    let full = std.sys.Fs.resolve(root) ?? root
+    let .Some(v) = open_folder(full) else { return .None }
+    for k in 0..a.list.len() { if same_folder(a.list[k].was.root, full) { a.to_front(k); return .Some(move v) } }
+    let was = if a.list.is_empty() { Session {} } else { a.list[0].was.clone() }
+    a.add(0, a.free_name(vault_name(full)), was.afresh(full))
+    .Some(move v)
+}
+
+/// The folder of the first workspace is at `root` now. If none of its notes are there, that is another folder,
+/// and gets a workspace of its own.
+pub fn Spaces.open_found(mut a: Spaces, root: str) -> Option<core.vault.Vault> needs { std.sys.Fs } {
+    if a.list.is_empty() { return a.open_at(root) }
+    let .Some(v) = open_folder(root) else { return .None }
+    if !a.list[0].was.fits(v) { return a.open_at(root) }
+    a.list[0].was.root = root.clone()
+    a.changes += 1
+    .Some(move v)
+}
+
+/// The state to start with: the first of `spaces`, whose folder is `v`.
+pub fn State.start(move v: core.vault.Vault, move spaces: Spaces, read_only: bool) -> State needs { ui.WindowHost, std.sys.Fs } {
+    let was = spaces.list[0].was.clone()
+    v.read_only = read_only || was.read_only || spaces.locks(v)
+    let s = State.new(move v)
+    for name in spaces.recent { if command_named(name) is .Some(c) { s.recent.push(c) } }
+    s.spaces = move spaces
+    s.put_on(was)
+    s.restore(was)
+    s
+}
+
+/// Says that the folder of the workspace to start with is gone, once there is a window.
+pub fn State.ask_for_folder(mut s: State) {
+    let .Some(name) = std.mem.replace(mut s.spaces.missing, .None) else { return }
+    s.subject = move name
+    s.panel = .None
+    s.show_panel(.FindSpace)
+}
+
+// ---- How it was left
+
+/// The same settings for another folder, with no tabs.
+priv fn Session.afresh(was: Session, root: str) -> Session {
+    Session { capture_route: .None, capture_meta: [], root: root.clone(), handoffs: [], tabs: [], cur: 0, folds: [], unfolded: [], recent: [], places: Places {}, back: [], forward: [], top: "", saved_queries: [], research: Research {}, excluded: [], ..was.clone() }
+}
+
+/// Whether `v` can be the folder of `was`: it has one of the notes that were open, if any were.
+priv fn Session.fits(was: Session, v: core.vault.Vault) -> bool {
+    for t in was.tabs { if v.find(t.path) is .Some(_) { return true } }
+    was.tabs.is_empty()
+}
+
+/// Brings the first workspace of the list up to date.
+pub fn State.keep_space(mut s: State) {
+    let was = s.session()
+    s.spaces.recent = std.mem.take(mut was.recent)
+    s.spaces.list[0].was = move was
+}
+
+/// Everything of `was` but its folder and tabs.
+pub fn State.put_on(mut s: State, was: Session) {
+    s.capture_route = was.capture_route.clone()
+    s.capture_meta = was.capture_meta.clone()
+    s.discovery = Discovery { saved: was.saved_queries.clone(), last: was.research.clone(), excluded: was.excluded.clone() }
+    s.drafts.handoffs = was.handoffs.clone()
+    s.look = was.look
+    s.zoom = was.zoom
+    s.page_width = was.width
+    s.font = was.font
+    s.show_props = was.props
+    s.follow = was.follow
+    s.markdown = was.markdown
+    s.aside = was.aside
+    s.aside_tab = was.aside_tab
+    s.sidebar = was.sidebar
+    s.sticky_headings = was.sticky_headings
+    s.aside_width = was.aside_width
+    s.sizing_files = .None
+    s.sizing_cols = .None
+    s.sidebar_width = was.sidebar_width
+    for path in was.unfolded { let _ = s.open_folders.insert(path.clone()) }
+    s.top = was.top.clone()
+    s.plant()
+}
+
+/// The open folders of the file list that are still there.
+pub fn State.unfolded(s: State) -> Vec<str> { ["$f/" for f in s.folders() if s.open_folders.contains("$f/")] }
+
+/// Where the page of tab `i` is scrolled to, as `SavedTab.view`.
+pub fn State.view_of(s: State, i: u64) -> Option<(u64, f32)> {
+    // Not shown since it was opened.
+    if s.docs[i].back_at is .Some(at) { return .Some(at) }
+    if s.docs[i].scroll == 0.0 { return .None }
+    .Some(s.docs[i].layout.anchor(s.docs[i].scroll - PAGE_TOP, s.page_h(s.docs[i].pane), .None))
+}
+
+// ---- Going from one to another
+
+/// Saves every note. False, saying why, if one can't be saved or a line for today's note is half typed.
+priv fn State.may_leave(mut s: State) -> bool needs { std.sys.Fs } {
+    if s.capture is .Some(c) && !c.text.trim().is_empty() {
+        s.say("Save or discard your Quick Capture before switching workspaces", true)
+        return false
+    }
+    let pending = s.save_pending()
+    if pending.notes.is_empty() { return true }
+    for i in 0..s.docs.len() {
+        if s.docs[i].id != pending.notes[0].0 { continue }
+        s.show(i)
+        s.after_switch()
+        s.say("This note could not be saved, so the workspace stays open", true)
+        return false
+    }
+    true
+}
+
+/// Goes to workspace `k`, whose folder is `v`. Every note must have been saved and `keep_space` called.
+priv fn State.enter(mut s: State, move v: core.vault.Vault, k: u64) needs { ui.WindowHost, std.sys.Fs } {
+    let was = s.spaces.list[k].was.clone()
+    v.read_only = was.read_only || s.spaces.locks(v)
+    let spaces = std.mem.replace(mut s.spaces, Spaces {})
+    spaces.to_front(k)
+    spaces.changes += 1
+    let ruler = std.mem.replace(mut s.ruler, Ruler {})
+    // Ids go on from where they were: what is still on its way for an old tab means nothing here.
+    let review_store = std.mem.replace(mut s.review_store, ReviewStore {})
+    s = State { review_store: move review_store, review: ReviewDesk { token: s.review.token + 1 }, spaces: move spaces, ruler: move ruler, recent: s.recent.clone(), pics: s.pics.emptied(), git: s.git.emptied(), last_id: s.last_id, last_map: s.last_map, system_dark: s.system_dark, still: s.still, win_w: s.win_w, win_h: s.win_h, now_ns: s.now_ns, clock: s.clock, held_text: s.held_text.clone(), held_shut: s.held_shut, ..State.new(move v) }
+    let warning = s.toast.clone()
+    s.put_on(was)
+    s.restore(was)
+    if warning.is_empty() { s.say("Workspace: ${s.spaces.list[0].name}", false) } else { s.say(warning, true) }
+}
+
+/// Goes to workspace `k`, or says that its folder is gone.
+priv fn State.go_to_space(mut s: State, k: u64) needs { ui.WindowHost, std.sys.Fs } {
+    let name = s.spaces.list[k].name.clone()
+    if k == 0 { return s.say("“$name” is open already", false) }
+    if !s.may_leave() { return }
+    let .Some(v) = open_folder(s.spaces.list[k].was.root) else {
+        s.subject = move name
+        return s.show_panel(.FindSpace)
+    }
+    s.keep_space()
+    s.enter(move v, k)
+}
+
+/// A new workspace with the settings of this one, for the folder `v`.
+priv fn State.start_space(mut s: State, name: str, move v: core.vault.Vault) needs { ui.WindowHost, std.sys.Fs } {
+    s.keep_space()
+    // Read-only mode comes along, as it did when a workspace was only a folder.
+    let was = s.spaces.list[0].was.afresh(v.root)
+    s.spaces.add(1, s.spaces.free_name(name), was)
+    s.enter(move v, 1)
+}
+
+priv fn Spaces.add(mut a: Spaces, k: u64, name: str, was: Session) {
+    a.list.push(Workspace { name: name.clone(), was: was.clone() })
+    a.bring(a.list.len() - 1, k)
+    a.changes += 1
+}
+
+priv fn ask_folder(title: str) -> Option<str> needs { ui.desktop.Host } {
+    let picked = (try ui.desktop.open_files(ui.desktop.OpenFileOptions { can_choose_directories: true, can_choose_files: false, prompt: .Some("Open folder"), title: .Some(title.clone()) })).ok()
+    if picked is .Some(.Some(paths)) && !paths.is_empty() { .Some(paths[0].clone()) } else { .None }
+}
+
+/// **Open folder…**: the workspace that was last used with the folder, or a new one.
+pub fn State.pick_vault(mut s: State) needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    if !s.may_leave() { return }
+    let .Some(root) = ask_folder("Open a folder of notes") else { return }
+    for k in 0..s.spaces.list.len() { if same_folder(s.spaces.list[k].was.root, root) { return s.go_to_space(k) } }
+    let .Some(v) = open_folder(root) else { return s.say("Could not open that folder", true) }
+    s.start_space(vault_name(root), move v)
+}
+
+/// Asks where the folder of `subject` is now, and goes there.
+priv fn State.find_folder(mut s: State) needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    let name = s.subject.clone()
+    let .Some(k) = s.spaces.at(name) else { return }
+    let .Some(root) = ask_folder("Where is the folder of “$name” now?") else { return s.show_panel(.FindSpace) }
+    let why = match open_folder(root) {
+        .None => "Could not open that folder"
+        .Some(v) => if s.spaces.list[k].was.fits(v) { "" } else { "None of the notes that were open in “$name” are in that folder" }
+    }
+    if !why.is_empty() { s.show_panel(.FindSpace); return s.say(why, true) }
+    s.spaces.list[k].was.root = move root
+    s.spaces.changes += 1
+    s.go_to_space(k)
+}
+
+/// Forgets `subject`. If it is the one in use, goes to the next one that can be opened first.
+priv fn State.delete_space(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    let name = s.subject.clone()
+    if s.spaces.at(name) == .Some(0) {
+        if !s.may_leave() { return }
+        s.keep_space()
+        for k in 1..s.spaces.list.len() {
+            let .Some(v) = open_folder(s.spaces.list[k].was.root) else { continue }
+            s.enter(move v, k)
+            break
+        }
+    }
+    let .Some(k) = s.spaces.at(name) else { return }
+    if k == 0 { return s.say("Not deleted: the folders of the other workspaces are missing", true) }
+    let gone = s.spaces.list[k].was.clone()
+    let _ = s.spaces.list.try_remove(k)
+    // The folder had read-only mode on, and others that share it go on knowing.
+    if gone.read_only { for i in 1..s.spaces.list.len() { if same_folder(s.spaces.list[i].was.root, gone.root) { s.spaces.list[i].was.read_only = true } } }
+    s.spaces.changes += 1
+    s.say("Deleted the workspace “$name”. Its notes are where they were.", false)
+}
+
+// ---- Commands
+
+pub fn State.space_cmd(mut s: State, c: Cmd) {
+    if c is .SwitchSpace { return s.show_panel(.Spaces) }
+    let on = std.mem.replace(mut s.spaces.on, .None)
+    s.ask_space(c, if on is .Some(name) { s.spaces.at(name) ?? 0 } else { 0 })
+}
+
+/// Opens the panel that `c` needs to go ahead with workspace `k`.
+priv fn State.ask_space(mut s: State, c: Cmd, k: u64) {
+    if c is .DeleteSpace && s.spaces.list.len() < 2 { return s.say("This is the only workspace", false) }
+    s.spaces.task = c
+    s.subject = s.spaces.list[k].name.clone()
+    s.show_panel(if c is .DeleteSpace { .DropSpace } else { .NameSpace })
+    s.query = match c { .RenameSpace => s.subject.clone(), .DuplicateSpace => s.spaces.free_name(s.subject), _ => "" }
+    s.fill_items()
+}
+
+/// In a list of workspaces, the shortcuts for notes are about the one that is picked, and so is ⌘P.
+pub fn State.run_on_space(mut s: State, c: Cmd) -> bool {
+    let here = s.panel is .Spaces | .WhichSpace
+    let row: Option<u64> = if here && s.pick < s.items.len() {
+        match s.items[s.pick].to { .Space(.Go(k)) | .Space(.Act(k)) => .Some(k), _ => .None }
+    } else { .None }
+    if c is .RenameSpace | .DuplicateSpace | .DeleteSpace { return false }
+    s.spaces.on = if c is .Palette && row is .Some(k) { .Some(s.spaces.list[k].name.clone()) } else { .None }
+    if !here || !(c is .RenameNote | .TrashNote | .MoveNote | .RevealNote) { return false }
+    if row is .Some(k) {
+        if c is .RenameNote { s.ask_space(.RenameSpace, k) }
+        if c is .TrashNote { s.ask_space(.DeleteSpace, k) }
+    }
+    true
+}
+
+// ---- Panels
+
+pub fn State.space_hint(s: State) -> str {
+    match s.panel {
+        .Spaces => "Switch workspace"
+        .WhichSpace => match s.spaces.task { .RenameSpace => "Rename which workspace?", .DuplicateSpace => "Duplicate which workspace?", _ => "Delete which workspace?" }
+        .NameSpace => "Name of the workspace"
+        .DropSpace | .FindSpace => "↩ to go ahead, esc to cancel"
+        _ => ""
+    }
+}
+
+pub fn State.offer_spaces(s: State, mut out: Vec<Item>) {
+    let q = tidy_name(s.query)
+    match s.panel {
+        .Spaces | .WhichSpace => {
+            let going = s.panel is .Spaces
+            let n = s.spaces.list.len()
+            // The one used before this one is first, so that ↩ goes back and forth.
+            // Those with the name first, then those that only have the folder.
+            for by_name in [true, false] {
+                for i in 0..n { let k = if going { (i + 1) % n } else { i }; s.offer_space(k, q, by_name, going, mut out) }
+            }
+            if !going { return }
+            for c in [Cmd.NewSpace, .RenameSpace, .DuplicateSpace, .DeleteSpace] {
+                if c is .DeleteSpace && n < 2 || !core.vault.bare(c.name()).contains(core.vault.bare(q)) { continue }
+                out.push(Item { label: "${c.name()}…", detail: "", to: .Space(.Which(c)) })
+            }
+            if !q.is_empty() && s.spaces.at(q) is .None { out.push(Item { label: "New workspace “$q”…", detail: "", to: .Space(.Called) }) }
+        }
+        .NameSpace => {
+            if q.is_empty() { return }
+            let own = s.spaces.task is .RenameSpace && s.spaces.at(q) == s.spaces.at(s.subject)
+            if s.spaces.at(q) is .Some(_) && !own { out.push(Item { label: "There is already a workspace called “$q”", detail: "", to: .Info }); return }
+            match s.spaces.task {
+                .RenameSpace => out.push(Item { label: "Rename to “$q”", detail: s.subject.clone(), to: .Space(.Name) })
+                .DuplicateSpace => out.push(Item { label: "Duplicate as “$q”", detail: s.subject.clone(), to: .Space(.Name) })
+                _ => {
+                    out.push(Item { label: "Create “$q” and choose its folder…", detail: "", to: .Space(.Elsewhere) })
+                    out.push(Item { label: "Create “$q” with this folder", detail: short_path(s.vault.root), to: .Space(.Here) })
+                }
+            }
+        }
+        .DropSpace => {
+            let .Some(k) = s.spaces.at(s.subject) else { return }
+            out.push(Item { label: "Delete the workspace “${s.subject}”", detail: "", to: .Space(.Drop) })
+            out.push(Item { label: "Its notes stay where they are", detail: short_path(s.spaces.list[k].was.root), to: .Info })
+        }
+        .FindSpace => {
+            let .Some(k) = s.spaces.at(s.subject) else { return }
+            out.push(Item { label: "Find the folder of “${s.subject}”…", detail: "", to: .Space(.Find) })
+            out.push(Item { label: "Its folder is missing", detail: short_path(s.spaces.list[k].was.root), to: .Info })
+        }
+        _ => {}
+    }
+}
+
+/// A row for workspace `k`, if its name goes with `q`, or only its folder unless `by_name`.
+priv fn State.offer_space(s: State, k: u64, q: str, by_name: bool, going: bool, mut out: Vec<Item>) {
+    let folder = short_path(if k == 0 { s.vault.root.clone() } else { s.spaces.list[k].was.root.clone() })
+    let name = s.spaces.list[k].name.clone()
+    let want = core.vault.bare(q)
+    let named = core.vault.bare(name).contains(want)
+    if named != by_name || !named && !core.vault.bare(folder).contains(want) { return }
+    out.push(Item { label: name, detail: if k == 0 { "In use" } else { folder }, to: .Space(if going { .Go(k) } else { .Act(k) }) })
+}
+
+pub fn State.pick_space(mut s: State, row: SpaceRow, query: str) needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    let name = tidy_name(query)
+    match row {
+        .Go(k) => s.go_to_space(k)
+        .Act(k) => { let c = s.spaces.task; s.ask_space(c, k) }
+        .Which(c) => if c is .NewSpace || s.spaces.list.len() == 1 { s.ask_space(c, 0) } else { s.spaces.task = c; s.show_panel(.WhichSpace) }
+        .Called => { s.ask_space(.NewSpace, 0); s.query = move name; s.fill_items() }
+        .Here => {
+            if !s.may_leave() { return }
+            let .Some(v) = open_folder(s.vault.root) else { return s.say("Could not open that folder", true) }
+            s.start_space(name, move v)
+        }
+        .Elsewhere => {
+            if !s.may_leave() { return }
+            let .Some(root) = ask_folder("Choose the folder of “$name”") else { s.show_panel(.NameSpace); s.query = move name; return s.fill_items() }
+            let .Some(v) = open_folder(root) else { return s.say("Could not open that folder", true) }
+            s.start_space(name, move v)
+        }
+        .Name => {
+            let .Some(k) = s.spaces.at(s.subject) else { return }
+            if s.spaces.task is .RenameSpace {
+                s.spaces.list[k].name = name.clone()
+                s.spaces.changes += 1
+                return s.say("Workspace: $name", false)
+            }
+            s.keep_space()
+            // Right after the one in use, so that it is first in the list.
+            s.spaces.add(1, name, s.spaces.list[k].was.clone())
+            s.say("“$name” is a copy of “${s.subject}”. ${Cmd.SwitchSpace.keys()} goes there.", false)
+        }
+        .Drop => s.delete_space()
+        .Find => s.find_folder()
+    }
+}
+
+/// The name of the workspace over the file list; a click opens the list of them.
+pub fn draw_space_name(s: State, p: Palette, quiet: f32, mut v: ui.View<Msg>) {
+    let ink = p.side.over_srgb(p.muted, quiet)
+    let st = v.style(ui.Style { radius: ROW_RADIUS, hover_bg: .Some(p.hover), pad: ui.Insets.xy(6.0, 3.0) })
+    v.row("space", ui.Box { w: .Fill, gap: 6.0, align: .Center, style: st }) { mut v =>
+        fitted(mut v, "name", s.spaces.list[0].name, .Fill, 13.0, ui.FACE_SEMIBOLD, ink)
+        v.system_symbol("i", "chevron.up.chevron.down", 9.0, 8.0, 2, .Color { color: ink })
+    }
+    let (name, keys) = (Cmd.SwitchSpace.name(), Cmd.SwitchSpace.keys())
+    let mine = s.has_tip(name, keys)
+    // The right button is for the menu of the file list.
+    v.on_input_masked(tip_mask().with(.Down)) { move e =>
+        if e.kind is .Down { button, .. } { if button is .Left && !e.mods.ctrl { .Send(.Run(.SwitchSpace)) } else { .Pass } } else { tip_input(mine, name, keys, e) }
+    }
+}
+
+/// Only an explicit workspace visit may leave the current notebook. Do not autosave
+/// to make a review switch possible, even if an agent has edited the same note.
+fn State.ready_to_visit(s: State) -> bool {
+    if s.capture is .Some(c) && !c.text.trim().is_empty() { return false }
+    for doc in s.docs { if doc.dirty() { return false } }
+    !s.spaces.list.is_empty()
+}
+
+fn State.enter_review_workspace(mut s: State, name: str, move v: core.vault.Vault, note: str) needs { ui.WindowHost, std.sys.Fs } {
+    let dir = v.folder()
+    let found = for i in 0..s.spaces.list.len() {
+        if same_folder(s.spaces.list[i].was.root, dir) { break i }
+    } else { s.spaces.list.len() }
+    if found == 0 { s.panel = .None; s.review = ReviewDesk { token: s.review.token + 1 } }
+    else if found < s.spaces.list.len() { s.keep_space(); s.enter(move v, found) }
+    else {
+        s.keep_space()
+        let was = s.spaces.list[0].was.afresh(v.root)
+        was.read_only = true
+        s.spaces.add(1, s.spaces.free_name(name), was)
+        s.enter(move v, 1)
+    }
+    if !note.is_empty() && s.vault.find(note).is_some() { s.open_note(note, .None) }
+    else if !s.has_doc() { s.show_home(true) }
+    s.want_page = true
+}
+
+/// Enter a validated layout folder using its own session, even inside another vault.
+fn State.enter_layout(mut s: State, move v: core.vault.Vault) needs { ui.WindowHost, std.sys.Fs } {
+    let dir = v.folder()
+    for k in 1..s.spaces.list.len() {
+        if same_folder(s.spaces.list[k].was.root, dir) {
+            s.keep_space()
+            return s.enter(move v, k)
+        }
+    }
+    s.start_space(vault_name(dir), move v)
+}

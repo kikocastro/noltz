@@ -1,0 +1,231 @@
+/// Quick capture: a shortcut that works in every app opens a small window, and Enter adds what is typed there
+/// to a destination chosen for this workspace.
+///
+/// macOS hands over the shortcut through `RegisterEventHotKey`, which needs no permission. The window is a panel
+/// that takes the keyboard without bringing Noltz to the front, so whatever was in use is in use again after.
+namespace app
+
+/// The windows of the app.
+@derive(Copy, Eq, Show)
+pub enum Win { Main, Capture }
+
+/// `why`: what went wrong with the last Enter.
+pub struct Capture {
+    pub text: str = ""
+    pub why: str = ""
+    pub target: str = ""
+    pub folder: Option<str> = .None
+    pub inbox: Option<std.time.DateTime> = .None
+}
+
+pub enum CaptureMsg { Open, Focus, Text(str), Add, Close, Route }
+
+pub const CAPTURE_W: f32 = 560.0
+pub const CAPTURE_H: f32 = 88.0
+priv const HOTKEY: u32 = 1
+/// The key N, by its place on the keyboard, as Carbon counts.
+priv const KEY_N: u32 = 45
+
+/// Asks macOS for the shortcut of `Cmd.Capture`. False if it is refused.
+pub fn ask_for_shortcut(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    sh.register_hotkey(HOTKEY, KEY_N, parse_keys(Cmd.Capture.keys()).mods)
+}
+
+/// The shortcut arrives as a key of the main window. Whatever covers that has to listen for it too.
+pub fn capture_key(mut v: ui.View<Msg>) { v.key(.Hotkey { id: HOTKEY }, ui.Mods {}, .Capture(.Open)) }
+
+pub fn capture_id() -> ui.Id { ui.key("capture").child("line") }
+
+pub fn capture_window(s: State) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .FloatingPanel { size: ui.Size { w: CAPTURE_W, h: CAPTURE_H }, focus: .NonActivating, close: .Ask }
+        theme: if s.is_dark() { .Dark } else { .Light }, motion: if s.still { .Reduced } else { .Full }
+    }
+}
+
+pub fn State.capture_msg(mut s: State, move m: CaptureMsg) needs { ui.WindowHost, std.sys.Fs } {
+    if m is .Open {
+        if s.capture is .None { s.capture = .Some(s.destination("")) }
+        s.want_capture = true
+        return
+    }
+    let .Some(c) = s.capture.clone() else { return }
+    match move m {
+        .Text(t) => {
+            if c.folder is .Some(_) { c.folder = .Some(move t) } else { c.text = move t }
+            c.why = ""
+        }
+        .Route => {
+            if c.folder is .None { c.folder = .Some(s.capture_route.clone() ?? "") } else { c.folder = .None }
+            c.why = ""
+            s.want_capture = true
+        }
+        .Close => {
+            if c.folder is .Some(_) && !c.text.is_empty() { c.folder = .None }
+            else if !c.text.is_empty() && c.why != DISCARD { c.why = DISCARD.clone() }
+            else { s.capture = .None; return }
+        }
+        .Add => {
+            if c.folder is .Some(input) {
+                let folder = input.trim().clone()
+                if !core.capture.valid(folder) {
+                    c.why = "Choose a folder inside this workspace, for example Inbox"
+                } else {
+                    s.capture_route = .Some(move folder)
+                    s.spaces.changes += 1
+                    s.capture = .Some(s.destination(c.text))
+                    s.want_capture = true
+                    return
+                }
+            } else {
+                let line = c.text.trim().clone()
+                if line.is_empty() { s.capture = .None; return }
+                if s.vault.read_only { c.why = READ_ONLY.clone() }
+                else if s.capture_route is .None || (s.capture_route is .Some(folder) && !core.capture.valid(folder)) { c.folder = .Some(""); s.want_capture = true }
+                else if c.target.is_empty() || c.inbox is .None {
+                    // A change of date or config must never silently redirect a capture.
+                    let next = s.destination(c.text)
+                    if c.target != next.target || next.target.is_empty() {
+                        s.capture = .Some(move next)
+                        return
+                    }
+                    match (try s.add_to_today(line)) {
+                        .Ok(path) => { s.capture = .None; s.say("Added to $path", false); return }
+                        .Err(e) => { c.why = e.why.clone(); if e.taken { c.text = "" } }
+                    }
+                } else if c.inbox is .Some(now) {
+                    let text = core.capture.note(now, s.capture_meta, line)
+                    match (try s.vault.save(c.target, text, .None)) {
+                        .Ok(_) => {
+                            s.capture = .None
+                            s.plant()
+                            s.refresh_links()
+                            s.stir()
+                            s.say("Saved ${c.target}", false)
+                            return
+                        }
+                        .Err(.Conflict) => {
+                            s.capture = .Some(s.destination(c.text))
+                            s.say("That name was taken. Check the new destination.", true)
+                            return
+                        }
+                        .Err(.Io(why)) => c.why = "Not saved: $why"
+                    }
+                }
+            }
+        }
+        .Open | .Focus => return
+    }
+    s.capture = .Some(move c)
+}
+
+priv const DISCARD: str = "Press Esc again to discard this capture"
+
+priv fn State.destination(mut s: State, text: str) -> Capture needs { std.sys.Fs } {
+    let c = Capture { text: text.clone() }
+    let .Some(folder) = s.capture_route.clone() else { return c }
+    if !core.capture.valid(folder) { c.why = "Invalid destination. Press ⌘, to change it."; return c }
+    let .Some(now) = s.clock else { c.why = "Could not tell today's date"; return c }
+    if folder.is_empty() {
+        if !s.read_daily() { c.why = s.daily_bad.clone(); return c }
+        c.target = s.daily.path(now)
+    } else {
+        for n in 1..101u64 {
+            let path = core.capture.path(folder, now, n)
+            if s.tab_with(path) is .None && s.vault.find(path) is .None && (try s.vault.read(path)) is .Err(e) && e.kind is .NotFound {
+                c.target = path.clone()
+                c.inbox = .Some(now)
+                break
+            }
+        }
+        if c.target.is_empty() { c.why = "Could not reserve a name here. Choose another folder." }
+    }
+    if s.vault.read_only { c.why = READ_ONLY.clone() }
+    c
+}
+
+
+/// `taken`: the line is in the open note all the same, only not on disk yet.
+struct NotAdded { why: str, taken: bool = false }
+
+/// Puts `line` at the end of the note for the local date, made from its template if it is missing. Returns
+/// its path. If the note is open the line goes in there, as one undo step, with whatever else is not saved yet.
+priv fn State.add_to_today(mut s: State, line: str) -> str needs { ui.WindowHost, std.sys.Fs } fails { NotAdded } {
+    if s.vault.read_only { fail NotAdded { why: READ_ONLY.clone() } }
+    let .Some(now) = s.clock else { fail NotAdded { why: "Could not tell today's date" } }
+    let want = s.daily.path(now)
+    if s.tab_with(want) is .Some(i) { return s.add_to_tab(i, line)? }
+    // The template may be open with edits.
+    for i in 0..s.docs.len() { s.save_doc(i, false) }
+    let today = core.daily.open_today(mut s.vault, s.daily, now) catch {
+        core.vault.SaveError.Conflict => fail NotAdded { why: "There is already something at $want" }
+        core.vault.SaveError.Io(why) => fail NotAdded { why: "Could not create today's note: $why" }
+    }
+    if s.tab_with(today.path) is .Some(i) { return s.add_to_tab(i, line)? }
+    let path = today.path.clone()
+    let (text, seen) = s.vault.read(path) catch {
+        std.sys.IoError { kind, .. } => fail NotAdded { why: "Could not read $path: ${kind.message()}" }
+    }
+    let _ = s.vault.save(path, "$text${core.daily.below(text, line)}", .Some(seen)) catch {
+        core.vault.SaveError.Conflict => fail NotAdded { why: "$path changed just now. Try again." }
+        core.vault.SaveError.Io(why) => fail NotAdded { why: "Not saved: $why" }
+    }
+    // Shows it in the lists beside the page and wherever it is embedded.
+    s.plant()
+    s.refresh_links()
+    s.stir()
+    path
+}
+
+pub fn State.tab_with(s: State, path: str) -> Option<u64> {
+    for i in 0..s.docs.len() { if std.text.eq_ignore_ascii_case(s.docs[i].path, path) { return .Some(i) } }
+    .None
+}
+
+priv fn State.add_to_tab(mut s: State, i: u64, line: str) -> str needs { ui.WindowHost, std.sys.Fs } fails { NotAdded } {
+    let path = s.docs[i].path.clone()
+    s.check_disk(i)
+    if s.docs[i].conflict { fail NotAdded { why: "$path was changed by another program. Choose a version there first." } }
+    let was = s.docs[i].buf.sel
+    let folds = s.docs[i].layout.folds(s.docs[i].buf)
+    let n = s.docs[i].buf.line_count() - 1
+    let end = core.buffer.Pos { line: n, col: s.docs[i].buf.line(n).len() }
+    s.unlock(i)
+    let change = s.docs[i].buf.splice(end, end, core.daily.below(s.docs[i].buf.text(), line))
+    // A caret at the very end stays where it was, before the line.
+    s.docs[i].buf.set_caret(was.anchor, false)
+    s.docs[i].buf.set_caret(was.head, true)
+    // It works on the tab in front.
+    let front = s.cur
+    s.cur = i
+    s.changed(change)
+    s.cur = front
+    // A folded section that got the line stays folded.
+    if !folds.is_empty() { let b = s.docs[i].buf.clone(); s.docs[i].layout.restore_folds(b, folds) }
+    if s.panel is .Find && i != front { s.find_all() }
+    s.save_doc(i, false)
+    if s.docs[i].dirty() { fail NotAdded { why: "The line is in $path, which is open, but could not be saved yet", taken: true } }
+    path
+}
+
+pub fn draw_capture(s: State, mut v: ui.View<Msg>) {
+    let p = if s.is_dark() { Palette.dark() } else { Palette.light() }
+    let c = s.capture.clone() ?? Capture {}
+    let card = v.style(ui.Style { bg: .Some(p.raised), radius: 14.0, corners: .Squircle, border_w: 1.0, border: .Some(p.line), clip_children: true })
+    v.col("capture", ui.Box { h: .Fill, style: card }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Capture(.Close))
+        let st = v.style(ui.Style { pad: ui.Insets.xy(18.0, 0.0), bg: .Some(p.raised), font: ui.Font.sized(16.0, ui.FACE_REGULAR), caret_ink: .Some(p.accent) })
+        let choosing = c.folder is .Some(_)
+        let hint = if choosing { "Inbox folder, or leave blank for daily notes" } else { "Quick Capture" }
+        v.field("line", hint, c.folder.clone() ?? c.text.clone(), ui.FieldSpec { h: .Fixed { pt: 52.0 }, style: st }) { move t => .Capture(.Text(move t)) }
+        v.on_key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Capture(.Route))
+        v.on_key(.Enter, ui.Mods {}, .Capture(.Add))
+        v.on_key(.Escape, ui.Mods {}, .Capture(.Close))
+        let foot = v.style(ui.Style { pad: ui.Insets.xy(18.0, 0.0) })
+        v.row("foot", ui.Box { style: foot }) { mut v =>
+            let space = if s.spaces.list.is_empty() { "Here" } else { clip(s.spaces.list[0].name, 17) }
+            let status = if choosing { "$space   ·   ↩ Set destination for this workspace" } else if c.target.is_empty() { "$space   ·   ↩ Choose a destination" } else { "$space   →   ${c.target}     ⌘, Change" }
+            if c.why.is_empty() { label(mut v, "t", status, 12.0, ui.FACE_REGULAR, p.faint) } else { label(mut v, "t", c.why, 12.0, ui.FACE_MEDIUM, p.bad); v.describe_live_polite() }
+        }
+    }
+}

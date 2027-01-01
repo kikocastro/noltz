@@ -1,0 +1,158 @@
+/// ⌘P: which commands it offers, in what order, and which were used last. The ⌘/ sheet searches the same way.
+namespace app
+
+/// How many recent commands are kept, and how many stand above the others while nothing is typed.
+priv const KEPT: u64 = 12
+priv const SHOWN: u64 = 5
+
+/// Remembers that `c` was run from the palette. Shortcuts don't count: whoever uses one needs no list.
+pub fn State.note_recent(mut s: State, c: Cmd) {
+    s.recent.retain { x => x != c }
+    let all: Vec<Cmd> = [c]
+    for x in s.recent { if all.len() < KEPT { all.push(x) } }
+    s.recent = move all
+}
+
+pub fn Cmd.name(c: Cmd) -> str {
+    for e in COMMANDS { if e.cmd == c { return e.name.clone() } }
+    ""
+}
+
+pub fn command_named(name: str) -> Option<Cmd> {
+    for e in COMMANDS { if e.name == name { return .Some(e.cmd) } }
+    .None
+}
+
+/// Whether some word of `text` starts with `want`.
+priv fn has_word(text: str, want: str) -> bool {
+    let b: [u8] = text
+    let from: u64 = 0
+    loop {
+        let at = text.find_from(want, from) catch { std.NotFound {} => return false }
+        if at == 0 || !(b[at - 1] >= 0x80 || std.text.is_ascii_alnum(b[at - 1])) { return true }
+        from = at + 1
+        while from < b.len() && (b[from] & 0xC0) == 0x80 { from += 1 }
+    }
+}
+
+/// How well a command goes with what was typed; less is better. `also` are other words for what it does.
+priv fn fit_of(name: str, also: str, q: str, words: Vec<str>) -> Option<u64> {
+    if name.starts_with(q) { return .Some(0) }
+    let named = true
+    let meant = true
+    for w in words {
+        if has_word(name, w) { continue }
+        named = false
+        if !has_word(also, w) { meant = false }
+    }
+    if named { .Some(1) } else if meant { .Some(2) } else if name.contains(q) { .Some(3) } else { .None }
+}
+
+/// The places in `COMMANDS` of those that go with `query`: by name, then by what they do, then those with
+/// its letters somewhere. Among equals the recent ones are first, then the order of the table.
+/// A shortcut finds what has it: before all names if it is a whole one, like "cmd k", and else after those that
+/// have the word, as "right" and "option" are both.
+pub fn find_commands(query: str, recent: Vec<Cmd>) -> Vec<u64> {
+    let q = core.vault.bare(query.trim())
+    let used = [place_of(c) for c in recent]
+    if q.is_empty() {
+        let out: Vec<u64> = []
+        for k in used { if out.len() < SHOWN { out.push(k) } }
+        for k in 0..COMMANDS.len() { if !out.contains(k) { out.push(k) } }
+        return out
+    }
+    let words = std.text.split_whitespace(q)
+    let names: Vec<str> = [core.vault.bare(e.name) for e in COMMANDS]
+    let groups: Vec<Vec<u64>> = [[], [], [], []]
+    let fit: Vec<bool> = Vec.filled(COMMANDS.len(), false)
+    let order = used.clone()
+    for k in 0..COMMANDS.len() { if !used.contains(k) { order.push(k) } }
+    for k in order {
+        if fit_of(names[k], COMMANDS[k].also, q, words) is .Some(g) { groups[g].push(k); fit[k] = true }
+    }
+    let chord = read_keys(q)
+    let keyed = if chord is .Some(c) { c.find(order) } else { [] }
+    let mods = chord is .Some(c) && c.has_mods()
+    let whole = mods && chord is .Some(c) && c.has_key
+    let out: Vec<u64> = if whole { keyed.clone() } else { [] }
+    for g in 0..groups.len() {
+        if g == 3 && !whole { for k in keyed { if !out.contains(k) { out.push(k) } } }
+        for k in groups[g] { if !out.contains(k) { out.push(k) } }
+    }
+    // Letters here and there say nothing about keys.
+    if mods { return out }
+    for k in out { fit[k] = true }
+    let m = fuzzy.Matcher.new(.Smart)
+    for r in m.rank_lines(q, names, 60, .Fuzzy) { if !fit[r.index] { out.push(r.index) } }
+    out
+}
+
+priv fn place_of(c: Cmd) -> u64 {
+    for k in 0..COMMANDS.len() { if COMMANDS[k].cmd == c { return k } }
+    0
+}
+
+/// With a note picked in a list: the commands about it first, and none about the page of another.
+pub fn State.offer_commands(s: State, mut out: Vec<Item>) {
+    let found = find_commands(s.query, s.recent)
+    let plain = s.query.trim().is_empty()
+    let on_note = s.on_note is .Some(_)
+    let first = if on_note && plain { [k for k in found if COMMANDS[k].cmd.on_notes() is .Some(_)] } else { [] }
+    for k in first { out.push(offer(k, "")) }
+    for k in found {
+        let e = COMMANDS[k]
+        let about = e.cmd.on_notes() is .Some(_)
+        if s.top.is_empty() && e.cmd is .FolderAbove | .AllFolders { continue }
+        if e.cmd is .Palette || on_note && (about && plain || e.note && !about) { continue }
+        // From a list, what changes the text of the page is out of place.
+        if s.beside is .Some(_) && (e.cmd.is_typing() || e.cmd is .Undo | .Redo) || e.note && !s.has_doc() && !on_note { continue }
+        let detail = if e.cmd is .StickyHeadings { if s.sticky_headings { "On" } else { "Off" } }
+                     else if e.cmd == .PageFont(s.font) { "In use" } else { "" }
+        out.push(offer(k, detail))
+    }
+}
+
+fn offer(k: u64, detail: str) -> Item { Item { label: COMMANDS[k].name.clone(), detail: detail.clone(), keys: COMMANDS[k].keys.clone(), to: .Cmd(COMMANDS[k].cmd) } }
+
+/// What the commands are going to be about, for the hint of the palette.
+pub fn State.palette_hint(s: State) -> str {
+    if s.on_note is .Some(path) {
+        let name = vault_name(path)
+        return "Run a command on “${std.text.strip_suffix(name, ".md") ?? name}”"
+    }
+    if s.spaces.on is .Some(name) { return "Run a command on workspace “$name”" }
+    if s.picked is .Some(_) { "Run a command on the selected blocks" } else { "Run a command" }
+}
+
+priv fn first_of(query: str, recent: Vec<Cmd>) -> str { COMMANDS[find_commands(query, recent)[0]].name.clone() }
+
+test "commands are found by what they do" {
+    assert first_of("dark", []) == "Switch light or dark theme"
+    assert first_of("night", []) == "Switch light or dark theme"
+    assert first_of("delete note", []) == "Move note to Trash"
+    assert first_of("preferences", []) == "Daily note settings"
+    assert first_of("check", []) == "Toggle task"
+    assert first_of("  Bold ", []) == "Bold"
+    // Whatever order the words are in, and with a few letters too.
+    assert first_of("split right", []) == "Split right" && first_of("right split", []) == "Split right"
+    assert first_of("opqk", []) == "Open quickly"
+    assert find_commands("日本", []).is_empty()
+}
+
+test "commands are found by keys, and words that are both find names first" {
+    assert first_of("cmd k", []) == "Add or edit link" && first_of("command p", []) == "Command palette" && first_of("k", []) == "Keyboard shortcuts"
+    // One with more modifiers comes after, however recent.
+    assert first_of("cmd k", [.DeleteLine]) == "Add or edit link" && first_of("command", []) == "Command palette"
+    assert first_of("option", []) == "Daily note settings" && find_commands("ctrl shift k", []).is_empty()
+}
+
+test "recent commands are first, but never above a better match" {
+    let all = find_commands("", [.Bold, .ZoomIn])
+    assert all.len() == COMMANDS.len() && COMMANDS[all[0]].cmd == .Bold && COMMANDS[all[1]].cmd == .ZoomIn && COMMANDS[all[2]].cmd == .QuickOpen
+    assert first_of("heading", [.Heading(3)]) == "Heading 3" && first_of("heading 1", [.Heading(3)]) == "Heading 1"
+    assert first_of("bold", [.ZoomIn]) == "Bold"
+}
+
+test "every command has a name of its own" {
+    for e in COMMANDS { assert command_named(e.name) == .Some(e.cmd) }
+}

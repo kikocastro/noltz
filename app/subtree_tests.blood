@@ -1,0 +1,164 @@
+/// The file list with one folder as its top, through real events.
+namespace app
+
+priv const CTRL_CMD: ui.Mods = ui.Mods { cmd: true, ctrl: true }
+
+/// `Top.md` and, in folders, `A/one.md`, `A/B/two.md`, `A/B/C/three.md` and `Z/last.md`.
+priv fn nested(dir: str) -> Rig needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    for f in ["A/B/C", "Z"] { std.sys.Fs.make_dir_all("$dir/$f")? }
+    for n in ["Top", "A/one", "A/B/two", "A/B/C/three", "Z/last"] { std.sys.write_text("$dir/$n.md", "x\n")? }
+    let r = Rig.open(dir)?
+    r.frames(2)
+    r
+}
+
+priv fn Rig.listed(r: Rig) -> str { std.text.join([q.path.clone() for q in r.a.s.tree if q.path.starts_with("A") || q.path.starts_with("Z") || q.path == "Top.md"], " ") }
+
+/// Clicks something in the path over the rows.
+priv fn Rig.crumb(mut r: Rig, name: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let (x, y) = middle(r.w.rect_of(ui.key("root").child("cols").child("tree").child("top").child("crumbs").child(name)))
+    r.click(x, y)
+    r.frames(2)
+}
+
+test "the file list shows one folder, and the path over it leads back" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = nested(t.path())?
+        r.right_row("A/")
+        r.choose("Show only this folder")
+        r.frames(2)
+        assert r.listed() == "A/B/ A/one.md" && r.a.s.tree[0].depth == 0 && r.a.s.open_folders.is_empty()
+        // The rows are where the mouse finds them, below the path.
+        let (x, y) = middle(r.w.rect_of(row_id("A/B/")))
+        assert y > TREE_TOP + 28.0
+        r.click(x, y)
+        assert r.listed() == "A/B/ A/B/C/ A/B/two.md A/one.md"
+        r.frames(2)
+        r.right_row("A/B/C/")
+        r.choose("Show only this folder")
+        r.frames(2)
+        assert r.listed() == "A/B/C/three.md"
+        r.crumb("A/")
+        assert r.a.s.top == "A/" && r.a.s.tree_pick == "A/B/C/"
+        r.crumb("up")
+        assert r.a.s.top.is_empty() && r.a.s.tree_pick == "A/"
+        r.apply(.ShowOnly("A/B/"))
+        r.frames(2)
+        r.crumb("all")
+        assert r.a.s.top == ""
+        assert r.listed() == "A/ Z/ Top.md"
+        r.sh.close()
+    }
+}
+
+test "the shortcuts go into a folder and out again" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = nested(t.path())?
+        // From the page: the folder of the note, and back.
+        r.a.s.open_note("A/B/two.md", .None)
+        r.send_tick()
+        r.key(.Char { ch: 'e' }, CTRL_CMD)
+        assert r.a.s.top == "A/B/"
+        r.key(.Char { ch: 'e' }, CTRL_CMD)
+        assert r.a.s.top.is_empty()
+        // At the top there is no folder to show.
+        r.a.s.open_note("Top.md", .None)
+        r.send_tick()
+        r.key(.Char { ch: 'e' }, CTRL_CMD)
+        assert r.a.s.top.is_empty() && r.a.s.toast.contains("Pick a folder")
+        // From the list: the folder picked, twice for there and back, and deeper once a row is picked.
+        r.key(.Char { ch: 'e' }, ui.Mods { cmd: true, shift: true })
+        r.key(.Home, ui.Mods {})
+        r.key(.Char { ch: 'e' }, CTRL_CMD)
+        assert r.a.s.top == "A/"
+        r.key(.Char { ch: 'e' }, CTRL_CMD)
+        assert r.a.s.top.is_empty() && r.a.s.tree_pick == "A/"
+        r.key(.Char { ch: 'e' }, CTRL_CMD)
+        r.key(.Home, ui.Mods {})
+        r.key(.Char { ch: 'e' }, CTRL_CMD)
+        assert r.a.s.top == "A/B/"
+        r.key(.Up, CTRL_CMD)
+        assert r.a.s.top == "A/"
+        r.a.s.show_only("A/B/C/")
+        r.key(.Char { ch: 'e' }, ui.Mods { cmd: true, ctrl: true, opt: true })
+        assert r.a.s.top.is_empty()
+        r.sh.close()
+    }
+}
+
+test "the palette has the commands for it, and those for the way back only when there is one" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = nested(t.path())?
+        r.a.s.open_note("A/B/two.md", .None)
+        r.send_tick()
+        r.cmd('p')
+        r.type("all folders")
+        for it in r.a.s.items { assert it.label != "Show all folders in file list" }
+        r.key(.Escape, ui.Mods {})
+        r.cmd('p')
+        r.type("show only")
+        assert r.a.s.items[0].label == "Show only this folder in file list" && r.a.s.items[0].keys == "⌃⌘E"
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.top == "A/B/" && r.a.s.panel is .None
+        r.cmd('p')
+        r.type("folder above")
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.top == "A/"
+        r.cmd('p')
+        r.type("all folders")
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.top.is_empty()
+        r.sh.close()
+    }
+}
+
+test "notes from elsewhere leave the folder on top, unless they are asked for in the list" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = nested(t.path())?
+        r.a.s.show_only("A/")
+        r.a.s.open_note("Z/last.md", .None)
+        r.send_tick()
+        assert r.a.s.top == "A/" && r.a.s.open_folders.is_empty()
+        r.a.s.open_note("A/B/two.md", .None)
+        r.send_tick()
+        // Only what is inside unfolds.
+        assert r.listed() == "A/B/ A/B/C/ A/B/two.md A/one.md" && !r.a.s.open_folders.contains("A/")
+        r.a.s.open_note("Z/last.md", .None)
+        r.key(.Char { ch: 'j' }, ui.Mods { cmd: true, shift: true })
+        assert r.a.s.top.is_empty() && r.listed().contains("Z/last.md")
+        // A new note starts in the folder on top.
+        r.a.s.show_only("A/B/")
+        r.cmd('n')
+        assert r.a.s.panel is .NewNote && r.a.s.query == "A/B/"
+        r.type("new")
+        r.key(.Enter, ui.Mods {})
+        assert std.sys.Fs.exists("${r.dir}/A/B/new.md")? && r.a.s.top == "A/B/"
+        r.sh.close()
+    }
+}
+
+test "the folder on top is remembered, and given up when it has no notes" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = nested(t.path())?
+        r.a.s.show_only("A/B/C/")
+        let was = Session.decode(r.a.s.session().encode())
+        assert was.top == "A/B/C/"
+        r.a.s.set_top("")
+        r.a.s.put_on(was)
+        assert r.a.s.top == "A/B/C/" && r.listed() == "A/B/C/three.md"
+        std.sys.Fs.remove("${r.dir}/A/B/C/three.md")?
+        r.a.s.disk_changed()
+        assert r.a.s.top == "A/B/" && r.listed() == "A/B/two.md"
+        r.sh.close()
+    }
+}

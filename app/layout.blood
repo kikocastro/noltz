@@ -1,0 +1,1159 @@
+/// Live-preview layout. Each line of the note becomes one `Box`: wrapped rows of styled segments.
+/// Markdown punctuation is dropped from every line except the ones being edited, so the page reads
+/// as finished text and turns into source under the caret.
+///
+/// Only lines near the viewport are laid out. The others carry an estimated height until they
+/// scroll in, so opening a long note costs the same as opening a short one.
+namespace app
+
+@derive(Copy, Eq)
+/// `Tag` and `Code` are for types and numbers in fenced code; `Topic` is a #tag and `Mono` inline code.
+pub enum Ink { Text, Muted, Faint, Accent, Link, Tag, Code, Strike, Keyword, Str, Func, Bad, Topic, Mono, Callout(core.md.Callout) }
+
+/// A run of one style on one row. `x` is relative to the text column, `start..end` are bytes.
+@derive(Copy)
+pub struct Seg {
+    pub x: f32, pub w: f32, pub start: u32, pub end: u32
+    pub face: u8, pub size: f32, pub ink: Ink
+    pub mark: bool = false, pub strike: bool = false, pub chip: bool = false
+    pub target_start: u32 = 0, pub target_end: u32 = 0
+}
+
+/// `to`: a place in what the image or embed `pic` is written as.
+@derive(Copy)
+pub struct Row { pub y: f32, pub h: f32, pub first: u32, pub end: u32, pub pic: bool = false, pub to: u32 = 0 }
+
+/// An image on a row of its own. `y` is from the line's top.
+@derive(Copy)
+pub struct Pic { pub id: u64, pub y: f32, pub w: f32, pub h: f32 }
+
+/// A place to click in the properties. `Blank` is a value not filled in, `New` adds a property, and
+/// `Input` is where the text field goes.
+@derive(Copy, Eq)
+pub enum Part { Tick(bool), Value, Blank, Chip, Less, More, Earlier, Later, New, Input }
+
+/// `x` is from the text column, `y` from the line's top.
+@derive(Copy)
+pub struct Spot { pub part: Part, pub prop: u64 = 0, pub item: u64 = 0, pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// The value in the text field: an item of a property, or one past its last to add one. `w` is the
+/// width of its text.
+@derive(Copy, Eq)
+pub struct Slot { pub prop: u64, pub item: u64, pub w: f32 }
+
+pub struct LineBox {
+    pub ready: bool = false
+    pub source: bool = false
+    pub h: f32
+    pub top: f32 = 0.0
+    pub inset: f32 = 0.0
+    /// Width of the table this row is in, and its cells if it shows them; see `grid.blood`.
+    pub wide: f32 = 0.0
+    pub cells: Vec<CellBox> = []
+    pub kind: core.md.Line
+    pub rows: Vec<Row> = []
+    pub segs: Vec<Seg> = []
+    /// Colours of a line of code, drawn instead of `segs`; none if it has a single colour. The rest
+    /// is what `code.blood` needs to find them.
+    pub tints: Vec<Tint> = []
+    pub tinted: bool = false
+    pub known: bool = false
+    pub linked: bool = false
+    pub lexer: Option<syntax.Lexer> = .None
+    pub pics: Vec<Pic> = []
+    /// Names an image, shown or not.
+    pub has_image: bool = false
+    /// Other notes shown here; see `embeds.blood`.
+    pub embeds: Vec<Embed> = []
+    pub spots: Vec<Spot> = []
+    /// The first line of a callout without a title: its first segment is the type, drawn as a name.
+    pub named: bool = false
+    /// Folded: one past the last line it hides, else 0. `away`: hidden by such a line above.
+    pub fold_to: u64 = 0
+    /// On a table's heading: the mark its column widths were last looked up under.
+    pub chosen: u64 = 0
+    pub away: bool = false
+    /// In a block that shows a drawing; see `drawings.blood`. The opening fence has the `drawing`.
+    pub role: Role = .Plain
+    pub drawing: Vec<Drawing> = []
+    /// Where the text of a `Foot` ends.
+    pub foot: f32 = 0.0
+}
+
+/// What the title was last made for.
+@derive(Eq)
+priv struct Titled { name: str = "", width: f32 = 0.0, size: f32 = 0.0, font: Font = .Sans }
+
+pub struct Layout {
+    pub lines: Vec<LineBox> = []
+    /// `tops[i]` is the top of line `i`; one longer than `lines`.
+    pub tops: Vec<f32> = []
+    pub width: f32 = 0.0
+    /// Width of the pane, but for a little on both sides; 0 inside an embed.
+    pub room: f32 = 0.0
+    pub size: f32 = 16.0
+    pub font: Font = .Sans
+    /// The note's name in rows, painted above the first line, and the room it takes. Empty if the note
+    /// has a title of its own.
+    pub title: Vec<str> = []
+    pub lead: f32 = 0.0
+    priv titled: Titled = Titled {}
+    /// The caret or the selection is on lines `source_from..source_to`. They show their Markdown if `markdown`
+    /// is on; see `is_source`.
+    pub markdown: bool = false
+    pub source_from: u64 = 0
+    pub source_to: u64 = 0
+    /// Lines `0..front_end` are properties, `---` lines included; 0 while they are not closed.
+    pub front_end: u64 = 0
+    /// What those lines say.
+    pub props: Vec<core.props.Prop> = []
+    priv slot: Option<Slot> = .None
+    /// What each image target in this note leads to; `.None` shows its name.
+    pub pictures: Map<str, Option<Found>> = Map.new<str, Option<Found>>()
+    /// Targets met on a line and not in `pictures` yet. Whoever calls `settle` looks them up.
+    pub unknown: Vec<(u64, str)> = []
+    /// Embeds met on a line and missing or out of date. Whoever calls `settle` builds them.
+    pub wanted: Vec<Wanted> = []
+    /// `State.news` when the embeds were last checked.
+    pub news: u64 = 0
+    /// The line of the note that line 0 is, for a part of one.
+    pub first_shown: u64 = 0
+    priv folded: bool = false
+    /// Whether any line has a `fold_to`; see `folds.blood`.
+    pub any_fold: bool = false
+    /// The headings, for the table of contents. Edits keep them current while `listed`.
+    pub headings: Vec<core.outline.Heading> = []
+    pub listed: bool = false
+    /// Blocks that show a drawing, in order.
+    pub framed: Vec<Framed> = []
+    pub dark: bool = true
+    /// The caret opened or closed one of them, so the lines around it may move.
+    pub turned: bool = false
+    /// Typing has rested. `late`: a drawing waits for that.
+    pub rested: bool = true
+    pub late: bool = false
+    /// The opening lines of `tasks` blocks that need their list. Whoever calls `settle` makes them.
+    pub asked: Vec<u64> = []
+    /// `State.tasks.no` when they were last checked.
+    pub tasks_no: u64 = 0
+    priv spans: Vec<core.md.Span> = []
+    priv tokens: Vec<syntax.Span> = []
+    /// The cell with the caret, and the row that is typed as text; see `grid.blood`.
+    /// Column widths chosen for this note's tables.
+    pub chosen: Vec<TableWidths> = []
+    pub live: Option<Live> = .None
+    pub by_hand: Option<u64> = .None
+    /// Widths and alignment of the columns of the table on lines `cols_from..cols_to`; nothing when both are
+    /// 0, and no alignments if those lines are no table.
+    priv cols: Vec<f32> = []
+    priv aligns: Vec<core.table.Align> = []
+    pub cell_pad: f32 = 0.0
+    priv cols_from: u64 = 0
+    priv cols_to: u64 = 0
+}
+
+priv fn blank_line() -> core.md.Line { core.md.Line { block: .Blank, indent: 0, content: 0 } }
+
+priv fn guess_height(chars: u64, kind: core.md.Line, width: f32, size: f32) -> f32 {
+    if kind.block is .Blank { return size * BLANK }
+    if kind.block is .Fence { return size * FENCE_ROW }
+    let scale: f32 = match kind.block { .Heading(n) => heading_scale(n), _ => 1.0 }
+    let per_row = std.num.max(8.0, width / (size * scale * 0.5))
+    let rows = (chars.to_f32() / per_row).to_u64() + 1
+    rows.to_f32() * size * scale * LEADING
+}
+
+/// Re-reads block structure from `first`. Fences and front matter can change every line below, so
+/// it runs on until the state it carries matches what the old lines were built from.
+pub fn Layout.rebuild(mut l: Layout, b: core.buffer.Buffer) {
+    l.lines.clear()
+    l.any_fold = false
+    l.listed = false
+    l.cols_to = 0
+    let carry: core.md.Carry = .Start
+    let framer = Framer {}
+    for i in 0..b.line_count() {
+        let text = b.line(i)
+        let kind = core.md.scan_line(text, mut carry)
+        framer.see(i, text, kind, carry)
+        l.lines.push(LineBox { h: guess_height(text.len(), kind, l.width, l.size), kind })
+    }
+    l.frame(move framer, (0, 0))
+    l.mark_front(b, 0)
+    l.restack()
+}
+
+/// Applies one edit: replaces the touched boxes, then rescans kinds cheaply below them.
+pub fn Layout.apply(mut l: Layout, b: core.buffer.Buffer, c: core.buffer.Change) {
+    l.open_over(c.first, c.first + c.old)
+    if c.old != c.new {
+        // Keep the boxes around the edit: they hold real heights, so nothing on screen jumps.
+        let old = std.mem.replace(mut l.lines, [])
+        let i: u64 = 0
+        for x in move old {
+            if i == c.first { l.push_blank(c.new) }
+            if i < c.first || i >= c.first + c.old { l.lines.push(move x) }
+            i += 1
+        }
+        if c.first >= i { l.push_blank(c.new) }
+        if c.first > 0 && c.first <= l.lines.len() { l.lines[c.first - 1].linked = false }
+    }
+    let carry: core.md.Carry = .Start
+    // Whether the block of code that line `i` is in changed above it.
+    let stale = false
+    let turned: Vec<(u64, core.md.Line)> = []
+    let framer = Framer {}
+    for i in 0..b.line_count() {
+        let text = b.line(i)
+        let kind = core.md.scan_line(text, mut carry)
+        framer.see(i, text, kind, carry)
+        let touched = i >= c.first && i < c.first + c.new
+        let differs = touched || kind != l.lines[i].kind
+        if differs || i == c.first { stale = true } else if kind.block is .Fence { stale = false }
+        if stale { l.lines[i].known = false }
+        if differs {
+            if l.listed { turned.push((i, kind)) }
+            l.lines[i].linked = false
+            l.lines[i].kind = kind
+            if !l.lines[i].ready { l.lines[i].h = guess_height(text.len(), kind, l.width, l.size) }
+            l.lines[i].ready = false
+        }
+    }
+    if l.listed { core.outline.follow(mut l.headings, b, c, turned) }
+    // A blank line is lower below a heading, a block of code apart from one right above, and what is above these may have changed.
+    for i in [c.first, c.first + c.new] { if i < l.lines.len() && l.lines[i].kind.block is .Blank | .Fence { l.lines[i].ready = false } }
+    // A cell can widen its column, so an edit in a table lays out the whole table again.
+    l.cols_to = 0
+    // One line more on either side: it can join or lose what makes it a table.
+    for i in std.num.max(c.first, 1) - 1..std.num.min(c.first + c.new + 1, l.lines.len()) {
+        if !(l.lines[i].kind.block is .Table) { continue }
+        let (from, to) = l.table_around(i)
+        for k in from..to { l.lines[k].ready = false }
+    }
+    l.frame(move framer, (c.first, c.first + c.new + 1))
+    l.refold(b)
+    l.mark_front(b, c.first)
+    l.restack()
+}
+
+priv fn Layout.push_blank(mut l: Layout, n: u64) {
+    for _ in 0..n { l.lines.push(LineBox { h: l.size * BLANK, kind: blank_line() }) }
+}
+
+/// Finds where the properties end, reads them if line `touched` is one, and folds them if they should be.
+priv fn Layout.mark_front(mut l: Layout, b: core.buffer.Buffer, touched: u64) {
+    let end: u64 = 0
+    if l.lines.len() > 0 && l.lines[0].kind.block is .Front {
+        let k: u64 = 1
+        while k < l.lines.len() && l.lines[k].kind.block is .Front { k += 1 }
+        if k > 1 && b.line(k - 1).trim() == "---" { end = k }
+    }
+    if touched < std.num.max(end, l.front_end) {
+        l.props = core.props.read(b, end)
+        // What one line shows can depend on the others, as in a list.
+        for i in 0..end { l.lines[i].ready = false }
+    }
+    if end != l.front_end {
+        let was = l.front_end
+        l.front_end = end
+        l.redo_front(std.num.max(was, end))
+    }
+    for i in 1..l.first_line() { l.lines[i].h = 0.0 }
+}
+
+priv fn Layout.redo_front(mut l: Layout, to: u64) {
+    for i in 0..std.num.min(to, l.lines.len()) {
+        l.lines[i].ready = false
+        l.lines[i].h = if l.hidden(i) { 0.0 } else { l.size * FIELD_ROW }
+    }
+}
+
+pub fn Layout.fold(mut l: Layout, on: bool) {
+    if l.folded == on { return }
+    l.folded = on
+    l.redo_front(l.front_end)
+    l.restack()
+}
+
+/// The first line the caret can be on: the one below the properties when they are folded.
+pub fn Layout.first_line(l: Layout) -> u64 { if l.folded && l.front_end < l.lines.len() { l.front_end } else { 0 } }
+
+priv fn Layout.hidden(l: Layout, i: u64) -> bool { i > 0 && i < l.first_line() }
+
+/// Whether line 0 is drawn as the "Properties" header.
+pub fn Layout.has_header(l: Layout) -> bool { l.front_end > 0 && !l.lines[0].source }
+/// Whether `y`, from the top of the page, is on that header.
+pub fn Layout.on_header(l: Layout, y: f32) -> bool { l.has_header() && y >= l.tops[0] && y < l.tops[0] + l.lines[0].h }
+pub fn Layout.is_folded(l: Layout) -> bool { l.first_line() > 0 }
+
+pub fn Layout.restack(mut l: Layout) {
+    l.tops.clear()
+    let y = l.lead
+    for i in 0..l.lines.len() {
+        l.tops.push(y)
+        y += l.lines[i].h
+    }
+    l.tops.push(y)
+}
+
+/// Puts `name` above the text, unless the text starts with a heading of level 1: then that is the title.
+pub fn Layout.set_title(mut l: Layout, name: str, mut r: Ruler) needs { ui.WindowHost } {
+    let k = l.front_end
+    while k < l.lines.len() && k < l.front_end + 8 && l.lines[k].kind.block is .Blank { k += 1 }
+    let own = k < l.lines.len() && l.lines[k].kind.block is .Heading(1)
+    let want = Titled { name: if own { "" } else { name.clone() }, width: l.width, size: l.size, font: l.font }
+    if l.titled == want { return }
+    let face = l.font.face(ui.FACE_BOLD)
+    let size = l.font.size(face, l.size * TITLE)
+    let b: [u8] = want.name
+    let end = b.len().to_u32()
+    let at: u32 = 0
+    let x: f32 = 0.0
+    let row: u32 = 0
+    l.title.clear()
+    while at < end {
+        let stop = word_end(b, at, end)
+        let w = r.width(b[at.to_u64()..trim_end(b, at, stop).to_u64()], face, size)
+        if x > 0.0 && x + w > l.width { l.title.push(name[row.to_u64()..at.to_u64()].clone()); row = at; x = 0.0 }
+        if w > l.width {
+            stop = fit(name, at, stop, l.width, face, size, mut r)
+            if stop < end { l.title.push(name[row.to_u64()..stop.to_u64()].clone()); row = stop; x = 0.0; at = stop; continue }
+        }
+        x += r.width(b[at.to_u64()..stop.to_u64()], face, size)
+        at = stop
+    }
+    if row < end { l.title.push(name[row.to_u64()..].clone()) }
+    l.lead = if l.title.is_empty() { 0.0 } else { l.title.len().to_f32() * l.size * TITLE * HEADING_LEADING + l.size * TITLE_GAP }
+    l.titled = move want
+    l.restack()
+}
+
+/// Where the caret `c` on line `i` is, as top and height, for scrolling to it: with the title, if that
+/// is right above it and both fit in `h`.
+pub fn Layout.caret_span(l: Layout, i: u64, c: ui.Rect, h: f32) -> (f32, f32) {
+    let y = l.tops[i] + c.y
+    if l.lead > 0.0 && i == l.first_line() && y + c.h < h / 2.0 { (0.0, y + c.h) } else { (y, c.h) }
+}
+
+pub fn Layout.height(l: Layout) -> f32 { if l.tops.len() == 0 { 0.0 } else { l.tops[l.tops.len() - 1] } }
+
+/// The line drawn at `y`.
+pub fn Layout.line_at(l: Layout, y: f32) -> u64 {
+    if l.lines.len() == 0 { return 0 }
+    let lo: u64 = 0
+    let hi: u64 = l.lines.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.tops[mid] <= y { lo = mid } else { hi = mid }
+    }
+    l.in_sight(lo)
+}
+
+pub fn Layout.resize(mut l: Layout, width: f32, size: f32) -> bool {
+    if l.width == width && l.size == size { return false }
+    l.width = width
+    l.size = size
+    l.cols_to = 0
+    for i in 0..l.lines.len() { l.lines[i].ready = false }
+    true
+}
+
+/// Forgets every measurement, for when the fonts behind them change.
+pub fn Layout.forget(mut l: Layout) {
+    l.doubt_drawings()
+    // Lists are text too.
+    let _ = l.doubt_tasks()
+    l.remeasure()
+}
+
+/// Lays out everything set in the font of the page again, which drawings are not.
+pub fn Layout.remeasure(mut l: Layout) {
+    l.doubt_embeds()
+    l.cols_to = 0
+    for i in 0..l.lines.len() { l.lines[i].ready = false }
+}
+
+/// Looks for every image again, for when files come and go.
+pub fn Layout.forget_pictures(mut l: Layout) {
+    l.pictures = Map.new()
+    l.doubt_embeds()
+    for i in 0..l.lines.len() { if l.lines[i].has_image { l.lines[i].ready = false } }
+}
+
+/// Says where `target`, met on line `i`, leads. The line is laid out again if that is an image.
+pub fn Layout.know_picture(mut l: Layout, i: u64, target: str, found: Option<Found>) {
+    l.pictures.insert(target.clone(), found)
+    if found is .None || i >= l.lines.len() { return }
+    l.lines[i].ready = false
+    l.lines[i].rows.clear()
+}
+
+/// Says that the caret or the selection is on lines `from..to`, which may show their Markdown.
+pub fn Layout.show_source(mut l: Layout, from: u64, to: u64) {
+    if l.source_from == from && l.source_to == to { return }
+    for i in l.source_from..std.num.min(l.source_to, l.lines.len()) {
+        if (i < from || i >= to) && l.is_source(i) { l.lines[i].ready = false }
+    }
+    l.source_from = from
+    l.source_to = to
+    for i in from..std.num.min(to, l.lines.len()) {
+        if !l.lines[i].source && l.is_source(i) { l.lines[i].ready = false }
+    }
+    l.follow_caret()
+}
+
+/// Whether those lines show their Markdown.
+pub fn Layout.show_markdown(mut l: Layout, on: bool) {
+    if l.markdown == on { return }
+    l.markdown = on
+    for i in l.source_from..std.num.min(l.source_to, l.lines.len()) { l.lines[i].ready = false }
+    if l.live is .Some(v) && v.line < l.lines.len() { l.lines[v.line].ready = false }
+}
+
+/// Makes room for a text field at `slot`, and shows the value there again when it is gone.
+pub fn Layout.show_slot(mut l: Layout, slot: Option<Slot>) {
+    if l.slot == slot { return }
+    for s in [l.slot, slot] {
+        if s is .Some(at) && l.line_of(at.prop, at.item) is .Some(i) { l.lines[i].ready = false }
+    }
+    l.slot = slot
+}
+
+/// The line that item `item` of property `prop` is on, or goes on if it is to be added.
+pub fn Layout.line_of(l: Layout, prop: u64, item: u64) -> Option<u64> {
+    if prop >= l.props.len() { return .None }
+    let n = l.props[prop].items.len()
+    let line = if n == 0 { l.props[prop].line } else { l.props[prop].items[std.num.min(item, n - 1)].line }
+    if line < l.lines.len() { .Some(line) } else { .None }
+}
+
+/// The property that line `i` belongs to.
+priv fn Layout.prop_on(l: Layout, i: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = l.props.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.props[mid].to <= i { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < l.props.len() && l.props[lo].line <= i { .Some(lo) } else { .None }
+}
+
+/// What can be clicked at a point in line `i`; the smallest thing wins.
+pub fn Layout.spot_at(l: Layout, i: u64, x: f32, y: f32) -> Option<Spot> {
+    let found: Option<Spot> = .None
+    if i >= l.lines.len() { return found }
+    for q in l.lines[i].spots {
+        if x < q.x || x >= q.x + q.w || y < q.y || y >= q.y + q.h { continue }
+        if found is .Some(f) && f.w <= q.w { continue }
+        found = .Some(q)
+    }
+    found
+}
+
+priv const ABOVE: f32 = 400.0
+
+/// Lays out every line that shows between `top` and `bottom`. Returns how far the content above
+/// `top` moved, so the caller can keep what is on screen still.
+pub fn Layout.settle(mut l: Layout, b: core.buffer.Buffer, mut r: Ruler, top: f32, bottom: f32) -> f32 needs { ui.WindowHost } {
+    let (shift, from, to) = l.place(b, mut r, top, bottom)
+    l.tint(b, mut r, from, to)
+    shift
+}
+
+/// `settle` without the colours of code, which are to be read once a turn. Also returns the lines it
+/// went through.
+pub fn Layout.place(mut l: Layout, b: core.buffer.Buffer, mut r: Ruler, top: f32, bottom: f32) -> (f32, u64, u64) needs { ui.WindowHost } {
+    if l.lines.len() == 0 { return (0.0, 0, 0) }
+    let shift: f32 = 0.0
+    let changed = false
+    // Some way above too, so that a line has its real height before it scrolls in from there.
+    let i = l.line_at(std.num.max(0.0, top - ABOVE))
+    let from = i
+    let y = l.tops[i]
+    while i < l.lines.len() && y < bottom + shift {
+        if l.lines[i].away { i += 1; continue }
+        if !l.lines[i].ready {
+            let before = l.lines[i].h
+            let guessed = l.lines[i].rows.is_empty()
+            l.lay(b, i, mut r)
+            let grew = l.lines[i].h - before
+            if grew != 0.0 {
+                changed = true
+                // A line cut by the top edge that only had a guess: keep what is below it still.
+                if y + before <= top + shift || (guessed && y < top + shift) { shift += grew }
+            }
+        }
+        y += l.lines[i].h
+        i += 1
+    }
+    if changed { l.restack() }
+    (shift, from, i)
+}
+
+/// Measure the exact peer rows of a split review. The right page can wrap sooner,
+/// so a pixel range alone may stop short of the last row visible on the left.
+fn Layout.place_peer(mut l: Layout, b: core.buffer.Buffer, mut r: Ruler, from: u64, to: u64) needs { ui.WindowHost } {
+    let changed = false
+    for i in from..to {
+        if l.lines[i].ready { continue }
+        let h = l.lines[i].h
+        l.lay(b, i, mut r)
+        if l.lines[i].h != h { changed = true }
+    }
+    if changed { l.restack() }
+    l.tint(b, mut r, from, to)
+}
+
+/// Lays out line `i` even if it is off screen, for the caret.
+pub fn Layout.ensure(mut l: Layout, b: core.buffer.Buffer, mut r: Ruler, i: u64) needs { ui.WindowHost } {
+    if i >= l.lines.len() || l.lines[i].ready { return }
+    l.lay(b, i, mut r)
+    l.restack()
+}
+
+/// Lays out lines `0..=i`, so that `tops` is right down to there.
+pub fn Layout.ensure_to(mut l: Layout, b: core.buffer.Buffer, mut r: Ruler, i: u64) needs { ui.WindowHost } {
+    for n in 0..std.num.min(i + 1, l.lines.len()) { if !l.lines[n].ready { l.lay(b, n, mut r) } }
+    l.restack()
+}
+
+priv fn Layout.lay(mut l: Layout, b: core.buffer.Buffer, i: u64, mut r: Ruler) needs { ui.WindowHost } {
+    if l.lines[i].away { return }
+    if l.lines[i].role != .Plain { l.renew(b, i, mut r) }
+    let fold_to = l.lines[i].fold_to
+    let role = l.lines[i].role
+    let drawing = std.mem.replace(mut l.lines[i].drawing, [])
+    l.lay_kind(b, i, mut r)
+    l.lines[i].fold_to = fold_to
+    l.lines[i].role = role
+    l.lines[i].drawing = move drawing
+    l.fit_drawing(i)
+}
+
+priv fn Layout.lay_kind(mut l: Layout, b: core.buffer.Buffer, i: u64, mut r: Ruler) needs { ui.WindowHost } {
+    let source = l.is_source(i)
+    if l.hidden(i) {
+        l.lines[i] = LineBox { ready: true, h: 0.0, kind: l.lines[i].kind }
+        return
+    }
+    if l.lines[i].role is .Shown | .Hidden {
+        l.lines[i] = LineBox { ready: true, h: 0.0, kind: l.lines[i].kind, known: l.lines[i].known, linked: l.lines[i].linked, lexer: l.lines[i].lexer }
+        return
+    }
+    if i < l.front_end && (!source || i < l.first_line()) { l.lay_property(i, b.line(i), mut r); return }
+    if l.lines[i].kind.block is .Table { l.lay_table_row(b, i, mut r) } else { l.lay_line(i, b.line(i), mut r) }
+}
+
+/// The parts of a line of properties, put in rows one after the other.
+priv struct Filler { out: LineBox, left: f32, room: f32, line_h: f32, x: f32 = 0.0, y: f32 = 0.0, first: u32 = 0 }
+
+/// Goes to the next row if `w` does not fit in this one.
+priv fn Filler.fit_in(mut f: Filler, w: f32) {
+    if f.x == 0.0 || f.x + w <= f.room { return }
+    f.end_row()
+}
+
+priv fn Filler.end_row(mut f: Filler) {
+    let end = f.out.segs.len().to_u32()
+    f.out.rows.push(Row { y: f.y, h: f.line_h, first: f.first, end })
+    f.first = end
+    f.y += f.line_h
+    f.x = 0.0
+}
+
+priv fn Filler.spot(mut f: Filler, part: Part, prop: u64, item: u64, x: f32, w: f32) {
+    f.out.spots.push(Spot { part, prop, item, x: f.left + x, y: f.y, w, h: f.line_h })
+}
+
+priv const CHIP_PAD: f32 = 0.45
+/// Room for the × of a chip, and for each other small button.
+priv const TINY: f32 = 1.15
+
+/// The line of a property that is understood, or of one item of its list.
+priv fn Layout.lay_fields(mut l: Layout, i: u64, k: u64, line: str, mut r: Ruler) needs { ui.WindowHost } {
+    let line_h = l.size * FIELD_ROW
+    let size = l.size * FIELD
+    let pad = l.size * CHIP_PAD
+    let tiny = l.size * TINY
+    let face: u8 = ui.FACE_REGULAR
+    let left = std.num.min(l.size * 9.0, l.width * 0.38)
+    let f = Filler { out: LineBox { ready: true, h: line_h, kind: l.lines[i].kind }, left, room: std.num.max(40.0, l.width - left), line_h }
+    let open: Option<Slot> = if l.slot is .Some(s) && s.prop == k { l.slot } else { .None }
+    if i == l.props[k].line {
+        let end = l.props[k].name.len().to_u32()
+        let cut = fit(line, 0, end, left - 12.0, face, size, mut r)
+        f.out.segs.push(Seg { x: 0.0, w: r.width(line[..cut.to_u64()], face, size), start: 0, end: cut, face, size, ink: .Muted })
+    }
+    let n = l.props[k].items.len()
+    let b: [u8] = line
+    if l.props[k].kind is .List {
+        for m in 0..n {
+            if l.props[k].items[m].line != i { continue }
+            if open is .Some(s) && s.item == m { f.input(s); continue }
+            let (at, to) = bare_range(b, l.props[k].items[m])
+            let link = is_link(line[at.to_u64()..to.to_u64()])
+            if link && b[at.to_u64()] == '[' { at += 2; to -= 2 }
+            let most = f.room - pad - tiny
+            let w = r.width(line[at.to_u64()..to.to_u64()], face, size)
+            if w > most && at < to {
+                to = fit(line, at, to, most, face, size, mut r)
+                w = r.width(line[at.to_u64()..to.to_u64()], face, size)
+            }
+            let whole = pad + w + tiny
+            f.fit_in(whole)
+            f.out.segs.push(Seg { x: left + f.x + pad, w, start: at, end: to, face, size, ink: if link { .Link } else { .Topic } })
+            f.spot(.Chip, k, m, f.x, whole)
+            f.spot(.Less, k, m, f.x + whole - tiny, tiny)
+            f.x += whole + 6.0
+        }
+        if l.line_of(k, n) == .Some(i) {
+            if open is .Some(s) && s.item == n { f.input(s) } else {
+                f.fit_in(tiny + 4.0)
+                f.spot(.More, k, n, f.x, tiny + 4.0)
+            }
+        }
+    } else if open is .Some(s) && !(l.props[k].kind is .Check) {
+        f.input(Slot { w: f.room, ..s })
+    } else if l.props[k].kind is .Check {
+        f.spot(.Tick(l.props[k].is_on()), k, 0, 0.0, l.size + 6.0)
+    } else if l.props[k].items[0].text.is_empty() {
+        f.spot(.Blank, k, 0, 0.0, f.room)
+    } else {
+        let (at, to) = bare_range(b, l.props[k].items[0])
+        let link = is_link(line[at.to_u64()..to.to_u64()])
+        if link && b[at.to_u64()] == '[' { at += 2; to -= 2 }
+        while at < to {
+            let stop = word_end(b, at, to)
+            let solid = trim_end(b, at, stop)
+            let w = r.width(line[at.to_u64()..solid.to_u64()], face, size)
+            f.fit_in(w)
+            if w > f.room { stop = fit(line, at, solid, f.room, face, size, mut r) }
+            let whole = r.width(line[at.to_u64()..stop.to_u64()], face, size)
+            f.out.segs.push(Seg { x: left + f.x, w: whole, start: at, end: stop, face, size, ink: if link { .Link } else { .Text } })
+            f.x += whole
+            at = stop
+        }
+        if l.props[k].kind is .Date {
+            f.x += 8.0
+            f.fit_in(tiny * 2.0)
+            f.spot(.Earlier, k, 0, f.x, tiny)
+            f.spot(.Later, k, 0, f.x + tiny, tiny)
+        }
+        f.out.spots.push(Spot { part: .Value, prop: k, x: left, y: 0.0, w: f.room, h: f.y + line_h })
+    }
+    f.end_row()
+    f.out.h = f.y
+    l.lines[i] = move f.out
+}
+
+/// Leaves room for the text field.
+priv fn Filler.input(mut f: Filler, s: Slot) {
+    let w = std.num.min(f.room, std.num.max(110.0, s.w + 28.0))
+    f.fit_in(w)
+    f.spot(.Input, s.prop, s.item, f.x, w)
+    f.x += w + 6.0
+}
+
+/// The bytes of an item without its quotes.
+priv fn bare_range(b: [u8], it: core.props.Item) -> (u32, u32) {
+    let quoted = it.end >= it.start + 2 && (b[it.start] == '"' || b[it.start] == '\'')
+    let d: u64 = if quoted { 1 } else { 0 }
+    ((it.start + d).to_u32(), (it.end - d).to_u32())
+}
+
+/// A link to follow: `[[a note]]`, whole, or an address.
+priv fn is_link(value: str) -> bool {
+    (value.starts_with("[[") && value.ends_with("]]") && value.len() > 4) || value.starts_with("http://") || value.starts_with("https://")
+}
+
+/// One line of the properties as a name and a value; lists show each item apart. The first line
+/// is left empty for the header, and the last for a rule.
+priv fn Layout.lay_property(mut l: Layout, i: u64, line: str, mut r: Ruler) needs { ui.WindowHost } {
+    let line_h = l.size * FIELD_ROW
+    let out = LineBox { ready: true, h: line_h, kind: l.lines[i].kind }
+    if i == 0 || i + 1 == l.front_end {
+        out.h = if i == 0 { l.size * 2.0 } else { l.size * 1.3 }
+        out.rows.push(Row { y: 0.0, h: out.h, first: 0, end: 0 })
+        if i == 0 && !l.is_folded() {
+            let w = l.size * 6.6
+            out.spots.push(Spot { part: .New, x: l.width - w, y: 0.0, w, h: out.h })
+        }
+        l.lines[i] = move out
+        return
+    }
+    if l.prop_on(i) is .Some(k) && !(l.props[k].kind is .Raw) {
+        let own = i == l.props[k].line
+        for it in l.props[k].items { if it.line == i { own = true } }
+        // A comment inside a list is not part of it.
+        if own { l.lay_fields(i, k, line, mut r); return }
+    }
+    let size = l.size * FIELD
+    let b: [u8] = line
+    let p = split_property(line)
+    let left = std.num.min(l.size * 9.0, l.width * 0.38)
+    if p.name > 0 {
+        let cut = fit(line, 0, p.name, left - 12.0, ui.FACE_REGULAR, size, mut r)
+        let w = r.width(line[..cut.to_u64()], ui.FACE_REGULAR, size)
+        out.segs.push(Seg { x: 0.0, w, start: 0, end: cut, face: ui.FACE_REGULAR, size, ink: .Muted })
+    }
+    let room = std.num.max(40.0, l.width - left)
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let first: u32 = 0
+    for (from, end) in p.values {
+        let at = from
+        let to = end
+        let value = line[from.to_u64()..end.to_u64()]
+        let link = value.starts_with("[[") || value.starts_with("http")
+        if value.starts_with("[[") && value.ends_with("]]") && value.len() > 4 { at += 2; to -= 2 }
+        while at < to {
+            // An item of a list stays whole; other text wraps between words.
+            let stop = if p.list { to } else { word_end(b, at, to) }
+            let solid = trim_end(b, at, stop)
+            let w = r.width(line[at.to_u64()..solid.to_u64()], ui.FACE_REGULAR, size)
+            if x > 0.0 && x + w > room {
+                out.rows.push(Row { y, h: line_h, first, end: out.segs.len().to_u32() })
+                first = out.segs.len().to_u32()
+                y += line_h
+                x = 0.0
+            }
+            if w > room { stop = fit(line, at, solid, room, ui.FACE_REGULAR, size, mut r) }
+            let whole = r.width(line[at.to_u64()..stop.to_u64()], ui.FACE_REGULAR, size)
+            out.segs.push(Seg { x: left + x, w: whole, start: at, end: stop, face: ui.FACE_REGULAR, size, ink: if link { .Link } else if p.list { .Topic } else { .Text }, chip: p.list })
+            x += whole
+            at = stop
+        }
+        if p.list { x += 14.0 }
+    }
+    out.rows.push(Row { y, h: line_h, first, end: out.segs.len().to_u32() })
+    out.h = y + line_h
+    l.lines[i] = move out
+}
+
+/// `name` is where the name ends, 0 on a line without one. `values` are byte ranges without quotes.
+pub struct Property { pub name: u32 = 0, pub list: bool = false, pub values: Vec<(u32, u32)> = [] }
+
+/// Reads one line of YAML as people write it in notes: `name: value`, `name: [a, b]` or `- item`.
+/// Anything else is one plain value.
+pub fn split_property(line: str) -> Property {
+    let b: [u8] = line
+    let out = Property {}
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && is_gap(b[from]) { from += 1 }
+    if from < to && b[from] == '-' && (from + 1 == to || is_gap(b[from + 1])) {
+        out.list = true
+        add_value(b, from + 1, to, mut out.values)
+        return out
+    }
+    if from < to && b[from] != '#' && b[from] != '"' {
+        for i in from..to {
+            if b[i] == ':' && (i + 1 == to || is_gap(b[i + 1])) { out.name = i.to_u32(); from = i + 1; break }
+        }
+    }
+    while from < to && is_gap(b[from]) { from += 1 }
+    while to > from && is_gap(b[to - 1]) { to -= 1 }
+    let link = from + 1 < to && b[from] == '[' && b[from + 1] == '['
+    if out.name == 0 || from == to || b[from] != '[' || b[to - 1] != ']' || link { add_value(b, from, to, mut out.values); return out }
+    out.list = true
+    let quote: u8 = 0
+    let start = from + 1
+    for i in from + 1..to {
+        if quote != 0 { if b[i] == quote { quote = 0 } } else if b[i] == '"' { quote = b[i] } else if b[i] == ',' || i + 1 == to {
+            add_value(b, start, i, mut out.values)
+            start = i + 1
+        }
+    }
+    out
+}
+
+priv fn is_gap(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn add_value(b: [u8], from: u64, to: u64, mut out: Vec<(u32, u32)>) {
+    let a = from
+    let z = to
+    while a < z && is_gap(b[a]) { a += 1 }
+    while z > a && is_gap(b[z - 1]) { z -= 1 }
+    if z >= a + 2 && (b[a] == '"' || b[a] == '\'') && b[z - 1] == b[a] { a += 1; z -= 1 }
+    if z > a { out.push((a.to_u32(), z.to_u32())) }
+}
+
+/// The drawn row above or below the one at `y` in line `i`, as a line and a row in it.
+pub fn Layout.next_row(mut l: Layout, b: core.buffer.Buffer, mut r: Ruler, i: u64, y: f32, down: bool) -> Option<(u64, u64)> needs { ui.WindowHost } {
+    let k: u64 = 0
+    while k + 1 < l.lines[i].rows.len() && l.lines[i].rows[k].y < y { k += 1 }
+    let next = l.text_row(i, k + 1, true)
+    if down && next is .Some(j) { return .Some((i, j)) }
+    if !down && k > 0 && l.text_row(i, k - 1, false) is .Some(j) { return .Some((i, j)) }
+    if down && i + 1 >= l.lines.len() || !down && i <= l.first_line() { return .None }
+    let n = if down { i + 1 } else { i - 1 }
+    while n < l.lines.len() && (l.lines[n].away || l.is_rule_row(n)) { if down { n += 1 } else { n -= 1 } }
+    if n == l.lines.len() { return .None }
+    l.ensure(b, mut r, n)
+    if l.lines[n].rows.is_empty() { return .None }
+    let edge = if down { 0 } else { l.lines[n].rows.len() - 1 }
+    .Some((n, l.text_row(n, edge, down) ?? edge))
+}
+
+/// The first row from `k` on, or back, that is not an image.
+priv fn Layout.text_row(l: Layout, i: u64, k: u64, down: bool) -> Option<u64> {
+    let j = k
+    while j < l.lines[i].rows.len() {
+        if !l.lines[i].rows[j].pic { return .Some(j) }
+        if !down && j == 0 { return .None }
+        if down { j += 1 } else { j -= 1 }
+    }
+    .None
+}
+
+/// The image that span `sp` of line `i` shows, if it is known to be one.
+priv fn Layout.picture_of(mut l: Layout, i: u64, line: str, sp: core.md.Span) -> Option<Found> {
+    if !(sp.kind is .Image) || sp.target_end <= sp.target_start { return .None }
+    let target = line[sp.target_start.to_u64()..sp.target_end.to_u64()].clone()
+    if l.pictures.get_cloned(target) is .Some(f) { return f }
+    l.unknown.push((i, move target))
+    .None
+}
+
+/// The width asked for by the `|300` or `|300x200` after an embed's target.
+priv fn asked_width(line: str, at: u32) -> Option<f32> {
+    let b: [u8] = line
+    let i = at.to_u64()
+    if i >= b.len() || b[i] != '|' { return .None }
+    i += 1
+    let w: u64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' && w < 10_000 { w = w * 10 + (b[i] - '0').to_u64(); i += 1 }
+    if w == 0 || i >= b.len() || (b[i] != ']' && b[i] != 'x') { .None } else { .Some(w.to_f32()) }
+}
+
+/// Adds a row with an image at `y`, no wider than `max_w`. Returns where the next row goes.
+priv fn LineBox.put_picture(mut out: LineBox, f: Found, asked: Option<f32>, y: f32, max_w: f32) -> f32 {
+    let w = std.num.min(asked ?? f.w, max_w)
+    let h = std.num.max(1.0, w * f.h / f.w)
+    let n = out.segs.len().to_u32()
+    out.rows.push(Row { y, h: h + PIC_PAD * 2.0, first: n, end: n, pic: true })
+    out.pics.push(Pic { id: f.id, y: y + PIC_PAD, w, h })
+    y + h + PIC_PAD * 2.0
+}
+
+pub fn Layout.lay_line(mut l: Layout, i: u64, line: str, mut r: Ruler) needs { ui.WindowHost } {
+    let source = l.is_source(i)
+    let kind = l.lines[i].kind
+    let out = LineBox { ready: true, source: source || kind.block is .Table, h: 0.0, kind, known: l.lines[i].known, linked: l.lines[i].linked, lexer: l.lines[i].lexer }
+    let size = l.size
+    let face: u8 = ui.FACE_REGULAR
+    let ink: Ink = .Text
+    let plain = false
+    let gap_above: f32 = 0.0
+    let depth = (kind.indent / 2).to_f32()
+    let margin = callout_margin(kind, l.size)
+    match kind.block {
+        .Heading(n) => { size = l.size * heading_scale(n); face = heading_face(n); if n > 5 { ink = .Muted }; gap_above = if i == 0 { 0.0 } else if i == l.front_end { l.size * 0.3 } else { l.size * heading_gap(n) } }
+        .Code => { size = l.size * CODE; face = ui.FACE_MONO; plain = true; out.inset = l.size * INSET; margin = out.inset }
+        .Fence => { size = l.size * CAPTION; face = ui.FACE_MONO; ink = .Muted; plain = true; out.inset = l.size * INSET; margin = out.inset; if l.is_joined(i) { gap_above = l.size * CODE_GAP } }
+        .Front => { size = l.size * 0.82; face = ui.FACE_MONO; ink = if l.front_end == 0 { .Text } else { .Faint }; plain = true }
+        .Table => { size = l.size * CODE; face = ui.FACE_MONO; plain = true; out.inset = l.size * CELL_INSET; margin = out.inset; out.wide = l.width }
+        .Quote(n) => {
+            ink = if callout_of(kind) is .Some(_) { .Text } else { .Muted }
+            out.inset = l.size * INSET * n.to_f32()
+        }
+        .Bullet | .Ordered | .Task(_) => { out.inset = l.size * (LIST_INSET + depth * LIST_STEP) }
+        _ => {}
+    }
+    if kind.block is .Task('x' | 'X') { ink = .Muted }
+    let head: Option<core.md.CalloutHead> = if kind.opens { core.md.callout_head(line, kind.content) } else { .None }
+    if head is .Some(h) {
+        ink = .Callout(h.look)
+        face = ui.FACE_BOLD
+        gap_above = l.size * 0.6
+        if !source { out.inset += callout_icon_w(l.size) }
+    }
+    // Headings are set tighter than body text: their size already separates them.
+    // Properties keep their height when one turns into source.
+    let line_h = match kind.block { .Heading(_) => size * HEADING_LEADING, .Front => l.size * FIELD_ROW, .Fence => l.size * FENCE_ROW, _ => size * LEADING }
+    out.top = gap_above
+    let end = line.len().to_u32()
+    let max_w = std.num.max(80.0, l.width - out.inset - margin)
+
+    let x: f32 = 0.0
+    let row_first: u32 = 0
+    let y = gap_above
+    // The block marker itself (`## `, `- [ ] `, `> `): shown as typed on a source line, else drawn
+    // by the page as a bullet, checkbox or bar.
+    if !plain && kind.content > 0 {
+        let shown = source || kind.block is .Ordered
+        if shown {
+            let from: u32 = if kind.block is .Heading(_) { 0 } else { lead_spaces(line, kind.content) }
+            let text = line[from.to_u64()..kind.content.to_u64()]
+            let face = l.font.face(face)
+            let size = l.font.size(face, size)
+            let w = r.width(text, face, size)
+            // Hangs into the margin, so revealing it never moves the words.
+            let at = 0.0 - w
+            out.segs.push(Seg { x: at, w, start: from, end: kind.content, face, size, ink: if source { .Accent } else { .Muted } })
+        }
+    }
+    l.spans.clear()
+    if plain || kind.block is .Rule {
+        l.spans.push(core.md.Span { start: if kind.block is .Fence && !source { core.rich.language_at(line).to_u32() } else { 0 }, end, kind: .Text })
+    } else if head is .Some(h) {
+        out.named = callout_spans(line, kind.content, h, source, mut l.spans)
+    } else {
+        core.md.spans(line, kind.content, mut l.spans)
+    }
+    let bytes: [u8] = line
+    // On a source line the images go below the text, so the page moves little as the caret passes.
+    let below: Vec<(Found, Option<f32>)> = []
+    let had = std.mem.replace(mut l.lines[i].embeds, [])
+    let embeds_below: Vec<Embed> = []
+    let shown_to: u32 = 0
+    let after_pic = false
+    for s in 0..l.spans.len() {
+        let sp = l.spans[s]
+        if sp.start >= sp.end { continue }
+        if is_embed(line, sp) {
+            if l.embed_of(i, line, sp, max_w, mut had, mut out.embeds) is .Some(e) {
+                if source { embeds_below.push(move e) } else {
+                    if out.segs.len().to_u32() > row_first {
+                        out.rows.push(Row { y, h: line_h, first: row_first, end: out.segs.len().to_u32() })
+                        y += line_h
+                    }
+                    row_first = out.segs.len().to_u32()
+                    y = out.put_embed(move e, y)
+                    out.rows[out.rows.len() - 1].to = sp.target_end
+                    x = 0.0
+                    after_pic = true
+                    continue
+                }
+            }
+        } else if sp.kind is .Image {
+            out.has_image = true
+            // The text of one image can be several spans.
+            let same = shown_to != 0 && sp.target_end == shown_to
+            if same && !source { continue }
+            if !same && l.picture_of(i, line, sp) is .Some(f) {
+                shown_to = sp.target_end
+                let asked = asked_width(line, sp.target_end)
+                if source { below.push((f, asked)) } else {
+                    if out.segs.len().to_u32() > row_first {
+                        out.rows.push(Row { y, h: line_h, first: row_first, end: out.segs.len().to_u32() })
+                        y += line_h
+                    }
+                    row_first = out.segs.len().to_u32()
+                    y = out.put_picture(f, asked, y, max_w)
+                    out.rows[out.rows.len() - 1].to = sp.target_end
+                    x = 0.0
+                    after_pic = true
+                    continue
+                }
+            }
+        }
+        if sp.kind is .Syntax && !source { continue }
+        if kind.block is .Rule && !source { continue }
+        let f = face
+        let k = ink
+        let sz = size
+        if !plain {
+            if sp.bold && sp.italic { f = FACE_BOLD_ITALIC } else if sp.bold { f = ui.FACE_BOLD } else if sp.italic { f = if face == ui.FACE_BOLD { FACE_BOLD_ITALIC } else { FACE_ITALIC } }
+            match sp.kind {
+                .Syntax => k = .Faint
+                .Code | .Math => { f = ui.FACE_MONO; sz = size * 0.9; k = .Mono }
+                .Wiki | .Link | .Url | .Image => k = .Link
+                .Tag => k = .Topic
+                _ => {}
+            }
+            f = l.font.face(f)
+            sz = l.font.size(f, sz)
+        }
+        // Greedy wrap: a word and the spaces after it stay together.
+        let at = sp.start
+        if after_pic { while at < sp.end && bytes[at.to_u64()] == ' ' { at += 1 } }
+        if at == sp.end { continue }
+        after_pic = false
+        let run_start = at
+        let run_x = x
+        while at < sp.end {
+            let stop = word_end(bytes, at, sp.end)
+            let solid = trim_end(bytes, at, stop)
+            let solid_w = r.width(line[at.to_u64()..solid.to_u64()], f, sz)
+            if x > 0.0 && x + solid_w > max_w {
+                if at > run_start { out.segs.push(seg_of(sp, run_start, at, run_x, x - run_x, f, sz, k)) }
+                out.rows.push(Row { y, h: line_h, first: row_first, end: out.segs.len().to_u32() })
+                row_first = out.segs.len().to_u32()
+                y += line_h
+                x = 0.0
+                run_start = at
+                run_x = 0.0
+            }
+            if solid_w > max_w {
+                // One unbroken word wider than the page: break it wherever it fits.
+                let from = at
+                while from < solid {
+                    let cut = fit(line, from, solid, max_w, f, sz, mut r)
+                    let w = r.width(line[from.to_u64()..cut.to_u64()], f, sz)
+                    if cut < solid {
+                        out.segs.push(seg_of(sp, run_start, cut, 0.0, w, f, sz, k))
+                        out.rows.push(Row { y, h: line_h, first: row_first, end: out.segs.len().to_u32() })
+                        row_first = out.segs.len().to_u32()
+                        y += line_h
+                        run_start = cut
+                        run_x = 0.0
+                        x = 0.0
+                    } else {
+                        x += w
+                    }
+                    from = cut
+                }
+                x += r.width(line[solid.to_u64()..stop.to_u64()], f, sz)
+            } else {
+                x += r.width(line[at.to_u64()..stop.to_u64()], f, sz)
+            }
+            at = stop
+        }
+        if sp.end > run_start { out.segs.push(seg_of(sp, run_start, sp.end, run_x, x - run_x, f, sz, k)) }
+    }
+    if out.rows.is_empty() || out.segs.len().to_u32() > row_first {
+        out.rows.push(Row { y, h: line_h, first: row_first, end: out.segs.len().to_u32() })
+        y += line_h
+    }
+    for (f, asked) in below { y = out.put_picture(f, asked, y, max_w) }
+    for e in move embeds_below { y = out.put_embed(move e, y) }
+    out.h = match kind.block {
+        // Its row, and so the caret, has the height that the line gets once there is text on it.
+        .Blank => l.size * (if i > 0 && l.lines[i - 1].kind.block is .Heading(_) { BLANK_UNDER_HEADING } else { BLANK })
+        .Heading(_) => y + l.size * 0.1
+        _ => y
+    }
+    l.lines[i] = move out
+}
+
+priv fn seg_of(sp: core.md.Span, start: u32, end: u32, x: f32, w: f32, face: u8, size: f32, ink: Ink) -> Seg {
+    Seg {
+        x, w, start, end, face, size, ink, mark: sp.mark, strike: sp.strike
+        chip: sp.kind is .Code | .Tag, target_start: sp.target_start, target_end: sp.target_end
+    }
+}
+
+priv fn lead_spaces(line: str, to: u32) -> u32 {
+    let b: [u8] = line
+    let i: u32 = 0
+    while i < to && (b[i.to_u64()] == ' ' || b[i.to_u64()] == '\t') { i += 1 }
+    i
+}
+
+/// The end of the word at `at`, with the spaces after it.
+priv fn word_end(b: [u8], at: u32, end: u32) -> u32 {
+    let i = at
+    while i < end && b[i.to_u64()] != ' ' { i += 1 }
+    while i < end && b[i.to_u64()] == ' ' { i += 1 }
+    i
+}
+
+priv fn trim_end(b: [u8], at: u32, end: u32) -> u32 {
+    let i = end
+    while i > at && b[(i - 1).to_u64()] == ' ' { i -= 1 }
+    i
+}
+
+priv fn next_char(line: str, at: u64) -> u64 {
+    let b: [u8] = line
+    let i = at + 1
+    while i < b.len() && (b[i] & 0xC0) == 0x80 { i += 1 }
+    i
+}
+
+fn prev_char(line: str, at: u64) -> u64 {
+    let b: [u8] = line
+    let i = at
+    while i > 0 {
+        i -= 1
+        if (b[i] & 0xC0) != 0x80 { break }
+    }
+    i
+}
+
+/// The most of `from..to` that fits in `max_w`: at least one character.
+priv fn fit(line: str, from: u32, to: u32, max_w: f32, face: u8, size: f32, mut r: Ruler) -> u32 needs { ui.WindowHost } {
+    let at = next_char(line, from.to_u64())
+    let w = r.width(line[from.to_u64()..at], face, size)
+    while at < to.to_u64() {
+        let next = next_char(line, at)
+        w += r.width(line[at..next], face, size)
+        if w > max_w { break }
+        at = next
+    }
+    std.num.min(at.to_u32(), to)
+}
+
+/// How far to the right the image or embed on the row at `y` goes.
+pub fn LineBox.pic_end(b: LineBox, y: f32) -> f32 {
+    for q in b.pics { if q.y == y + PIC_PAD { return q.w } }
+    for e in b.embeds { if e.y == y + PIC_PAD { return e.w } }
+    0.0
+}
+
+/// Where a caret at byte `col` of line `i` is drawn, relative to the text column and the line's top.
+pub fn Layout.caret(l: Layout, line: str, i: u64, col: u64, mut r: Ruler) -> ui.Rect needs { ui.WindowHost } {
+    if i >= l.lines.len() || l.lines[i].rows.len() == 0 { return ui.Rect { x: 0.0, y: 0.0, w: 2.0, h: l.size * LEADING } }
+    if !l.lines[i].cells.is_empty() { return l.cell_caret(line, i, l.column_of(i, col), col, mut r) }
+    let c = l.drawn(line, i, col).to_u32()
+    let last = l.lines[i].rows.len() - 1
+    let best = ui.Rect { x: 0.0, y: l.lines[i].rows[0].y, w: 2.0, h: l.lines[i].rows[0].h }
+    // The name of a callout without a title is not text: the title goes in its place.
+    if l.lines[i].named && !l.lines[i].source { return ui.Rect { x: l.lines[i].segs[0].x, ..best } }
+    let line_h = l.size * LEADING
+    if l.lines[i].rows[0].pic { best.h = line_h }
+    for k in 0..last + 1 {
+        let row = l.lines[i].rows[k]
+        if row.to > 0 && c > row.to { best = ui.Rect { x: l.lines[i].pic_end(row.y), y: row.y + row.h - line_h, w: 2.0, h: line_h } }
+        for g in row.first.to_u64()..row.end.to_u64() {
+            let s = l.lines[i].segs[g]
+            if c < s.start { continue }
+            let x = if c >= s.end { s.x + s.w } else { s.x + r.width(line[s.start.to_u64()..c.to_u64()], s.face, s.size) }
+            best = ui.Rect { x, y: row.y, w: 2.0, h: row.h }
+        }
+    }
+    best
+}
+
+/// The byte nearest to a point in line `i`; `x` from the text column, `y` from the line's top.
+pub fn Layout.hit(l: Layout, line: str, i: u64, x: f32, y: f32, mut r: Ruler) -> u64 needs { ui.WindowHost } {
+    if i >= l.lines.len() || l.lines[i].rows.len() == 0 { return 0 }
+    if l.column_at(i, x) is .Some(c) { return l.cell_hit(line, i, c, x, y, mut r) }
+    let k: u64 = 0
+    while k + 1 < l.lines[i].rows.len() && y >= l.lines[i].rows[k + 1].y { k += 1 }
+    let row = l.lines[i].rows[k]
+    if row.first == row.end { return l.lines[i].kind.content.to_u64() }
+    let g = row.first.to_u64()
+    while g + 1 < row.end.to_u64() && x >= l.lines[i].segs[g + 1].x { g += 1 }
+    let s = l.lines[i].segs[g]
+    let at = s.start.to_u64()
+    let left = s.x
+    while at < s.end.to_u64() {
+        let next = next_char(line, at)
+        let right = s.x + r.width(line[s.start.to_u64()..next], s.face, s.size)
+        if x < (left + right) / 2.0 { return at }
+        left = right
+        at = next
+    }
+    // Past the end of a wrapped row, stay on that row instead of the start of the next one.
+    if k + 1 < l.lines[i].rows.len() && !l.lines[i].rows[k + 1].pic && at > s.start.to_u64() { prev_char(line, at) } else { at }
+}
+
+priv fn show(line: str) -> str {
+    let p = split_property(line)
+    let v = std.text.join([line[a.to_u64()..z.to_u64()].clone() for (a, z) in p.values], "|")
+    let name = line[..p.name.to_u64()].clone()
+    let star = if p.list { "*" } else { "" }
+    "$name=$star$v"
+}
+
+test "a property splits into its name and values" {
+    assert show("title: A note: part 2") == "title=A note: part 2"
+    assert show("tags: [guide, \"a, b\", ação ]") == "tags=*guide|a, b|ação"
+    assert show("  - 'item'") == "=*item"
+    assert show("up: [[Home]]") == "up=[[Home]]"
+    assert show("url: \"https://x.y\"") == "url=https://x.y"
+    assert show("empty:") == "empty=" && show("none: []") == "none=*" && show("") == "=" && show("-") == "=*"
+    assert show("# note: x") == "=# note: x"
+}

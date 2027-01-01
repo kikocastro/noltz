@@ -1,0 +1,289 @@
+/// Edits of a note whose marks are out of sight. They take what is seen: a part of a line that shows, or whole
+/// lines, and leave every line readable as Markdown. `core.rich` changes the lines; this puts them together.
+namespace core.buffer
+
+/// What an edit replaces, with the part of its first and of its last line that can be typed in.
+pub struct Range { pub lo: Pos, pub hi: Pos, pub first: core.rich.Area, pub last: core.rich.Area }
+
+/// Why text changes. Typed and erased characters are one undo step together.
+@derive(Copy, Eq)
+pub enum By { Typing, Erasing { left: bool }, Once }
+
+/// `look`: what to type next, if the caret's place does not say it.
+@derive(Copy)
+pub struct Done { pub change: Option<Change>, pub look: Option<u8> }
+
+/// A line with one place, its end: a rule, or the end of a block of code. Text never goes in it.
+pub fn is_solid(k: core.md.Line) -> bool { k.block is .Rule || (k.block is .Fence && !k.starts) }
+
+/// Lines that can become one: text with text and code with code. Rows of a table are only taken whole, or are
+/// text because the table can't be read.
+pub fn mixes(a: core.md.Line, z: core.md.Line) -> bool { class_of(a) > 0 && class_of(a) == class_of(z) }
+
+priv fn class_of(k: core.md.Line) -> u8 { match k.block { .Fence | .Rule => 0, .Code => 2, .Front => 3, .Table => 4, _ => 1 } }
+
+/// What becomes of a selection of several lines.
+priv struct Plan {
+    /// It starts before the marker of its first line, so that goes too.
+    from_top: bool
+    /// It ends before the last line.
+    to_top: bool
+    /// Lines in it that stay: the other half of a block of code is outside, or the rest of the properties.
+    kept: Vec<u64>
+    first_stays: bool
+}
+
+/// `kinds`: what lines `lo.line..=hi.line` are.
+priv fn plan(b: Buffer, r: Range, kinds: [core.md.Line]) -> Plan {
+    let a = r.lo.line
+    let z = r.hi.line
+    let last = z - a
+    let from_top = r.lo.col < r.first.from || (r.lo.col == 0 && r.hi.col == 0)
+    // Not all of the note, which can end in an empty line.
+    let to_top = r.hi.col == 0 && from_top && !(a == 0 && z + 1 == b.rows.len() && b.rows[z].text.is_empty())
+    let p = Plan { from_top, to_top, kept: [], first_stays: false }
+    // How many lines of the properties are not all in it.
+    let head: u64 = 0
+    if kinds[0].block is .Front && !(kinds[last].block is .Front) && !(a == 0 && r.lo.col == 0) {
+        p.first_stays = true
+        while kinds[head].block is .Front { head += 1 }
+    }
+    let end = if to_top || !(is_solid(kinds[last]) || (kinds[last].block is .Table && r.hi.col >= r.last.to)) { last } else { last + 1 }
+    let open: Option<u64> = .None
+    for n in (if from_top { 0u64 } else { 1 })..end {
+        let k = kinds[n]
+        if n < head { p.kept.push(a + n); continue }
+        if !(k.block is .Fence) { continue }
+        if k.starts { open = .Some(a + n) } else if open is .Some(_) { open = .None } else { p.kept.push(a + n) }
+    }
+    // Code without an end goes on to the end of the note.
+    let all_code = kinds[last].block is .Code && z + 1 == b.rows.len() && r.hi.col == b.rows[z].text.len()
+    if open is .Some(n) && !all_code { p.kept.push(n) }
+    p
+}
+
+/// Puts `text` in place of a range of what shows. `look` is as in `core.rich.replace`.
+pub fn Buffer.put(mut b: Buffer, r: Range, kinds: [core.md.Line], text: str, look: Option<u8>, by: By) -> Done {
+    let a = r.lo.line
+    let pieces = split_lines(text)
+    if r.first.how is .Cell && pieces.len() > 1 {
+        let one = ""
+        for p in pieces { if !one.is_empty() && !p.is_empty() { one.push(" ") }; one.push(p.trim()) }
+        return b.put(r, kinds, one, look, by)
+    }
+    if a != r.hi.line { return put_lines(mut b, r, kinds, pieces, look) }
+    let line = b.rows[a].text.clone()
+    let crlf = b.rows[a].crlf
+    let whole = r.lo.col < r.first.from && r.hi.col >= r.first.to
+    if (whole && (text.is_empty() || pieces.len() > 1)) || (is_solid(kinds[0]) && !text.is_empty()) {
+        let fresh: Vec<Row> = []
+        if !whole { fresh.push(Row { text: line, crlf: b.crlf }) }
+        for p in pieces { fresh.push(Row { text: p.clone(), crlf: b.crlf }) }
+        let n = fresh.len() - 1
+        fresh[n].crlf = crlf
+        let col = fresh[n].text.len()
+        return Done { change: commit(mut b, a, 1, move fresh, caret_at(Pos { line: a + n, col }), .Closed), look: .None }
+    }
+    if is_solid(kinds[0]) { return Done { change: .None, look: .None } }
+    let f = core.rich.read(line, r.first)
+    let i = f.index(r.lo.col)
+    let j = std.num.max(i, f.index(r.hi.col))
+    if pieces.len() == 1 {
+        let o = core.rich.replace(line, r.first, i, j, std.num.max(r.lo.col, r.first.from), text, look)
+        if text == " " && r.first.how is .Rich && core.rich.boxed(o.line, o.col) is .Some(t) {
+            let (new, col) = move t
+            o = core.rich.Out { line: move new, col }
+        }
+        let group: Group = match by {
+            .Typing => if i == j { typing_group(text) } else { .Closed }
+            .Erasing { left } => .Erasing { left }
+            .Once => .Closed
+        }
+        let next = o.look
+        let after = caret_at(Pos { line: a, col: o.col })
+        return Done { change: commit(mut b, a, 1, [Row { text: o.line.clone(), crlf }], after, group), look: next }
+    }
+    i = f.uncut(i)
+    let fresh = rows_of(b, core.rich.left_of(line, r.first, i), pieces)
+    let n = fresh.len() - 1
+    let after = caret_at(Pos { line: a + n, col: fresh[n].text.len() })
+    fresh[n].text.push(core.rich.right_of(line, r.first, std.num.max(i, j)))
+    fresh[n].crlf = crlf
+    Done { change: commit(mut b, a, 1, move fresh, after, .Closed), look: .None }
+}
+
+/// `pieces` as lines, the first after `left`.
+priv fn rows_of(b: Buffer, left: str, pieces: Vec<str>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for p in pieces { out.push(Row { text: if out.is_empty() { "$left$p" } else { p.clone() }, crlf: b.crlf }) }
+    out
+}
+
+priv fn put_lines(mut b: Buffer, r: Range, kinds: [core.md.Line], pieces: Vec<str>, look: Option<u8>) -> Done {
+    let a = r.lo.line
+    let z = r.hi.line
+    let p = plan(b, r, kinds)
+    let line = b.rows[a].text.clone()
+    let end = b.rows[z].text.clone()
+    let first = kinds[0]
+    let last = kinds[z - a]
+    let none = pieces.len() == 1 && pieces[0].is_empty()
+    let f = core.rich.read(line, r.first)
+    let i = f.index(r.lo.col)
+    let g = core.rich.read(end, r.last)
+    let j = g.index(r.hi.col)
+    // All of its lines go, but where it ends in text an empty one stays.
+    let gone = p.from_top && !p.to_top && j == g.last()
+    let one = pieces.len() == 1
+    let fresh: Vec<Row> = []
+    let caret = Pos { line: a, col: 0 }
+    let next: Option<u8> = .None
+    let joined = false
+    if p.first_stays {
+        // It has no part that can go without the rest.
+        let o = core.rich.replace(line, r.first, i, i, r.lo.col, pieces[0], look)
+        caret.col = o.col
+        fresh.push(Row { text: o.line.clone(), crlf: b.rows[a].crlf })
+    } else if p.from_top && (p.to_top || gone) {
+        if !none || (gone && p.kept.is_empty()) {
+            fresh = rows_of(b, if one && !none && p.to_top && z == a + 1 && r.first.how is .Rich { line[..r.first.from] } else { "" }, pieces)
+            caret = Pos { line: a + fresh.len() - 1, col: fresh[fresh.len() - 1].text.len() }
+        }
+    } else if is_solid(first) {
+        fresh.push(b.rows[a].clone())
+        caret.col = line.len()
+        if !none {
+            for t in pieces { fresh.push(Row { text: t.clone(), crlf: b.crlf }) }
+            caret = Pos { line: a + pieces.len(), col: pieces[pieces.len() - 1].len() }
+        }
+    } else {
+        joined = p.kept.is_empty() && mixes(first, last) && !p.to_top
+        if joined && one {
+            let o = core.rich.join(line, r.first, i, pieces[0], end, r.last, j)
+            caret.col = o.col
+            fresh.push(Row { text: o.line.clone(), crlf: b.crlf })
+        } else if one {
+            let o = core.rich.replace(line, r.first, i, f.last(), f.stops[i].rest, pieces[0], look)
+            caret.col = o.col
+            next = o.look
+            fresh.push(Row { text: o.line.clone(), crlf: b.rows[a].crlf })
+        } else {
+            fresh = rows_of(b, core.rich.left_of(line, r.first, f.uncut(i)), pieces)
+            let n = fresh.len() - 1
+            caret = Pos { line: a + n, col: fresh[n].text.len() }
+            if joined { fresh[n].text.push(core.rich.right_of(end, r.last, j)) }
+        }
+    }
+    for n in p.kept { fresh.push(b.rows[n].clone()) }
+    if p.to_top {
+        fresh.push(b.rows[z].clone())
+    } else if !joined && !gone && !is_solid(last) && (j < g.last() || last.block is .Fence) {
+        fresh.push(Row { text: core.rich.replace(end, r.last, 0, j, g.stops[0].rest, "", .None).line.clone(), crlf: false })
+    }
+    if fresh.is_empty() { fresh.push(Row { text: "", crlf: false }) }
+    let n = fresh.len() - 1
+    fresh[n].crlf = b.rows[z].crlf
+    Done { change: commit(mut b, a, z - a + 1, move fresh, caret_at(caret), .Closed), look: next }
+}
+
+/// Enter: breaks the line, as `newline` does. At the start of a heading the new line goes above it.
+pub fn Buffer.enter(mut b: Buffer, r: Range, kinds: [core.md.Line]) -> Option<Change> {
+    let a = r.lo.line
+    let z = r.hi.line
+    let line = b.rows[a].text.clone()
+    let end = b.rows[z].text.clone()
+    if a != z {
+        let p = plan(b, r, kinds)
+        // There is a line break already.
+        if !p.kept.is_empty() || p.from_top || p.first_stays || !mixes(kinds[0], kinds[z - a]) { return b.put(r, kinds, "", .None, .Once).change }
+    } else if is_solid(kinds[0]) {
+        let crlf = b.rows[a].crlf
+        return commit(mut b, a, 1, [Row { text: line, crlf: b.crlf }, Row { text: "", crlf }], caret_at(Pos { line: a + 1, col: 0 }), .Closed)
+    }
+    let f = core.rich.read(line, r.first)
+    let i = f.uncut(f.index(r.lo.col))
+    let g = core.rich.read(end, r.last)
+    let j = g.index(r.hi.col)
+    if a == z { j = std.num.max(i, j) }
+    if a == z && j == 0 && kinds[0].block is .Heading(_) && f.last() > 0 {
+        let crlf = b.rows[a].crlf
+        return commit(mut b, a, 1, [Row { text: "", crlf: b.crlf }, Row { text: line, crlf }], caret_at(Pos { line: a + 1, col: r.lo.col }), .Closed)
+    }
+    if r.first.how is .Plain { return newline_of(mut b, r.lo, z, "${line[..r.lo.col]}${end[r.hi.col..]}") }
+    let left = core.rich.left_of(line, r.first, i)
+    let right = core.rich.right_of(end, r.last, j)
+    newline_of(mut b, Pos { line: a, col: left.len() }, z, "$left${right.trim_start()}")
+}
+
+/// The part of a line that a range has: its area, and its first and last stop there.
+priv fn part(b: Buffer, r: Range, kinds: [core.md.Line], n: u64) -> (core.rich.Area, u64, u64) {
+    let line = r.lo.line + n
+    let text = b.rows[line].text
+    let area = if n == 0 { r.first } else if line == r.hi.line { r.last } else { core.rich.area(text, kinds[n]) }
+    let f = core.rich.read(text, area)
+    (area, if n == 0 { f.index(r.lo.col) } else { 0 }, if line == r.hi.line { f.index(r.hi.col) } else { f.last() })
+}
+
+/// Whether all text in the range has the style `kind`.
+pub fn Buffer.is_painted(b: Buffer, r: Range, kinds: [core.md.Line], kind: u8) -> bool {
+    let any = false
+    for n in 0..kinds.len() {
+        let (area, i, j) = part(b, r, kinds, n)
+        if area.how is .Plain || i >= j { continue }
+        let text = b.rows[r.lo.line + n].text
+        match core.rich.read(text, area).has(text, i, j, kind) { .Some(true) => any = true, .Some(false) => return false, .None => {} }
+    }
+    any
+}
+
+/// Gives all text in the range the style `kind` or takes it off, and keeps it selected. Not in code.
+pub fn Buffer.paint(mut b: Buffer, r: Range, kinds: [core.md.Line], kind: u8, on: bool) -> Option<Change> {
+    let fresh: Vec<Row> = []
+    let lo = r.lo
+    let hi = r.hi
+    for n in 0..kinds.len() {
+        let (area, i, j) = part(b, r, kinds, n)
+        let row = b.rows[lo.line + n].clone()
+        if !(area.how is .Plain) && i < j {
+            let new = core.rich.paint(row.text, area, i, j, kind, on)
+            let f = core.rich.read(new, core.rich.Area { to: new.len() - (row.text.len() - area.to), ..area })
+            if n == 0 { lo.col = f.stops[i].rest }
+            if n + 1 == kinds.len() { hi.col = f.stops[j].rest }
+            row.text = move new
+        }
+        fresh.push(move row)
+    }
+    let after = with_ends(b.sel, lo, hi)
+    commit(mut b, lo.line, kinds.len(), move fresh, after, .Closed)
+}
+
+/// The range as Markdown. Half a block of code is its lines, without the one mark that is in the range.
+pub fn Buffer.copied(b: Buffer, r: Range, kinds: [core.md.Line]) -> str {
+    let last = kinds.len() - 1
+    let odd: Vec<u64> = []
+    let open: Option<u64> = .None
+    for n in 0..kinds.len() {
+        if !(kinds[n].block is .Fence) { continue }
+        if kinds[n].starts { open = .Some(n) } else if open is .Some(_) { open = .None } else if last > 0 { odd.push(n) }
+    }
+    if open is .Some(n) && last > 0 && r.hi.line + 1 < b.rows.len() { odd.push(n) }
+    let out = ""
+    let any = false
+    for n in 0..kinds.len() {
+        if odd.contains(n) { continue }
+        if any { out.push("\n") }
+        any = true
+        let text = b.rows[r.lo.line + n].text
+        if n == last && last > 0 && r.hi.col == 0 { continue }
+        let (area, i, j) = part(b, r, kinds, n)
+        let whole = i == 0 && j == core.rich.read(text, area).last()
+        if (n > 0 || last > 0 || r.lo.col < area.from) && whole { out.push(text); continue }
+        if i == 0 && (last > 0 || r.lo.col < area.from) && !(area.how is .Cell) { out.push(text[..area.from]) }
+        out.push(core.rich.copy(text, area, i, j))
+    }
+    out
+}
+
+/// The start or end of the word beside `at` in the text that shows, and the word around it.
+pub fn word_step(seen: str, at: u64, right: bool) -> u64 { if right { next_word_end(seen, at) } else { prev_word_start(seen, at) } }
+pub fn word_around(seen: str, at: u64) -> (u64, u64) { word_or_run(seen, at) }

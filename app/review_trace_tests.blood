@@ -1,0 +1,37 @@
+namespace app
+
+test "review trace follows literal occurrences without confusing moves and copies" {
+    let phrase = "## Café [2]"
+    assert trace_change(ReviewPair { after: "Title\n## Café [2]\n" }, phrase) == "Introduced"
+    assert trace_change(ReviewPair { before: "## Café [2]\n", after: "## Café 2\n" }, phrase) == "Removed"
+    assert trace_change(ReviewPair { before: "## Café [2]\nA", after: "A\n## Café [2]" }, phrase).is_empty()
+    assert trace_change(ReviewPair { before: "go", after: "gogo" }, "go") == "Added copy"
+    assert trace_change(ReviewPair { before: "go go", after: "go" }, "go") == "Removed copy"
+    assert trace_change(ReviewPair { before: "go", error: "Missing blob" }, "go").is_empty()
+    assert trace_change(ReviewPair { after: "A" }, "").is_empty()
+}
+
+test "review trace opens the original revision after a rename and excludes uncommitted text" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let root = std.sys.Fs.resolve(t.path())?
+        git(at, root, ["init", "-q", "-b", "main"])?
+        std.sys.write_text("$root/First.md", "# Decisions\nKeep the blue lamp.\n")?
+        git(at, root, ["add", "First.md"])?
+        git(at, root, ["commit", "-qm", "Start"])?
+        git(at, root, ["mv", "First.md", "Final.md"])?
+        git(at, root, ["commit", "-qm", "Rename"])?
+        std.sys.write_text("$root/Final.md", "# Decisions\nKeep the red lamp.\n")?
+        git(at, root, ["commit", "-qam", "Reconsider"])?
+        std.sys.write_text("$root/Final.md", "blue lamp")?
+        let q = ReviewQuery { root: root.clone(), path: "$root/Final.md" }
+        assert review_trace(.None, q, "one\ntwo").notes[0].starts_with("Enter text")
+        let result = review_trace(.Some(at.clone()), q, "blue lamp")
+        assert result.notes.is_empty() && result.rows.len() == 2
+        assert result.rows[0].subject == "Removed · Reconsider" && result.rows[0].path == "Final.md"
+        assert result.rows[1].subject == "Introduced · Start" && result.rows[1].path == "First.md"
+        assert review_pair(.Some(at.clone()), result.rows[1]).after == "# Decisions\nKeep the blue lamp.\n"
+    }
+}

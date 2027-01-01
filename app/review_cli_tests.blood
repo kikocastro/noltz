@@ -1,0 +1,59 @@
+namespace app
+
+priv fn forwarded(args: Vec<str>) -> Option<ReviewQuery> {
+    let packet = review_packet(args, "/Source checkout")?
+    if decode_handoff(packet) is .Some(.Review(q)) { .Some(q.clone()) } else { .None }
+}
+
+test "review CLI binds the sender's working directory and preserves exact names through forwarding" {
+    let path = "/Notes/From here/--Café [3]\n*.md"
+    let assert .Some(file) = forwarded(["diff", path.clone()])
+    assert file.path == path && file.root == "/Notes/From here" && file.scope == "working"
+    let assert .Some(staged) = forwarded(["diff", path.clone(), "--staged"])
+    assert staged.scope == "staged" && staged.path == path
+    let assert .Some(unstaged) = forwarded(["review", "/Other/", "--unstaged"])
+    assert unstaged.scope == "unstaged" && unstaged.root == "/Other"
+    let assert .Some(local) = forwarded(["review", "--commit", "ABCdef0"])
+    assert local.root == "/Source checkout" && local.path.is_empty() && local.scope == "commit" && local.tip == "abcdef0"
+    assert forwarded(["review", "--worktrees"]) is .Some(q) && q.scope == "worktrees"
+    assert forwarded(["diff", path.clone(), "--history"]) is .Some(q) && q.scope == "history"
+    assert forwarded(["diff", path.clone(), "--worktree", "/Draft 2"]) is .Some(q) && q.scope == "checkout" && q.base == "/Draft 2"
+    assert forwarded(["review", "/Notes", "--base", "main"]) is .Some(q) && q.scope == "branch" && q.tip.is_empty() && q.base == "main"
+    assert forwarded(["review", "--base", "main", "--to", "agent/x"]) is .Some(q) && q.scope == "branch" && q.tip == "agent/x"
+    assert forwarded(["diff", path.clone(), "--from", "HEAD~2", "--to", "HEAD"]) is .Some(q) && q.scope == "tips" && q.base == "HEAD~2" && q.tip == "HEAD"
+    assert decode_handoff("/Notes/review\0--staged") is .Some(.Exact(p, h)) && p == "/Notes/review" && h == "--staged"
+}
+
+test "review CLI rejects malformed or ambiguous handoffs again on receipt" {
+    assert forwarded(["diff"]).is_none() && forwarded(["diff", "relative.md"]).is_none()
+    assert forwarded(["review", "/Notes/../Elsewhere"]).is_none()
+    assert forwarded(["review", "/Notes/.git"]).is_none()
+    assert forwarded(["review", "--history"]).is_none()
+    assert forwarded(["review", "--from", "main"]).is_none()
+    assert forwarded(["review", "--base", "--output=out"]).is_none()
+    assert forwarded(["review", "--commit", "main"]).is_none()
+    assert forwarded(["review", "--staged", "--unstaged"]).is_none()
+    assert forwarded(["review", "--not-an-option"]).is_none()
+    assert forwarded(["diff", "/Notes/a.md\0--history"]).is_none()
+    assert decode_handoff("noltz-review-v1\0review\0/Notes\0--commit\0--help").is_none()
+    assert decode_handoff("/Notes/a.md\0heading\0review").is_none()
+}
+
+test "review CLI delivers an external comparison without changing the open notebook" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let r = Rig.open("$dir/Home")?
+        r.a.s.open_note("One.md", .None)
+        let path = "$dir/Draft/One.md"
+        let assert .Some(packet) = review_packet(["diff", path.clone(), "--base", "main"], "")
+        let assert .Some(msg) = decode_handoff(packet)
+        r.apply(.Draft(move msg))
+        assert r.a.s.panel is .Worktrees && r.a.s.review.active
+        assert r.a.s.review.pending is .Some(job) && job.task is .List(q, _) && q.path == path && q.scope == "branch"
+        assert r.a.s.vault.folder() == "$dir/Home" && r.a.s.here() == "One.md"
+        assert !(std.sys.Fs.exists(path) ?? true)
+        r.sh.close()
+    }
+}

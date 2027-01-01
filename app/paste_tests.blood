@@ -1,0 +1,204 @@
+namespace app
+
+// ---- Pasting and dropping
+
+fn Rig.select(mut r: Rig, line: u64, from: u64, to: u64) {
+    r.a.s.docs[r.a.s.cur].buf.set_caret(core.buffer.Pos { line, col: from }, false)
+    r.a.s.docs[r.a.s.cur].buf.set_caret(core.buffer.Pos { line, col: to }, true)
+}
+
+fn Rig.paste_plain(mut r: Rig) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.key(.Char { ch: 'v' }, ui.Mods { cmd: true, shift: true })
+}
+
+/// A drop at a point of the window, as the main loop hands it over.
+fn Rig.drop(mut r: Rig, x: f32, y: f32, files: Vec<str>) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.a.s.toast = ""
+    r.a.s.dropped = .Some(Drop { x, y, files: files.clone() })
+    r.send_tick()
+}
+
+test "an address pasted over words links them, in one step" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let was = "a: b ação\r\n\r\n```\r\ncode\r\n```\r\nin `code` too\r\n"
+        std.sys.write_text("${r.dir}/Win.md", was)?
+        r.a.s.disk_changed()
+        r.a.s.open_note("Win.md", .None)
+        r.send_tick()
+        r.a.s.held_text = .Some("https://e.com/é\n")
+        r.select(0, 5, 11)
+        r.cmd('v')
+        assert r.text() == was.replace("ação", "[ação](https://e.com/é)")
+        r.type("!")
+        r.cmd('z')
+        r.cmd('z')
+        assert r.text() == was
+        // As plain text, with nothing selected, and in code, the address goes in as it is.
+        r.a.s.held_text = .Some("https://e.com")
+        r.select(0, 5, 11)
+        r.paste_plain()
+        assert r.text() == was.replace("ação", "https://e.com")
+        r.cmd('z')
+        r.select(0, 0, 0)
+        r.cmd('v')
+        assert r.text() == "https://e.com$was"
+        r.cmd('z')
+        r.select(3, 0, 4)
+        r.cmd('v')
+        assert r.text() == was.replace("\ncode", "\nhttps://e.com")
+        r.cmd('z')
+        r.select(5, 4, 8)
+        r.cmd('v')
+        assert r.text() == was.replace("`code`", "`https://e.com`")
+        r.cmd('z')
+        // Any other text is only text.
+        r.a.s.held_text = .Some("x\ny")
+        r.select(0, 5, 11)
+        r.cmd('v')
+        assert r.text() == was.replace("ação", "x\r\ny")
+        r.cmd('z')
+        assert r.text() == was
+        r.frames(60)
+        assert std.sys.Fs.read_text("${r.dir}/Win.md")? == was
+        r.sh.close()
+    }
+}
+
+test "properties take a pasted address as it is" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        std.sys.write_text("${r.dir}/P.md", "---\nsite: here\n---\ntext\n")?
+        r.a.s.disk_changed()
+        r.a.s.open_note("P.md", .None)
+        r.send_tick()
+        r.a.s.held_text = .Some("https://e.com")
+        r.select(1, 6, 10)
+        r.cmd('v')
+        assert r.text() == "---\nsite: https://e.com\n---\ntext\n"
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_png(.Some(image.png_encode(flat(4, 4)) ?? []))
+        r.a.s.held_text = .Some("")
+        r.cmd('v')
+        assert r.text() == "---\nsite: https://e.com\n---\ntext\n" && r.a.s.toast_bad
+        assert !(std.sys.Fs.exists("${r.dir}/attachments")?)
+        r.sh.close()
+    }
+}
+
+test "a pasted image is saved, shown, and stays after undo" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.clock = clock_at("2026-12-30T14:25:01Z", 0)?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        let png = image.png_encode(flat(40, 20)) ?? []
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_png(.Some(png.clone()))
+        r.cmd('v')
+        let name = "Pasted image 20261230142501"
+        assert r.text() == "![[$name.png]]Second note\n"
+        assert std.sys.Fs.read("${r.dir}/attachments/$name.png")? == png
+        assert r.line(0).pics.len() == 1 && r.line(0).pics[0].w == 40.0
+        r.cmd('z')
+        assert r.text() == "Second note\n" && std.sys.Fs.exists("${r.dir}/attachments/$name.png")?
+        // The same second again: a number, not another image in its place. Browsers add the address.
+        r.a.s.held_text = .Some("https://e.com/p.png")
+        r.cmd('v')
+        assert r.text() == "![[$name 2.png]]Second note\n"
+        r.cmd('z')
+        // Words copied from an office app come with a picture of them.
+        r.a.s.held_text = .Some("words")
+        r.cmd('v')
+        assert r.text() == "wordsSecond note\n"
+        r.cmd('z')
+        // Plain text never makes an image.
+        r.a.s.held_text = .Some("")
+        r.paste_plain()
+        assert r.text() == "Second note\n" && r.a.s.toast_bad
+        assert std.sys.Fs.list("${r.dir}/attachments")?.len() == 2
+        r.sh.close()
+    }
+}
+
+test "an image that cannot be saved changes nothing and says why" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_png(.Some(image.png_encode(flat(4, 4)) ?? []))
+        std.sys.write_text("${r.dir}/attachments", "a file is in the way")?
+        r.select(0, 0, 6)
+        r.cmd('v')
+        assert r.text() == "Second note\n" && !r.a.s.docs[0].dirty() && r.a.s.toast_bad && r.a.s.toast.starts_with("Image not saved: ")
+        assert r.a.s.docs[0].buf.selected_text() == "Second"
+        std.sys.Fs.remove("${r.dir}/attachments")?
+        r.apply(.Run(.ReadOnly))
+        let before = all_files(r.dir)?
+        r.a.s.toast = ""
+        r.cmd('v')
+        assert r.a.s.toast == READ_ONLY
+        r.paste_plain()
+        r.drop(600.0, 100.0, ["${r.dir}/x.png"])
+        assert r.a.s.toast == READ_ONLY && r.text() == "Second note\n" && all_files(r.dir)? == before
+        r.sh.close()
+    }
+}
+
+test "dropped images go where they fall" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let out = std.r#test.TempDir.new_in("/tmp", "noltz-out")?
+        defer { let _ = (try out.close()).ok() }
+        put_image("${out.path()}/Foto Ação.png", 30, 30)?
+        put_image("${out.path()}/b.png", 30, 30)?
+        put_image("${t.path()}/mine.png", 30, 30)?
+        std.sys.write_text("${t.path()}/D.md", "one\r\ntwo\r\n```\r\ncode\r\n```\r\nsee [[Two]]\r\n")?
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("D.md", .None)
+        r.send_tick()
+        let was = r.text()
+        let page = r.page()
+        let x = page.x + r.a.s.text_x(r.a.s.focus)
+        let y: Vec<f32> = [page.y + PAGE_TOP + top + 13.0 for top in r.a.s.docs[0].layout.tops]
+        r.drop(x + 400.0, y[1], ["${out.path()}/Foto Ação.png", "${out.path()}/b.png", "${out.path()}/no.txt"])
+        assert r.text() == was.replace("two", "two![[Foto Ação.png]]\r\n![[b.png]]") && r.a.s.toast.starts_with("1 file left out")
+        assert std.sys.Fs.exists("${r.dir}/attachments/b.png")? && std.sys.Fs.exists("${out.path()}/b.png")?
+        r.cmd('z')
+        assert r.text() == was
+        // One of the vault is only linked.
+        r.drop(x + 400.0, y[0], ["${r.dir}/mine.png"])
+        assert r.text() == was.replace("one", "one![[mine.png]]") && !(std.sys.Fs.exists("${r.dir}/attachments/mine.png")?)
+        r.cmd('z')
+        // Beside a link, not inside it.
+        r.drop(x + 45.0, y[5], ["${r.dir}/mine.png"])
+        assert r.text() == was.replace("[[Two]]", "[[Two]]![[mine.png]]")
+        r.cmd('z')
+        r.drop(x + 5.0, y[3], ["${r.dir}/mine.png"])
+        assert r.text() == was && r.a.s.toast_bad
+        r.drop(20.0, 200.0, ["${r.dir}/mine.png"])
+        assert r.text() == was && r.a.s.toast_bad
+        r.drop(x, y[0], ["${out.path()}/gone.png"])
+        assert r.text() == was && r.a.s.toast.starts_with("gone.png not saved: ")
+        r.drop(x, y[0], ["${out.path()}/no.txt"])
+        assert r.text() == was && r.a.s.toast_bad
+        // In another pane, which then has the keyboard.
+        r.a.s.open_note("Two.md", .None)
+        r.apply(.Run(.SplitRight))
+        r.a.s.panel = .None
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        let first = r.a.s.pane_ids()[0]
+        assert r.a.s.focus != first
+        r.drop(r.a.s.side_w() + r.a.s.text_x(first), TOPBAR_H + PAGE_TOP + 13.0, ["${r.dir}/mine.png"])
+        assert r.a.s.focus == first && r.text() == "![[mine.png]]Second note\n"
+        r.sh.close()
+    }
+}

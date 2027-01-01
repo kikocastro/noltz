@@ -1,0 +1,140 @@
+/// Read the index and compare raw local bytes ourselves. Git status, diff-files and
+/// unstaged Git diffs would apply arbitrary filter.<driver>.clean commands.
+namespace app
+
+priv fn review_oid(bytes: [u8], sha256: bool) -> str {
+    let header = "blob ${bytes.len()}\0"
+    if sha256 {
+        let h = std.crypto.Sha256.new()
+        h.update(header)
+        h.update(bytes)
+        std.enc.hex_str(h.finish())
+    } else {
+        let h = std.crypto.Sha1.new()
+        h.update(header)
+        h.update(bytes)
+        std.enc.hex_str(h.finish())
+    }
+}
+
+fn review_stamp(path: str) -> str needs { std.sys.Fs } {
+    let .Some(st) = (try std.sys.Fs.lstat(path)).ok() else { return "missing" }
+    "${st.dev}:${st.inode_hi}:${st.inode}:${st.changed.ns}:${st.modified.ns}:${st.len}:${st.mode}"
+}
+
+/// Reject symlinks in intermediate components, including forged paths in the index.
+fn review_safe(root: str, path: str) -> bool needs { std.sys.Fs } {
+    if !core.review_git.safe_path(path) { return false }
+    let bytes: [u8] = path
+    for i in 0..bytes.len() {
+        if bytes[i] != '/' { continue }
+        let parent = "$root/${path[..i]}"
+        if (try std.sys.Fs.lstat(parent)).ok() is .Some(st) && !(st.kind is .Dir) { return false }
+    }
+    true
+}
+
+priv fn review_time(ns: i64) -> str { "${ns / 1_000_000_000}:${ns % 1_000_000_000}" }
+
+priv fn clean_entry(at: str, entry: core.review_git.Entry, st: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    // Submodules are ignored, as in the staged comparison above.
+    if entry.mode == "160000" { return st.kind is .Dir }
+    if entry.mode == "120000" {
+        // A link's content is the path it points to. It is read, never followed.
+        if !(st.kind is .Symlink) { return false }
+        let .Some(to) = (try std.sys.Fs.read_link(at)).ok() else { return false }
+        return review_oid(std.bytes.of_str(to), entry.oid.len() == 64) == entry.oid
+    }
+    if !(st.kind is .File) || entry.mode != "100644" && entry.mode != "100755" { return false }
+    if (st.mode & 0o100 != 0) != (entry.mode == "100755") { return false }
+    if entry.cached.starts_with("  ctime: ${review_time(st.changed.ns)}\n  mtime: ${review_time(st.modified.ns)}\n") &&
+       entry.cached.contains("\n  size: ${st.len}\t") { return true }
+    let .Some(raw) = (try std.sys.Fs.read_regular_bounded_nofollow(at, core.vault.PREVIEW_BYTES)).ok() else { return false }
+    review_oid(std.bytes.Bytes.into_vec(move raw), entry.oid.len() == 64) == entry.oid
+}
+
+priv fn scoped_git(program: str, root: str, move args: Vec<str>, file: str) -> Option<str> needs { std.sys.Process } {
+    args.push("--")
+    if !file.is_empty() { args.push(file.clone()) }
+    run_git(program, root, args)
+}
+
+/// The staged snapshot is already content-addressed. Overlay disk changes only in scopes that request them.
+fn ReviewRepo.local_deltas(repo: ReviewRepo, scope: str, base: str, file: str) -> Option<Vec<core.review_git.Delta>> needs { std.sys.Fs, std.sys.Process } {
+    let root = repo.root
+    let program = repo.program
+    let all: Map<str, core.review_git.Delta> = Map.new()
+    if scope != "unstaged" {
+        let args: Vec<str> = ["diff", "--cached", "--raw", "--no-abbrev", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "-M", "-z"]
+        if !base.is_empty() { args.push(base.clone()) }
+        let raw = scoped_git(program, root, move args, "")?
+        let staged = core.review_git.deltas(raw, false)?
+        for d in staged {
+            if file.is_empty() || file == d.path || file == d.old { all.insert(d.path.clone(), d.clone()) }
+        }
+        if scope == "staged" { return .Some([d.clone() for d in all.values_view()]) }
+    }
+    let raw = scoped_git(program, root, ["ls-files", "--stage", "--debug", "-z"], file)?
+    let entries = core.review_git.entries(raw)?
+    let started = std.perf.now_ns()
+    for entry in entries {
+        if std.perf.now_ns() - started > GIT_TIMEOUT_NS { return .None }
+        let path = entry.path.clone()
+        if !review_safe(root, path) { return .None }
+        let at = "$root/$path"
+        let stat = (try std.sys.Fs.lstat(at)).ok()
+        if entry.skipped && stat.is_none() { continue }
+        if !entry.conflict && stat is .Some(st) && clean_entry(at, entry, st) {
+            if !file.is_empty() && scope != "worktrees" && !all.contains(path) {
+                all.insert(path.clone(), core.review_git.Delta { path: path.clone(), before: entry.oid.clone(), kind: .Modified, unchanged: true })
+            }
+            continue
+        }
+        let d = all.get_cloned(path) ?? core.review_git.Delta { path: path.clone(), before: entry.oid.clone(), kind: .Modified }
+        if entry.conflict { d.kind = .Conflict }
+        else if stat.is_none() { d.kind = .Deleted }
+        else if stat is .Some(st) && st.kind is .File && (st.mode & 0o100 != 0) != (entry.mode == "100755") {
+            d.mode = if entry.mode == "100755" { "Executable bit removed" } else { "Executable bit added" }
+        }
+        all.insert(path, move d)
+    }
+    let others = scoped_git(program, root, ["ls-files", "--others", "--exclude-standard", "-z"], file)?
+    for path in others.split("\0") {
+        if path.is_empty() || path.ends_with("/") { continue }
+        if !review_safe(root, path) { return .None }
+        let d = all.get_cloned(path) ?? core.review_git.Delta { path: path.clone(), kind: .Untracked }
+        if d.kind is .Deleted { d.kind = .Modified }
+        all.insert(path.clone(), move d)
+    }
+    let rows: Vec<core.review_git.Delta> = [d.clone() for d in all.values_view()]
+    rows.sort_by({ x, y => x.path.cmp(y.path) })
+    .Some(move rows)
+}
+
+/// Preserve sidebar branch, ahead/behind, marks and the legacy Worktrees reader.
+fn review_status(program: str, dir: str, tracking: bool) -> Option<core.git.Status> needs { std.sys.Process, std.sys.Fs } {
+    let start = std.sys.Fs.resolve(dir) ?? ""
+    let place = core.git.at(start)?
+    let raw = run_git(program, start, ["worktree", "list", "--porcelain", "-z"])?
+    let status = core.git.Status {}
+    for tree in core.checkouts.trees(raw) {
+        if tree.revision.len() < 8 || tree.root != start { continue }
+        status.commit = core.review_git.nonzero(tree.revision)
+        if tree.branch != tree.revision[..8] { status.branch = tree.branch.clone() }
+        break
+    }
+    if status.commit.is_empty() && status.branch.is_empty() { return .None }
+    let repo = ReviewRepo { program: program.clone(), root: start.clone() }
+    let files = repo.local_deltas("working", status.commit, "")?
+    for d in files { status.files.push((d.path.clone(), d.kind)) }
+    if tracking && !status.branch.is_empty() && !status.commit.is_empty() &&
+        run_git(program, start, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}", "--"]) is .Some(count) {
+        let parts = count.trim().split("\t")
+        if parts.len() == 2 {
+            status.ahead = std.text.parse_u64(parts[0]) ?? 0
+            status.behind = std.text.parse_u64(parts[1]) ?? 0
+        }
+    }
+    if branch_at(place.store).is_empty() { return .None }
+    .Some(move status)
+}

@@ -1,0 +1,59 @@
+namespace core.sections
+
+/// The text of a part, with the line it starts on and how many it has.
+priv fn show(text: str, p: Option<Part>) -> str {
+    let .Some(q) = p else { return "none" }
+    "${q.line}+${q.lines}:${text[q.from..q.to]}"
+}
+
+test "a target names a note, a heading or a block" {
+    assert place("Note") == .Whole && place("Note#") == .Whole && place("") == .Whole
+    assert place("Note# A b ") == .Heading("A b") && place("#A#B") == .Heading("A#B")
+    assert place("Note#^id") == .Block && place("Note#A#^id") == .Block
+}
+
+test "the body leaves out properties and blank ends" {
+    let t = "---\na: 1\n---\n\nfirst\n\nlast\n\n"
+    assert show(t, .Some(body(t))) == "4+3:first\n\nlast"
+    let u = "---\nnot closed\n"
+    assert show(u, .Some(body(u))) == "0+2:---\nnot closed"
+    for empty in ["", "\n\n", "---\na: 1\n---\n", "---\na: 1\n---"] { assert body(empty).lines == 0 && body(empty).from == body(empty).to }
+}
+
+test "a section ends at the next heading that is not below it" {
+    let t = "# Top\nintro\n## One\na\n### Deep\nb\n\n## Two\n```\n## One\n```\nc"
+    assert show(t, find(t, "One")) == "2+4:## One\na\n### Deep\nb"
+    assert show(t, find(t, "two")) == "7+5:## Two\n```\n## One\n```\nc"
+    assert show(t, find(t, "Deep")) == "4+2:### Deep\nb"
+    assert show(t, find(t, "Top#One#Deep")) == "4+2:### Deep\nb"
+    assert find(t, "Two#Deep") == .None && find(t, "Gone") == .None && find("", "x") == .None
+}
+
+test "headings match as links spell them" {
+    let t = "# Plan: **big** [[Home|house]]\r\nx\r\n## Ação\r\ny\r\n## Acao\r\nz\r\n"
+    assert show(t, find(t, "plan big Home house")).starts_with("0+6:")
+    assert show(t, find(t, "ação")) == "2+2:## Ação\r\ny"
+    assert show(t, find(t, "ACAO")) == "4+2:## Acao\r\nz"
+    assert show("# Até\nx", find("# Até\nx", "ate")) == "0+2:# Até\nx"
+}
+
+test "a link to a heading leads back to it" {
+    let text = "---\n# no\n---\n# Plan: **50%** #done\n## Notes\n# See [[A|the b]] and [c](d)\r\n## Notes\n# Ação_1\n#  \n## Notes\n"
+    assert name_of(text, 3) == "Plan 50 done"
+    assert name_of(text, 4) == "Notes"
+    assert name_of(text, 6).ends_with("#Notes") && name_of(text, 7) == "Ação_1"
+    for line in [3u64, 4, 5, 6, 7] {
+        let name = name_of(text, line)
+        assert find(text, name) is .Some(p) && p.line == line
+        assert !name.contains("[") && !name.contains("|") && !name.contains("]")
+    }
+    assert name_of(text, 8) == "" && name_of(text, 1) == "" && name_of(text, 99) == ""
+    // Nothing tells these apart, so the link goes to the first.
+    assert name_of("# A\n# A\n", 1) == "A"
+}
+
+test "recent section captions use the last visible heading before the caret" {
+    assert around("# Before\nBody\n```\n# Code\n```\n## After\n", 4) == "Before"
+    assert around("# Before\n## **After**\n", 1) == "After"
+    assert around("No headings", 12) == ""
+}

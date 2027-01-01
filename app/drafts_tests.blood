@@ -1,0 +1,167 @@
+namespace app
+
+test "worktree preview reads a linked draft and compares unsaved home edits without changing either checkout" {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, ui.desktop.Host.Memory } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let root = "$dir/Home"
+        let wt = "$dir/Review copy"
+        let r = Rig.open("$root/Notes")?
+        git(at, root, ["init", "-q", "-b", "main"])?
+        git(at, root, ["add", "."])?
+        git(at, root, ["commit", "-q", "-m", "base"])?
+        git(at, root, ["worktree", "add", "-q", "-b", "topic", wt.clone()])?
+        let draft = "# One\n\n[[Pasta/Ação]]\n\n## Watering\n- [ ] Never tick\n"
+        std.sys.write_text("$wt/Notes/One.md", draft)?
+        std.sys.write_text("$wt/Notes/Pasta/Ação.md", "Linked only on branch")?
+        std.sys.write_text("$wt/Notes/Untracked.md", "New draft")?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.type("My edit")
+        let current = r.text()
+        assert current.contains("My edit")
+        let disk = std.sys.Fs.read_text("$root/Notes/One.md")?
+        r.apply(.Draft(.Exact("$wt/Notes/One.md", "Watering")))
+        assert r.a.s.panel is .Worktrees && r.a.s.drafts.handoffs.len() == 1
+        assert r.a.s.drafts.page is .Some(p) && p.file.branch == "topic" && p.file.home_branch == "main" && p.buf.text() == draft
+        assert r.a.s.drafts.page is .Some(p) && p.home_exists && p.origin.contains("Unsaved")
+        r.type("accidental")
+        r.apply(.Run(.ToggleTask))
+        r.cmd('d')
+        let cache = ReviewBook {}
+        r.finish_review(mut cache)
+        assert !r.a.s.review.book.a.is_empty()
+        assert r.a.s.review.home_buffer && r.a.s.review.book.a[0].contains("My edit")
+        assert r.a.s.review.book.diff.added > 0 && r.a.s.review.book.diff.removed > 0
+        assert r.text() == current && r.a.s.docs.len() == 1 && r.a.s.back.is_empty()
+        assert std.sys.Fs.read_text("$root/Notes/One.md")? == disk
+        r.cmd('d')
+        r.a.s.follow_draft("Missing")
+        assert !(std.sys.Fs.exists("$wt/Notes/Missing.md") ?? false)
+        r.a.s.follow_draft("Pasta/Ação")
+        assert r.a.s.drafts.page is .Some(p) && p.buf.text() == "Linked only on branch"
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.drafts.page is .Some(p) && p.file.path == "One.md"
+        r.apply(.Draft(.Exact("$wt/Notes/Untracked.md", "")))
+        assert r.a.s.drafts.page is .Some(p) && !p.home_exists && p.origin == "Only in this worktree"
+        assert r.a.s.vault.find("Untracked.md").is_none() && r.a.s.vault.folder() == "$root/Notes"
+        assert std.sys.Fs.read_text("$wt/Notes/One.md")? == draft
+        std.sys.Fs.rename(wt, "$dir/Removed")?
+        std.sys.Fs.make_dir_all("$wt/Notes")?
+        std.sys.write_text("$wt/Notes/One.md", "Replacement")?
+        r.apply(.Draft(.Reopen(1)))
+        assert r.a.s.drafts.page is .Some(p) && p.missing && p.home_exists && p.buf.text().is_empty()
+        r.apply(.Draft(.Main))
+        assert r.a.s.panel is .None && r.text() == current
+        r.sh.close()
+    }
+}
+
+test "worktree panel supports keyboard filtering, opening, and back without closing a tab" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let r = Rig.open("$dir/Home")?
+        let wt = "$dir/Other"
+        std.sys.Fs.make_dir_all(wt)?
+        std.sys.write_text("$wt/Review.md", "# Review\n\nRead only")?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.key(.Char { ch: 'g' }, ui.Mods { cmd: true, ctrl: true })
+        assert r.a.s.panel is .Worktrees && r.a.s.drafts.busy && r.a.s.drafts.query.is_some()
+        let f = DraftRef { root: wt.clone(), path: "Review.md", home: "$dir/Home", branch: "topic", identity: dir_identity(wt) }
+        let rows: Vec<DraftChange> = [DraftChange { file: f, kind: .Untracked, committed: false }]
+        r.a.s.listed("$dir/Home", Listing { repo: "$dir/Home", rows: move rows, branches: ["topic"] })
+        r.frames(2)
+        r.type("no result")
+        assert r.a.s.drafts.matched.is_empty()
+        r.key(.Escape, ui.Mods {})
+        r.type("review")
+        assert r.a.s.drafts.filter == "review" && r.a.s.drafts.matched.len() == 1
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.drafts.page is .Some(p) && !p.missing && p.buf.locked
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.panel is .Worktrees && r.a.s.drafts.page.is_none()
+        r.cmd('w')
+        assert r.a.s.panel is .None && r.a.s.docs.len() == 1
+        r.a.s.held_text = .Some("$wt/Review.md")
+        r.apply(.Run(.CopiedPath))
+        assert r.a.s.drafts.page is .Some(p) && p.file.path == "Review.md"
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.panel is .None
+        r.sh.close()
+    }
+}
+
+test "worktree handoffs persist metadata only and revalidate the checkout on click" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let r = Rig.open("$dir/Home")?
+        let wt = "$dir/Draft copy"
+        std.sys.Fs.make_dir_all(wt)?
+        let path = "$wt/Ação.md"
+        std.sys.write_text(path, "## Topic\nPrivate text")?
+        r.apply(.Draft(.Exact(path.clone(), "Topic\nworkspace Another")))
+        let saved = r.a.s.session().encode()
+        assert saved.contains("handoff {") && !saved.contains("Private text") && !saved.contains("\nworkspace Another") && !saved.contains("tab Ação.md")
+        let handoff = Session.decode(saved)
+        assert handoff.handoffs == r.a.s.drafts.handoffs
+        std.sys.Fs.rename(wt, "$dir/Old")?
+        std.sys.Fs.make_dir_all(wt)?
+        std.sys.write_text(path, "A different file")?
+        let restored = State.new(core.vault.Vault.open("$dir/Home")?)
+        restored.put_on(handoff)
+        assert restored.drafts.page.is_none() && restored.docs.is_empty()
+        restored.draft_msg(.Reopen(0))
+        assert restored.drafts.page is .Some(p) && p.missing && p.buf.text().is_empty()
+        assert Session.decode("handoff invalid\nhandoff {}\n").handoffs.is_empty()
+        let bad = DraftRef { path: "../unsafe.md", ..handoff.handoffs[0].clone() }
+        assert saved_handoff(std.json.encode(bad)).is_none()
+        r.sh.close()
+    }
+}
+
+test "worktree reader clicks stay in scope and equal image paths use different textures" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let home = "$dir/Home"
+        let wt = "$dir/Review"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(wt)?
+        put_image("$home/Picture.png", 100, 50)?
+        put_image("$wt/Picture.png", 60, 120)?
+        std.sys.write_text("$home/Photos.md", "Home\n![[Picture.png]]")?
+        std.sys.write_text("$wt/Photos.md", "[[One]]\n![[Picture.png]]")?
+        std.sys.write_text("$wt/One.md", "External file")?
+        std.sys.Fs.symlink(home, "$wt/Escape")?
+        let r = Rig.open(home)?
+        r.a.s.open_note("Photos.md", .None)
+        r.send_tick()
+        r.decode()
+        let first = r.line(1).pics[0].id
+        r.a.s.held_text = .Some("\"$wt/Photos.md\"")
+        r.apply(.Run(.CopiedPath))
+        r.decode()
+        let assert .Some(p) = r.a.s.drafts.page
+        let second = p.layout.lines[1].pics[0].id
+        assert first != second && r.a.s.pics.items[first].size.w == 100 && r.a.s.pics.items[second].size.w == 60
+        assert !r.a.s.pics.items[second].image.is_none()
+        let assert .Some(frame) = r.w.rect_of(viewer_id().child("draft"))
+        let x = frame.x + (r.a.s.win_w - p.layout.width) / 2.0 + 8.0
+        let y = frame.y + PAGE_TOP + p.layout.tops[0] + 8.0
+        r.click(x, y)
+        assert r.a.s.drafts.page is .Some(page) && page.buf.text() == "External file"
+        r.apply(.Draft(.Exact("$wt/Escape/One.md", "")))
+        assert r.a.s.drafts.page is .Some(page) && page.buf.text() == "External file"
+        r.cmd('o')
+        assert r.a.s.panel is .Files && r.a.s.drafts.page.is_none()
+        r.sh.close()
+    }
+}

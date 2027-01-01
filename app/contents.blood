@@ -1,0 +1,304 @@
+/// The panel beside the page. It has two tabs: the headings of the note in front, and its backlinks.
+///
+/// The headings are read once when they come into view. From there `Layout.apply` keeps them current
+/// with `core.outline.follow`, so a key typed in the note reads only the lines it changed. While they
+/// are out of sight, scrolled pages can still use the same index for sticky headings.
+///
+/// Collapsing a heading here (`Heading.shut`) only shortens the list. Folding a section on the page is
+/// up to `folds.blood`, and neither does the other.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum Aside { Contents, Links }
+
+/// `Go` and `Turn`, which collapses or expands, take the place of a heading in `Layout.headings`.
+@derive(Copy)
+pub enum ContentsMsg { Show(Aside), Go(u64), Turn(u64), Scroll(f32) }
+
+/// The heading that was gone to. It stays marked until the page moves or the note changes, although
+/// others may be closer to the top.
+@derive(Copy)
+pub struct Went { pub doc: u64, pub line: u64, pub rev: u64, pub scroll: Option<f32> = .None }
+
+pub struct Contents {
+    /// The headings in the list, of the tab with this `Doc.id`.
+    pub rows: Vec<u64> = []
+    pub doc: u64 = 0
+    /// The heading whose section is on screen.
+    pub here: Option<u64> = .None
+    pub scroll: f32 = 0.0
+    pub went: Option<Went> = .None
+}
+
+/// A heading that was right-clicked.
+@derive(Copy, Eq)
+pub struct HeadSpot { pub doc: u64, pub line: u64 }
+
+/// The least room a page keeps beside the panel. With less, the panel stays away.
+priv const MIN_PAGE_W: f32 = 440.0
+priv const LIST_PAD: f32 = 8.0
+
+/// Whether pages stay wide enough to read with the panel there.
+pub fn State.fits_aside(s: State) -> bool { !s.compact() && s.aside_limit() >= ASIDE_MIN }
+
+fn State.aside_limit(s: State) -> f32 {
+    let keep = if s.cols.len() == 1 { MIN_PAGE_W } else { s.panes_minimum() }
+    std.num.min(SIDEBAR_MAX, s.win_w - s.side_w() - keep)
+}
+
+priv fn State.shows_contents(s: State) -> bool { s.aside_tab is .Contents && s.links_w() > 0.0 }
+
+/// Opens the panel on `tab`, or closes it if that is what it shows.
+pub fn State.toggle_aside(mut s: State, tab: Aside) {
+    s.aside = !s.aside || s.aside_tab != tab || s.focus_mode
+    s.aside_tab = tab
+    if !s.aside { return }
+    s.focus_mode = false
+    if !s.fits_aside() { s.say("The side panel will show once the window is wider", false) }
+}
+
+// ---- Keeping it current
+
+/// Reads the headings, unless they are being kept current. What was collapsed stays so.
+priv fn Doc.list_headings(mut d: Doc) {
+    if d.layout.listed { return }
+    let all = core.outline.headings(d.buf)
+    core.outline.keep_shut(mut all, d.layout.headings)
+    d.layout.headings = move all
+    d.layout.listed = true
+}
+
+/// Once the pages are laid out: what the list holds, and which heading is marked. The list only moves by
+/// itself when the mark does.
+pub fn State.settle_contents(mut s: State) {
+    let panel = s.shows_contents() && s.has_doc()
+    for i in 0..s.docs.len() {
+        if panel && i == s.cur { continue }
+        if s.sticky_headings && s.docs[i].scroll > PAGE_TOP {
+            let (c, r) = s.spot(s.docs[i].pane)
+            if s.cols[c].panes[r].front == s.docs[i].id {
+                s.docs[i].list_headings()
+                continue
+            }
+        }
+        s.docs[i].layout.listed = false
+    }
+    if !panel { return }
+    let i = s.cur
+    s.docs[i].list_headings()
+    core.outline.shown(s.docs[i].layout.headings, mut s.contents.rows)
+    let here = s.section_in_sight()
+    let id = s.docs[i].id
+    let moved = s.contents.doc != id || s.contents.here != here
+    if s.contents.doc != id { s.contents.scroll = 0.0 }
+    s.contents.doc = id
+    s.contents.here = here
+    if moved && s.contents.marked() is .Some(k) {
+        let y = LIST_PAD + k.to_f32() * TREE_ROW_H
+        let room = s.win_h - TOPBAR_H
+        if y < s.contents.scroll || y + TREE_ROW_H > s.contents.scroll + room { s.contents.scroll = y - room / 2.0 }
+    }
+    s.scroll_contents(0.0)
+}
+
+priv fn State.scroll_contents(mut s: State, by: f32) {
+    let all = s.contents.rows.len().to_f32() * TREE_ROW_H + LIST_PAD * 2.0
+    s.contents.scroll = std.num.clamp(s.contents.scroll + by, 0.0, std.num.max(0.0, all - (s.win_h - TOPBAR_H)))
+}
+
+/// The row that is marked: that of `here`, or of the collapsed heading it is under.
+pub fn Contents.marked(c: Contents) -> Option<u64> {
+    let .Some(here) = c.here else { return .None }
+    let lo: u64 = 0
+    let hi = c.rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if c.rows[mid] <= here { lo = mid + 1 } else { hi = mid }
+    }
+    if lo > 0 { .Some(lo - 1) } else { .None }
+}
+
+/// The heading that the text being read is under.
+priv fn State.section_in_sight(mut s: State) -> Option<u64> {
+    let i = s.cur
+    let top = s.docs[i].scroll
+    if s.contents.went is .Some(w) && w.doc == s.docs[i].id {
+        let k = s.heading_at(w.line)
+        if k is .Some(_) && w.rev == s.docs[i].buf.rev && (w.scroll ?? top) == top {
+            s.contents.went = .Some(Went { scroll: .Some(top), ..w })
+            return k
+        }
+        s.contents.went = .None
+    }
+    // From the first line at the top of the note to the last at its end, so that every section gets its
+    // turn; in between, a bit above the middle of the page.
+    let low = s.page_h(s.docs[i].pane) * 0.4
+    let most = s.docs[i].layout.height() - low
+    let part = if most <= 0.0 { 0.0 } else { std.num.min(1.0, top / std.num.min(low, most)) }
+    let y = top + 12.0 + (low - 12.0) * part
+    // Properties are no section, so the text below them counts as the top.
+    let text = s.docs[i].layout.tops[s.docs[i].layout.front_end] + 12.0
+    if y < text { y = std.num.min(text, top + low) }
+    core.outline.at(s.docs[i].layout.headings, s.docs[i].layout.line_at(y))
+}
+
+/// The heading on line `line` of the note in use, as its place in the list of all.
+priv fn State.heading_at(s: State, line: u64) -> Option<u64> {
+    if !s.has_doc() { return .None }
+    let k = core.outline.at(s.docs[s.cur].layout.headings, line)
+    if k is .Some(at) && s.docs[s.cur].layout.headings[at].line == line { k } else { .None }
+}
+
+// ---- What it does
+
+pub fn State.contents_msg(mut s: State, m: ContentsMsg) needs { ui.WindowHost, std.sys.Fs } {
+    match m {
+        .Scroll(by) => { s.scroll_contents(by); return }
+        .Show(tab) => s.aside_tab = tab
+        .Go(k) => if s.has_doc() && k < s.docs[s.cur].layout.headings.len() { s.go_to_heading(s.docs[s.cur].layout.headings[k].line) }
+        .Turn(k) => if s.has_doc() && k < s.docs[s.cur].layout.headings.len() { s.docs[s.cur].layout.headings[k].shut = !s.docs[s.cur].layout.headings[k].shut }
+    }
+    s.want_page = true
+}
+
+/// Goes to a line of the note in use as to a search result, so that Go back returns.
+pub fn State.go_to_heading(mut s: State, line: u64) needs { ui.WindowHost, std.sys.Fs } {
+    let path = s.docs[s.cur].path.clone()
+    s.visit(path, .Some(line))
+    s.contents.went = .Some(Went { doc: s.docs[s.cur].id, line, rev: s.docs[s.cur].buf.rev })
+}
+
+/// The heading that a menu is about, if it is still there.
+priv fn State.heading_of(s: State, t: Thing) -> Option<u64> {
+    if t is .Heading(h) && s.has_doc() && s.docs[s.cur].id == h.doc { s.heading_at(h.line) } else { .None }
+}
+
+/// Whether one of the `Action`s on headings can be picked.
+pub fn State.can_on_heading(s: State, t: Thing, a: Action) -> bool {
+    if a is .ShutAll | .OpenAll {
+        if !s.has_doc() { return false }
+        let n = s.docs[s.cur].layout.headings.len()
+        for k in 0..n {
+            let shut = s.docs[s.cur].layout.headings[k].shut
+            if if a is .OpenAll { shut } else { !shut && core.outline.has_below(s.docs[s.cur].layout.headings, k) } { return true }
+        }
+        return false
+    }
+    let .Some(k) = s.heading_of(t) else { return false }
+    let line = s.docs[s.cur].layout.headings[k].line
+    match a {
+        .FoldSection => !s.docs[s.cur].layout.lines[line].away && s.docs[s.cur].layout.lines[line].fold_to == 0 && s.docs[s.cur].layout.can_fold(line)
+        .UnfoldSection => !s.docs[s.cur].layout.lines[line].away && s.docs[s.cur].layout.lines[line].fold_to > 0
+        _ => true
+    }
+}
+
+/// Does what `can_on_heading` allowed.
+pub fn State.act_on_heading(mut s: State, t: Thing, a: Action) needs { ui.WindowHost, std.sys.Fs } {
+    if a is .ShutAll | .OpenAll {
+        for k in 0..s.docs[s.cur].layout.headings.len() {
+            let shut = a is .ShutAll && core.outline.has_below(s.docs[s.cur].layout.headings, k)
+            s.docs[s.cur].layout.headings[k].shut = shut
+        }
+        return
+    }
+    let .Heading(h) = t else { return }
+    if a is .GoTo { s.go_to_heading(h.line) } else { s.toggle_fold(h.line) }
+}
+
+/// A link to the note at `path`, or to the heading that `t` is.
+pub fn State.link_for(s: State, t: Thing, path: str) -> str {
+    let part = if t is .Block(h) { core.sections.name_of(s.docs[s.cur].buf.text(), h.line) } else if s.heading_of(t) is .Some(k) { core.sections.name_of(s.docs[s.cur].buf.text(), s.docs[s.cur].layout.headings[k].line) } else { "" }
+    s.vault.link_to(s.vault.find(path) ?? 0, if part.is_empty() { "" } else { "#$part" })
+}
+
+// ---- Drawing
+
+pub fn draw_aside(s: State, p: Palette, w: f32, quiet: f32, mut v: ui.View<Msg>) {
+    let contents = s.aside_tab is .Contents
+    let st = v.style(ui.Style { bg: .Some(p.side), clip_children: true })
+    v.stack("links", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: st }) { mut v =>
+        if contents { draw_contents(s, p, quiet, mut v) } else { draw_links(s, p, quiet, mut v) }
+        let head = v.style(ui.Style { bg: .Some(p.side), pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true } })
+        v.row("tabs", ui.Box { w: .Fixed { pt: s.aside_size() }, h: .Fixed { pt: TOPBAR_H }, gap: 4.0, align: .Center, style: head }) { mut v =>
+            draw_aside_tab(s, p, quiet, "contents", "Contents", contents, .Contents, mut v)
+            draw_aside_tab(s, p, quiet, "backlinks", if s.links.is_empty() { "Backlinks" } else { "Backlinks ${s.links.len()}" }, !contents, .Links, mut v)
+            v.space()
+        }
+        // The rows that scrolled under it are out of reach.
+        v.on_input_masked(ui.InputMask.of(.Down)) { move _ => .Send(.KeepPage) }
+    }
+    v.on_input_masked(list_keys().with(.Wheel).with(.Down)) { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(if contents { .Contents(.Scroll(dy)) } else { .ScrollLinks(dy) })
+        .Down { .. } => {
+            if contents && context_press(.Contents, e) is .Send(m) { return .Send(m) }
+            .Send(.List(.Take(if contents { .Contents } else { .Links })))
+        }
+        _ => list_input(e)
+    } }
+}
+
+priv fn draw_aside_tab(s: State, p: Palette, quiet: f32, key: str, name: str, on: bool, tab: Aside, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { opacity: quiet, radius: 8.0, pad: ui.Insets.xy(12.0, 0.0), bg: .Some(if on { p.active } else { p.side }), hover_bg: .Some(if on { p.active } else { p.hover }) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: st }) { mut v =>
+        v.on_click(.Contents(.Show(tab)))
+        label(mut v, "t", name, 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if on { p.text } else { p.muted })
+    }
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    if tab is .Contents { tip(mut v, s, "Table of contents", "⇧⌘C") } else { tip(mut v, s, "Notes that link here", "⇧⌘B") }
+}
+
+/// Only the rows in sight, however many headings there are.
+priv fn draw_contents(s: State, p: Palette, quiet: f32, mut v: ui.View<Msg>) {
+    let ready = s.has_doc() && s.contents.doc == s.docs[s.cur].id
+    if !ready || s.contents.rows.is_empty() {
+        let pad = v.style(ui.Style { opacity: quiet, pad: ui.Insets { left: 22.0, top: TOPBAR_H + LIST_PAD, right: 14.0, bottom: 0.0, specified: true } })
+        v.col("none", ui.Box { w: .Fixed { pt: s.aside_size() }, style: pad }) { mut v =>
+            label(mut v, "t", if s.has_doc() { "No headings in this note" } else { "No note is open" }, 13.0, ui.FACE_REGULAR, p.faint)
+        }
+        return
+    }
+    let top: u8 = 6
+    for h in s.docs[s.cur].layout.headings { top = std.num.min(top, h.level) }
+    let marked = s.contents.marked()
+    let lit = s.lit_row(.Contents)
+    let from = (std.num.max(0.0, s.contents.scroll - LIST_PAD) / TREE_ROW_H).to_u64()
+    let end = std.num.min(s.contents.rows.len(), from + (s.win_h / TREE_ROW_H).to_u64() + 2)
+    let pad = v.style(ui.Style { opacity: quiet, pad: ui.Insets { left: 8.0, top: TOPBAR_H + LIST_PAD + from.to_f32() * TREE_ROW_H - s.contents.scroll, right: 8.0, bottom: 0.0, specified: true } })
+    v.col("rows", ui.Box { w: .Fixed { pt: s.aside_size() }, h: .Fill, style: pad }) { mut v =>
+        for r in from..end {
+            let k = s.contents.rows[r]
+            // The panel slides away after the tab that these are from is gone.
+            if k < s.docs[s.cur].layout.headings.len() { draw_heading_row(s, p, k, top, marked == .Some(r), lit == .Some(r), mut v) }
+        }
+    }
+}
+
+priv fn draw_heading_row(s: State, p: Palette, k: u64, top: u8, here: bool, lit: bool, mut v: ui.View<Msg>) {
+    let d = s.cur
+    let level = s.docs[d].layout.headings[k].level - top
+    let shut = s.docs[d].layout.headings[k].shut
+    let ringed = lit || s.is_ringed(.Heading(HeadSpot { doc: s.docs[d].id, line: s.docs[d].layout.headings[k].line }))
+    let st = v.style(ui.Style {
+        radius: ROW_RADIUS, pad: ui.Insets { left: 4.0 + level.to_f32() * 14.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true }
+        bg: .Some(if here { p.active } else { p.side }), hover_bg: .Some(if here { p.active } else { p.hover })
+        border_w: if ringed { 1.5 } else { 0.0 }, border: .Some(p.accent)
+    })
+    v.row_ix(k, ui.Box { h: .Fixed { pt: TREE_ROW_H }, align: .Center, gap: 2.0, style: st }) { mut v =>
+        v.on_click(.Contents(.Go(k)))
+        if core.outline.has_below(s.docs[d].layout.headings, k) {
+            v.row("c", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.Contents(.Turn(k)))
+                v.system_symbol("i", if shut { "chevron.right" } else { "chevron.down" }, 12.0, 9.0, 2, .Color { color: p.faint })
+            }
+            v.describe_label(if shut { "Expand" } else { "Collapse" })
+            tip(mut v, s, if shut { "Expand" } else { "Collapse" }, "")
+        } else {
+            v.spacer("c", .Fixed { pt: 18.0 }, .Fixed { pt: 1.0 })
+        }
+        let text = s.docs[d].layout.headings[k].text
+        label(mut v, "t", if text.is_empty() { "Empty heading" } else { text.clone() }, 13.0, if level == 0 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if here { p.text } else { p.muted })
+    }
+    v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e => context_press(.Heading(k), e) }
+}

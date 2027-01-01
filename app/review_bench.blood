@@ -1,0 +1,59 @@
+/// Reproducible, read-only benchmark for a vault with a changed document.
+namespace app
+
+fn bench_review(root: str) -> u8 needs { std.sys.Process, ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let .Some(vault) = (try core.vault.Vault.open(root)).ok() else { return 1 }
+    let s = State.new(move vault)
+    let sh = ui.Window.open(1180.0, 780.0, "Review", .Light, .Headless { scale: .Retina2x })
+    defer sh.close()
+    let _ = add_fonts(mut sh)
+    s.use_host(sh.host_handle())
+    let w = ui.Scene.open<Msg>(4096, 1180.0, 780.0)
+    w.prefer(.Instant)
+    let cache = ReviewBook {}
+    let program = find_git()
+    let lists: Vec<u64> = []
+    let reads: Vec<u64> = []
+    let scrolls: Vec<u64> = []
+    let diffs: Vec<u64> = []
+    let projection: Vec<u64> = []
+    for _ in 0..7 {
+        let start = std.perf.now_ns()
+        s.start_review(ReviewQuery { root: root.clone() }, false)
+        let .Some(job) = std.mem.replace(mut s.review.pending, .None) else { return 1 }
+        let reply = review_work(program, move job, mut cache)
+        s.receive_review(move reply.result)
+        let listed = std.perf.now_ns()
+        lists.push(listed - start)
+        let .Some(row) = s.review.current() else { return 1 }
+        let pair = review_pair(program, row)
+        let read = std.perf.now_ns()
+        reads.push(read - listed)
+        let book = ReviewBook.read(move pair)
+        let compared = std.perf.now_ns()
+        diffs.push(compared - read)
+        let spread = book.project(s.review.options)
+        s.receive_review(.Loaded(move book, .Some(move spread)))
+        s.settle()
+        w.invalidate()
+        let kind = w.step_host_with(s, mut sh, draw)
+        let _ = sh.present_offscreen(mut w, kind, false)
+        projection.push(std.perf.now_ns() - compared)
+    }
+    std.sys.Stdio.eprintln("${s.review.order.len()} files, ${s.review.book.b.len()} lines, ${s.review.book.steps.len()} changed rows")
+    for _ in 0..240 {
+        let t = std.perf.now_ns()
+        s.review_msg(.Scroll(35.0))
+        s.settle()
+        w.invalidate()
+        let kind = w.step_host_with(s, mut sh, draw)
+        let _ = sh.present_offscreen(mut w, kind, false)
+        scrolls.push(std.perf.now_ns() - t)
+    }
+    report("list and filter", move lists)
+    report("acquire first pair", move reads)
+    report("compare", move diffs)
+    report("project and first offscreen frame", move projection)
+    report("review scroll frame", move scrolls)
+    0
+}

@@ -1,0 +1,151 @@
+/// Tasks as the Obsidian Tasks plugin reads them: what the character in the box means, the details typed
+/// after the text, which lines of a note are tasks, and what ticking one writes.
+namespace core.tasks
+
+/// Where the plugin keeps its settings.
+pub const FILE: str = ".obsidian/plugins/obsidian-tasks-plugin/data.json"
+
+/// What a status stands for, in the order that `sort by status.type` uses.
+@derive(Copy, Eq, Show)
+pub enum Kind { InProgress, Todo, OnHold, Done, Cancelled, NonTask }
+
+/// What a character in the box means, and the character that ticking puts there.
+@derive(Eq, Show)
+pub struct Status {
+    pub symbol: u32
+    pub name: str
+    pub next: u32
+    pub kind: Kind
+}
+
+/// The plugin's settings that matter here. Without its file these are its defaults.
+@derive(Eq)
+pub struct Settings {
+    pub statuses: Vec<Status>
+    /// Only lines that hold this are tasks, if it isn't empty.
+    pub global_filter: str = ""
+    /// Lines that come before those of every query.
+    pub global_query: str = ""
+    /// Texts that `preset name` stands for.
+    pub presets: Vec<(str, str)> = []
+    pub done_date: bool = true
+    pub cancelled_date: bool = true
+    /// The plugin reads details from `[due:: 2026-01-01]` instead of from emoji.
+    pub dataview: bool = false
+    /// The plugin takes a scheduled date from the note's name for tasks without dates.
+    pub date_from_name: bool = false
+}
+
+/// A settings file that can't be used. The message names it and is for showing.
+pub struct BadSettings { pub why: str }
+
+/// The plugin's settings when it has saved none.
+pub fn Settings.defaults() -> Settings { Settings { statuses: joined(core_statuses(), custom_statuses()), presets: presets() } }
+
+priv fn joined(move a: Vec<Status>, move b: Vec<Status>) -> Vec<Status> {
+    for s in move b { a.push(move s) }
+    a
+}
+
+priv fn core_statuses() -> Vec<Status> {
+    [Status { symbol: ' ', name: "Todo", next: 'x', kind: .Todo }, Status { symbol: 'x', name: "Done", next: ' ', kind: .Done }]
+}
+
+priv fn custom_statuses() -> Vec<Status> {
+    [Status { symbol: '/', name: "In Progress", next: 'x', kind: .InProgress }, Status { symbol: '-', name: "Cancelled", next: ' ', kind: .Cancelled }]
+}
+
+priv fn presets() -> Vec<(str, str)> {
+    [
+        ("this_file", "path includes {{query.file.path}}"), ("this_folder", "folder includes {{query.file.folder}}")
+        ("this_root", "root includes {{query.file.root}}")
+        ("hide_date_fields", "# Hide any values for all date fields\nhide due date\nhide scheduled date\nhide start date\nhide created date\nhide done date\nhide cancelled date")
+        ("hide_non_date_fields", "# Hide all the non-date fields, but not tags\nhide id\nhide depends on\nhide recurrence rule\nhide on completion\nhide priority")
+        ("hide_query_elements", "# Hide postpone, edit and backinks\nhide postpone button\nhide edit button\nhide backlinks")
+        ("hide_everything", "# Hide everything except description and any tags\npreset hide_date_fields\npreset hide_non_date_fields\npreset hide_query_elements")
+    ]
+}
+
+/// The plugin's settings in the vault, or its defaults if it has none. A damaged file fails: names and
+/// filters guessed without it would give wrong lists.
+pub fn Settings.read(v: core.vault.Vault) -> Settings needs { std.sys.Fs } fails { BadSettings } {
+    let text = try { v.read(FILE)?.0 } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound | .NotDir { return Settings.defaults() }
+            fail BadSettings { why: "Could not read $FILE: ${kind.message()}" }
+        }
+    }
+    try { settings_in(text)? } catch {
+        BadSettings { why } => fail BadSettings { why: why.clone() }
+        e => fail BadSettings { why: "$FILE: ${e.format_in(text)}" }
+    }
+}
+
+priv fn settings_in(text: str) -> Settings fails { std.json.Bad, BadSettings } {
+    // Reads it all, so that damage after the last setting is noticed too.
+    let all = std.json.Cursor.new(text)
+    all.skip_value()?
+    if !all.at_end() { fail BadSettings { why: "$FILE has text after its settings" } }
+    let c = std.json.Cursor.new(text)
+    let s = Settings.defaults()
+    s.global_filter = c.opt_str("globalFilter")? ?? ""
+    s.global_query = c.opt_str("globalQuery")? ?? ""
+    s.done_date = c.opt_bool("setDoneDate")? ?? true
+    s.cancelled_date = c.opt_bool("setCancelledDate")? ?? true
+    s.dataview = (c.opt_str("taskFormat")? ?? "") == "dataview"
+    s.date_from_name = c.opt_bool("useFilenameAsScheduledDate")? ?? false
+    let found = c.opt_field("presets")?
+    if found is .None { found = c.opt_field("includes")? }
+    if move found is .Some(own) {
+        s.presets = []
+        while own.next_field()? is .Some(f) { s.presets.push((f.key_str()?, f.value.as_str()?)) }
+    }
+    if c.opt_field("statusSettings")? is .Some(all) {
+        let first = statuses_in(all, "coreStatuses")? ?? core_statuses()
+        let more = statuses_in(all, "customStatuses")? ?? custom_statuses()
+        s.statuses = joined(move first, move more)
+    }
+    s
+}
+
+priv fn statuses_in(c: std.json.Cursor, key: str) -> Option<Vec<Status>> fails { std.json.Bad } {
+    let .Some(list) = c.opt_field(key)? else { return .None }
+    let out: Vec<Status> = []
+    while list.next_elem()? is .Some(e) {
+        // The plugin allows an empty symbol while its settings are being typed.
+        let .Some(symbol) = one_char(e.opt_str("symbol")? ?? " ") else { continue }
+        let next = one_char(e.opt_str("nextStatusSymbol")? ?? "x") ?? 'x'
+        out.push(Status { symbol, name: e.opt_str("name")? ?? "", next, kind: kind_of(e.opt_str("type")? ?? "") ?? .Todo })
+    }
+    .Some(out)
+}
+
+priv fn one_char(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let c = std.text.decode_char(s, 0)
+    if c.len == s.len() { .Some(c.c) } else { .None }
+}
+
+/// The kind the plugin calls `name`, in any case.
+pub fn kind_of(name: str) -> Option<Kind> {
+    match std.text.ascii_upper_str(name) {
+        "TODO" => .Some(.Todo), "DONE" => .Some(.Done), "IN_PROGRESS" => .Some(.InProgress), "ON_HOLD" => .Some(.OnHold)
+        "CANCELLED" => .Some(.Cancelled), "NON_TASK" => .Some(.NonTask)
+        _ => .None
+    }
+}
+
+/// What the plugin calls it.
+pub fn Kind.name(k: Kind) -> str {
+    match k { .Todo => "TODO", .Done => "DONE", .InProgress => "IN_PROGRESS", .OnHold => "ON_HOLD", .Cancelled => "CANCELLED", .NonTask => "NON_TASK" }
+}
+
+/// Whether there is nothing left to do, which is what `done` means in a query.
+pub fn Kind.is_over(k: Kind) -> bool { k is .Done | .Cancelled | .NonTask }
+
+/// What `symbol` means. One that no setting names is a task to do called Unknown, but `X` is `x`.
+pub fn Settings.status(s: Settings, symbol: u32) -> Status {
+    for t in s.statuses { if t.symbol == symbol { return t.clone() } }
+    if symbol == 'X' { for t in s.statuses { if t.symbol == 'x' { return Status { symbol, ..t.clone() } } } }
+    Status { symbol, name: "Unknown", next: 'x', kind: .Todo }
+}

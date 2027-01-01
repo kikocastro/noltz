@@ -1,0 +1,24 @@
+/// Keep the section in the location bar so the page keeps its full hit area and caret.
+namespace app
+
+fn State.sticky_heading(s: State, i: u64) -> Option<u64> {
+    if !s.sticky_headings || s.docs[i].scroll <= PAGE_TOP { return .None }
+    let lay = s.docs[i].layout
+    if !lay.listed { return .None }
+    let first = lay.line_at(s.docs[i].scroll - PAGE_TOP)
+    let .Some(k) = core.outline.at(lay.headings, first) else { return .None }
+    let line = lay.headings[k].line
+    if line == first || lay.lines[line].away || lay.lines[line].fold_to > 0 || lay.headings[k].text.is_empty() { return .None }
+    .Some(k)
+}
+
+fn draw_sticky(s: State, p: Palette, i: u64, k: u64, width: ui.Sizing, mut v: ui.View<Msg>) {
+    let title = s.docs[i].layout.headings[k].text
+    let st = v.style(ui.Style { hover_bg: if i == s.cur { .Some(p.hover) } else { .None }, radius: ROW_RADIUS })
+    v.row("sticky", ui.Box { w: width, h: .Fixed { pt: 24.0 }, align: .Center, gap: 5.0, style: st }) { mut v =>
+        if i == s.cur { v.on_click(.Contents(.Go(k))) }
+        v.system_symbol("icon", "number", 14.0, 11.0, 2, .Color { color: p.accent })
+        fitted(mut v, "heading", title, .Fill, 13.0, ui.FACE_MEDIUM, p.text)
+    }
+    tip(mut v, s, title, "")
+}

@@ -1,0 +1,197 @@
+namespace app
+
+priv fn Rig.begin_sizing(mut r: Rig) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let x = r.a.s.files_width() - 3.0
+    r.send(.Move { x, y: 306.0 })
+    r.send(.Down { x, y: 306.0 })
+}
+
+priv fn Rig.resize_files(mut r: Rig, w: f32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.begin_sizing()
+    r.send(.Move { x: w - 3.0, y: 268.0 })
+    r.send(.Up { x: w - 3.0, y: 268.0 })
+    r.frames(2)
+}
+
+test "sidebar size follows the pointer across the editor without losing the caret or typing focus" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        let caret = r.head()
+        let saved = r.a.s.spaces.changes
+        r.send(.Move { x: 265.0, y: 311.0 })
+        assert r.a.s.sidebar_cursor()
+        r.begin_sizing()
+        for w in [374.0f32, 420.0, 367.0] {
+            r.send(.Move { x: w - 3.0, y: 350.0 })
+            assert r.a.s.side_w() == w && r.page().x == w
+            assert r.a.s.spaces.changes == saved && r.a.s.session().sidebar_width == SIDEBAR_W
+        }
+        r.send(.Up { x: 364.0, y: 350.0 })
+        r.frames(2)
+        assert r.a.s.spaces.changes == saved + 1 && r.a.s.session().sidebar_width == 367.0
+        assert r.a.s.sizing_files.is_none() && r.a.s.here() == "One.md" && r.head() == caret
+        assert r.where_keys() == "page"
+        r.type("Resized ")
+        assert r.text().contains("Resized ")
+        r.frames(35)
+        r.click(367.0, 130.0)
+        r.click(367.0, 130.0)
+        assert r.a.s.sidebar_width == SIDEBAR_W && r.page().x == SIDEBAR_W && !r.a.s.want_zoom
+        r.sh.close()
+    }
+}
+
+test "sidebar size changes cancel with Escape or blur and leave no invisible target when hidden" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.begin_sizing()
+        r.send(.Move { x: 400.0, y: 211.0 })
+        assert r.a.s.side_w() == 403.0
+        r.plain(.Escape)
+        r.send(.Up { x: 400.0, y: 211.0 })
+        assert r.a.s.side_w() == SIDEBAR_W && r.a.s.sizing_files.is_none()
+        r.frames(35)
+        r.begin_sizing()
+        r.send(.Move { x: 510.0, y: 211.0 })
+        r.send(.Cancel)
+        r.frames(2)
+        assert r.a.s.side_w() == SIDEBAR_W && r.a.s.sizing_files.is_none()
+        r.cmd('\\')
+        assert r.a.s.side_w() == 0.0 && !r.a.s.sidebar_cursor()
+        assert r.w.rect_of(ui.key("root").child("divider").child("edge")).is_none()
+        r.sh.close()
+    }
+}
+
+test "sidebar size is bounded for split panes and a borrowed narrow window" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.resize_files(54.0)
+        assert r.a.s.side_w() == SIDEBAR_MIN
+        r.resize_files(940.0)
+        assert r.a.s.side_w() == SIDEBAR_MAX
+        r.a.s.win_w = 740.0
+        r.send(.Resize { width: 740.0, height: 780.0 })
+        r.send_tick()
+        assert r.a.s.side_w() == 316.0 && r.a.s.session().sidebar_width == SIDEBAR_MAX
+        r.a.s.win_w = 520.0
+        r.send(.Resize { width: 520.0, height: 780.0 })
+        r.send_tick()
+        r.cmd('\\')
+        assert r.a.s.drawer && r.a.s.side_w() == 0.0 && r.a.s.files_width() == 464.0
+        r.begin_sizing()
+        r.send(.Move { x: 297.0, y: 272.0 })
+        assert r.a.s.files_width() == 300.0
+        r.plain(.Escape)
+        r.send(.Up { x: 297.0, y: 272.0 })
+        assert r.a.s.drawer && r.a.s.files_width() == 464.0
+        r.plain(.Escape)
+        r.a.s.win_w = 1180.0
+        r.send(.Resize { width: 1180.0, height: 780.0 })
+        r.send_tick()
+        assert r.a.s.side_w() == SIDEBAR_MAX
+        r.resize_files(251.0)
+        assert r.a.s.side_w() == 251.0
+        assert r.a.s.split(false) && r.a.s.split(false)
+        r.send_tick()
+        r.resize_files(530.0)
+        assert r.a.s.side_w() == 398.0 && r.a.s.pane_box(r.a.s.focus).w >= MIN_PANE_W
+        r.sh.close()
+    }
+}
+
+test "sidebar size survives switching and restarting separately for every workspace" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let two = two_folders(t.path())?
+        two.r.resize_files(346.0)
+        two.r.cmd('p')
+        two.r.type("sticky headings")
+        assert two.r.a.s.items[0].detail == "On"
+        two.r.plain(.Enter)
+        assert !two.r.a.s.sticky_headings
+        two.r.a.s.aside_width = 342.0
+        two.r.go_space("home")
+        assert two.r.a.s.sticky_headings && two.r.a.s.aside_width == LINKS_W
+        assert two.r.a.s.side_w() == SIDEBAR_W
+        two.r.resize_files(302.0)
+        two.r.go_space("work")
+        assert !two.r.a.s.sticky_headings && two.r.a.s.aside_width == 342.0
+        assert two.r.a.s.side_w() == 346.0
+        let dir = "${t.path()}/support"
+        two.r.a.s.keep_space()
+        two.r.a.s.spaces.store_in(dir)?
+        let spaces = Spaces.load_from(dir)
+        let .Some(vault) = spaces.open_first() else { assert false; return }
+        two.r.a.s = State.start(move vault, move spaces, false)
+        two.r.send_tick()
+        assert !two.r.a.s.sticky_headings && two.r.a.s.aside_width == 342.0
+        assert two.r.a.s.side_w() == 346.0
+        two.r.go_space("home")
+        assert two.r.a.s.side_w() == 302.0
+        two.r.sh.close()
+    }
+    for raw in [OLD_FILE, "files-width 0\n", "files-width 99999\n", "files-width no\n"] {
+        assert Session.decode(raw).sidebar_width == SIDEBAR_W
+        assert Session.decode(raw).sticky_headings && Session.decode(raw).aside_width == LINKS_W
+    }
+}
+
+test "sidebar icon hides files and the shortcut brings them back" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        defer { r.sh.close() }
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        let (x, y) = middle(r.w.rect_of(ui.key("root").child("cols").child("tree").child("head").child("sidebar.left")))
+        r.click(x, y)
+        assert !r.a.s.sidebar
+        r.frames(40)
+        r.cmd('\\')
+        assert r.a.s.sidebar && r.where_keys() == "page"
+    }
+}
+
+test "sidebar on the right resizes across tabs, cancels and resets" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        defer { r.sh.close() }
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.aside('c')
+        let x = r.a.s.win_w - LINKS_W
+        r.send(.Move { x, y: 210.0 })
+        assert r.a.s.sidebar_cursor()
+        r.send(.Down { x, y: 210.0 })
+        r.send(.Move { x: x - 80.0, y: 210.0 })
+        assert r.a.s.links_w() == 368.0 && r.a.s.session().aside_width == LINKS_W
+        r.send(.Up { x: x - 80.0, y: 210.0 })
+        assert r.a.s.session().aside_width == 368.0 && r.where_keys() == "page"
+        r.aside('b')
+        assert r.a.s.links_w() == 368.0
+        let edge = x - 80.0
+        r.send(.Down { x: edge, y: 210.0 })
+        r.send(.Move { x: x + 120.0, y: 210.0 })
+        assert r.a.s.links_w() == ASIDE_MIN
+        r.plain(.Escape)
+        r.send(.Up { x: x + 120.0, y: 210.0 })
+        assert r.a.s.links_w() == 368.0
+        r.frames(40)
+        r.click(edge, 130.0)
+        r.click(edge, 130.0)
+        assert r.a.s.links_w() == LINKS_W
+    }
+}

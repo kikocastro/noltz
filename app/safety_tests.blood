@@ -1,0 +1,102 @@
+namespace app
+
+test "review keep both after external rename leaves no stranded tab" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.type("mine ")
+        std.sys.Fs.rename("${r.dir}/Two.md", "${r.dir}/Moved.md")?
+        r.a.s.disk_changed()
+        assert r.a.s.docs[0].conflict
+        r.apply(.KeepBoth(0))
+        assert r.file("Two (my copy).md") == "mine Second note\n"
+        assert r.file("Moved.md") == "Second note\n"
+        for d in r.a.s.docs { assert !d.dirty() }
+        r.sh.close()
+    }
+}
+
+priv fn Rig.would_quit(mut r: Rig) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let c = ui.Cmds.new<Msg>()
+    r.a.s.update(.Quit, mut c)
+    while c.pop() is .Some(e) { if e is .Quit { return true } }
+    false
+}
+
+test "review quit prompts again on an unrelated conflict" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.type("mine ")
+        std.sys.write_text("${r.dir}/Two.md", "theirs\n")?
+        assert !r.would_quit()
+        r.apply(.KeepBoth(0))
+        assert !r.a.s.docs[0].dirty()
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.type("later ")
+        std.sys.write_text("${r.dir}/One.md", "elsewhere\n")?
+        r.a.s.disk_changed()
+        assert r.a.s.docs[r.a.s.cur].conflict && r.a.s.docs[r.a.s.cur].dirty()
+        assert !r.would_quit()
+        r.sh.close()
+    }
+}
+
+test "review quit protects unsubmitted capture" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.clock = a_day()?
+        r.apply(.Capture(.Open))
+        r.apply(.Capture(.Text("unsent thought")))
+        assert r.a.s.capture is .Some(d) && d.text == "unsent thought"
+        assert !r.would_quit()
+        r.sh.close()
+    }
+}
+
+test "conflict comparison never drops edits for a version I have not seen" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.type("mine ")
+        std.sys.write_text("${r.dir}/Two.md", "theirs\n")?
+        assert !r.would_quit() && !r.would_quit()
+        r.apply(.Compare(0))
+        assert r.a.s.panel is .Safety && r.a.s.items.len() == 5
+        std.sys.write_text("${r.dir}/Two.md", "newest\n")?
+        r.apply(.PickRow(2))
+        assert r.a.s.panel is .Safety && r.a.s.docs[0].dirty()
+        r.apply(.PickRow(2))
+        assert r.text() == "newest\n" && r.would_quit()
+        r.sh.close()
+    }
+}
+
+test "discard on quit must match the capture that was reviewed" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.apply(.Capture(.Open))
+        r.apply(.Capture(.Text("before")))
+        assert !r.would_quit()
+        r.apply(.Capture(.Text("after")))
+        r.apply(.PickRow(2))
+        assert !r.a.s.safety.discard && !r.would_quit()
+        r.apply(.PickRow(2))
+        assert r.a.s.safety.discard
+        r.sh.close()
+    }
+}

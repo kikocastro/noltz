@@ -1,0 +1,127 @@
+namespace app
+
+test "review layout reads the original log and defaults to rendered split" {
+    let old = r#"{"format":1,"points":[],"marks":["a"],"comments":[],"resume":null,"file":"Old","row":3,"anchor":1,"mode":0,"context":2,"quiet":false,"filter":"","group":2,"kind":0}"#
+    let log = std.json.decode<ReviewLog>(old)?
+    assert log.split && log.file == "Old" && log.marks.len() == 1
+}
+
+test "inline headings and extensive rewrites keep their original row and readable new text" {
+    let a = "## Crossing the sound\n\nEvery single ship left the northern harbour by sunrise."
+    let b = "## Lights on the water\n\nA tiny boat arrived near the southern pier at midnight."
+    let book = ReviewBook.read(ReviewPair { before: a.clone(), after: b.clone() })
+    let view = book.project(ReviewView {})
+    assert view.main.buf.line(0) == "Crossing the sound" && view.main.buf.line(1) == "## Lights on the water"
+    assert view.main.lines[0].row == view.main.lines[1].row && view.main.lines[0].minus.len() == 1
+    assert view.main.layout.lines[1].kind.block is .Heading(2)
+    assert view.main.buf.text().contains("harbour by sunrise.\nA tiny boat")
+    assert book.original(0, true) == "## Crossing the sound"
+    assert book.project(ReviewView { mode: 3 }).main.buf.text() == a
+    assert book.project(ReviewView { mode: 4 }).main.buf.text() == b
+}
+
+test "review layout persists across launches and review next skips reviewed files and wraps" {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, ui.desktop.Host.Memory } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let root = "$dir/Home"
+        let r = Rig.open(root)?
+        let cache = ReviewBook {}
+        git(at, root, ["init", "-q", "-b", "main"])?
+        r.a.s.review_store.dir = "$dir/Support"
+        r.apply(.Run(.Changes))
+        r.finish_review(mut cache)
+        assert r.a.s.review.options.mode == 2 && r.a.s.review.order.len() == 3
+        r.click(190.0, 26.0)
+        assert r.a.s.review.menu == "scope"
+        let (x, y) = middle(r.w.rect_of(ui.key("root").child("popup").child("card").child("entry").index(2)))
+        assert x > 120.0 && y > 114.0 && y < 158.0
+        r.click(x, y)
+        r.finish_review(mut cache)
+        assert r.a.s.review.menu == "branches"
+        r.key(.Escape, ui.Mods {})
+        r.apply(.Changes(.Menu("actions")))
+        r.key(.Down, ui.Mods {})
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.review.menu == "modes"
+        r.key(.Down, ui.Mods {})
+        r.key(.Down, ui.Mods {})
+        r.key(.Enter, ui.Mods {})
+        r.finish_review(mut cache)
+        assert r.a.s.review.options.mode == 5
+        r.key(.Char { ch: '1' }, ui.Mods {})
+        r.finish_review(mut cache)
+        r.key(.Char { ch: '4' }, ui.Mods {})
+        r.finish_review(mut cache)
+        r.a.s.review_store.save("$dir/Support")
+        r.key(.Escape, ui.Mods {})
+        r.a.s.review_store = ReviewStore { dir: "$dir/Support" }
+        r.apply(.Run(.Changes))
+        r.finish_review(mut cache)
+        assert r.a.s.review.options.mode == 0
+        r.apply(.Changes(.File(1)))
+        r.finish_review(mut cache)
+        r.apply(.Changes(.Mark))
+        r.apply(.Changes(.File(0)))
+        r.finish_review(mut cache)
+        r.click(1110.0, 755.0)
+        r.finish_review(mut cache)
+        assert r.a.s.review.pos == 2 && r.a.s.review.done == 2
+        r.apply(.Changes(.File(0)))
+        r.finish_review(mut cache)
+        r.apply(.Changes(.Mark))
+        r.apply(.Changes(.File(2)))
+        r.finish_review(mut cache)
+        r.apply(.Changes(.Advance))
+        r.finish_review(mut cache)
+        assert r.a.s.review.pos == 0 && r.a.s.review.done == 2
+        r.apply(.Changes(.Advance))
+        assert r.a.s.review.done == 3 && r.a.s.review.info == "All files reviewed"
+        r.key(.Char { ch: '6' }, ui.Mods {})
+        r.finish_review(mut cache)
+        r.a.s.review_store.save("$dir/Support")
+        r.key(.Escape, ui.Mods {})
+        r.a.s.review_store = ReviewStore { dir: "$dir/Support" }
+        r.apply(.Run(.Changes))
+        r.finish_review(mut cache)
+        assert r.a.s.review.options.mode == 2 && r.a.s.review.done == 3
+        r.sh.close()
+    }
+}
+
+test "since last review keeps a manual checkpoint and compares only pending file pairs including new commits" {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, ui.desktop.Host.Memory } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let root = std.sys.Fs.resolve(t.path())?
+        let r = Rig.open(root)?
+        let cache = ReviewBook {}
+        git(at, root, ["init", "-q", "-b", "main"])?
+        git(at, root, ["add", "."])?
+        git(at, root, ["commit", "-qm", "Start"])?
+        std.sys.write_text("$root/One.md", "draft")?
+        r.apply(.Run(.Changes))
+        r.finish_review(mut cache)
+        r.apply(.Changes(.Checkpoint))
+        r.apply(.Changes(.Advance))
+        assert r.a.s.review_store.log.completed.len() == 1
+        std.sys.write_text("$root/Two.md", "new commit")?
+        git(at, root, ["add", "Two.md"])?
+        git(at, root, ["commit", "-qm", "New"])?
+        r.apply(.Changes(.LastReview))
+        r.finish_review(mut cache)
+        assert r.a.s.review.order.len() == 1 && r.a.s.review.current() is .Some(f) && f.path == "Two.md"
+        assert r.a.s.review.book.b[0] == "new commit"
+        r.apply(.Changes(.Advance))
+        r.finish_review(mut cache)
+        assert r.a.s.review_store.log.completed[0].sha != r.a.s.review_store.log.points[0].sha
+        std.sys.write_text("$root/One.md", "changed again")?
+        r.apply(.Changes(.LastReview))
+        r.finish_review(mut cache)
+        assert r.a.s.review.order.len() == 1 && r.a.s.review.current() is .Some(f) && f.path == "One.md"
+        r.sh.close()
+    }
+}

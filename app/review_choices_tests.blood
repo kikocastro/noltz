@@ -1,0 +1,42 @@
+namespace app
+
+test "review choices distinguish committed local branches, a single dirty checkout and a replaced branch" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let root = "$dir/Home"
+        let wt = "$dir/Agent"
+        std.sys.Fs.make_dir_all("$root/Notes")?
+        git(at, root, ["init", "-q", "-b", "main"])?
+        std.sys.write_text("$root/Notes/Plan.md", "base")?
+        git(at, root, ["add", "."])?
+        git(at, root, ["commit", "-qm", "Start"])?
+        git(at, root, ["worktree", "add", "-qb", "agent/plan", wt.clone()])?
+        std.sys.write_text("$wt/Notes/Plan.md", "proposal")?
+        git(at, wt, ["commit", "-qam", "Edit"])?
+        std.sys.write_text("$wt/Notes/Plan.md", "draft")?
+        std.sys.write_text("$root/Notes/Plan.md", "local")?
+        let choices = review_choices(.Some(at.clone()), "$root/Notes")
+        assert choices.len() == 4 && review_choices(.None, root).is_empty()
+        for c in choices {
+            let list = review_list(.Some(at.clone()), c.query)
+            assert list.notes.is_empty() && list.rows.len() == 1
+            let pair = review_pair(.Some(at.clone()), list.rows[0])
+            assert pair.error.is_empty()
+            if c.query.scope == "tree" {
+                assert pair.before == "base"
+                if c.name == "main" { assert pair.after == "local" } else { assert pair.after == "draft" }
+            } else if c.name == "main" { assert pair.before.is_empty() && pair.after == "base" }
+            else { assert pair.before == "base" && pair.after == "proposal" }
+        }
+        git(at, wt, ["branch", "-m", "replacement"])?
+        for c in choices {
+            if c.query.scope == "tree" && c.name == "agent/plan" {
+                let stale = review_list(.Some(at.clone()), c.query)
+                assert stale.rows.is_empty() && !stale.notes.is_empty()
+            }
+        }
+    }
+}

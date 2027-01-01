@@ -1,0 +1,330 @@
+/// The toolbar over selected text, and the small box where a link's text and address are typed.
+/// Neither changes the note until something is picked: then by one edit, one step to undo.
+namespace app
+
+// ---- The toolbar
+
+@derive(Eq)
+pub enum Act { Wrap(str), Link, Turn(core.buffer.Shape), Code }
+
+/// `mark` is a system symbol if `symbol`, else the text on the button. `cmd` has the same effect.
+pub struct Tool { pub act: Act, pub name: str, pub mark: str, pub symbol: bool = false, pub cmd: Cmd }
+
+/// The first `INLINE` style words, the others whole lines.
+pub const TOOLS: [Tool; 15] = [
+    Tool { act: .Wrap("**"), name: "Bold", mark: "bold", symbol: true, cmd: .Bold },
+    Tool { act: .Wrap("*"), name: "Italic", mark: "italic", symbol: true, cmd: .Italic },
+    Tool { act: .Wrap("~~"), name: "Strikethrough", mark: "strikethrough", symbol: true, cmd: .Strike },
+    Tool { act: .Wrap("=="), name: "Highlight", mark: "highlighter", symbol: true, cmd: .Highlight },
+    Tool { act: .Wrap("`"), name: "Inline code", mark: "chevron.left.forwardslash.chevron.right", symbol: true, cmd: .InlineCode },
+    Tool { act: .Link, name: "Link", mark: "link", symbol: true, cmd: .InsertLink },
+    Tool { act: .Turn(.Heading(1)), name: "Heading 1", mark: "H1", cmd: .Heading(1) },
+    Tool { act: .Turn(.Heading(2)), name: "Heading 2", mark: "H2", cmd: .Heading(2) },
+    Tool { act: .Turn(.Heading(3)), name: "Heading 3", mark: "H3", cmd: .Heading(3) },
+    Tool { act: .Turn(.Heading(4)), name: "Heading 4", mark: "H4", cmd: .Heading(4) },
+    Tool { act: .Turn(.Bullet), name: "Bullet list", mark: "•", cmd: .ToggleBullet },
+    Tool { act: .Turn(.Ordered), name: "Numbered list", mark: "1.", cmd: .ToggleOrdered },
+    Tool { act: .Turn(.Task), name: "Task", mark: "☐", cmd: .ToggleTask },
+    Tool { act: .Turn(.Quote), name: "Quote", mark: "❝", cmd: .ToggleQuote },
+    Tool { act: .Code, name: "Code block", mark: "{}", cmd: .CodeBlock },
+]
+priv const INLINE: u64 = 6
+
+/// What the toolbar shows, for as long as the text and the selection stay the same.
+pub struct Bar {
+    pub doc: u64, pub rev: u64, pub sel: core.buffer.Sel
+    /// How many of `TOOLS` it has; none if the selection can't be formatted or Escape hid it.
+    pub count: u64 = 0
+    /// Which are on already.
+    pub on: Vec<bool> = []
+    /// On the page. `per_row` tools fit beside each other.
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub per_row: u64 = 1
+}
+
+pub const TOOL_W: f32 = 30.0
+priv const BAR_PAD: f32 = 4.0
+priv const BAR_GAP: f32 = 6.0
+
+/// Decides whether the toolbar shows and where. Runs after the selection is laid out: only lines on
+/// screen have rectangles, and folded ones have none.
+pub fn State.place_bar(mut s: State) {
+    let quiet = !s.has_doc() || s.shut() || s.dragging || s.panel != .None || s.field is .Some(_) || s.link is .Some(_)
+    if quiet || s.docs[s.cur].buf.sel.anchor == s.docs[s.cur].buf.sel.head { s.bar = .None; return }
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    let bar = Bar { doc: s.docs[i].id, rev: s.docs[i].buf.rev, sel }
+    if s.bar.clone() is .Some(b) && b.doc == bar.doc && b.rev == bar.rev && b.sel == sel { bar = b } else { s.read_tools(mut bar) }
+    let rects = s.docs[i].sel_rects
+    if bar.count > 0 && !rects.is_empty() {
+        let pane = s.docs[i].pane
+        let room = s.pane_box(pane).w - 16.0
+        bar.per_row = std.num.clamp(((room - BAR_PAD * 2.0) / TOOL_W).to_u64(), 1, bar.count)
+        let w = bar.per_row.to_f32() * TOOL_W + BAR_PAD * 2.0
+        let h = ((bar.count + bar.per_row - 1) / bar.per_row).to_f32() * TOOL_W + BAR_PAD * 2.0
+        let first = rects[0]
+        let last = rects[rects.len() - 1]
+        let y0 = PAGE_TOP - s.docs[i].scroll
+        bar.x = std.num.clamp(s.text_x(pane) + first.x, 8.0, std.num.max(8.0, room + 8.0 - w))
+        bar.y = y0 + first.y - h - BAR_GAP
+        // No room above: below, or over the text if it fills the page.
+        if bar.y < 4.0 { bar.y = y0 + last.y + last.h + BAR_GAP }
+        if bar.y + h > s.page_h(pane) - 4.0 { bar.y = 4.0 }
+        // The selection is out of sight.
+        if y0 + last.y + last.h < 0.0 || y0 + first.y > s.page_h(pane) { bar.per_row = 0 }
+    } else {
+        bar.per_row = 0
+    }
+    s.bar = .Some(move bar)
+}
+
+/// Which tools go with the selection, and which are on.
+priv fn State.read_tools(s: State, mut bar: Bar) {
+    let i = s.cur
+    let sel = bar.sel
+    if s.in_verbatim() { return }
+    // Reading all of a long selection would make each key slow, and it surely has text.
+    let near = std.num.max(sel.anchor.line, sel.head.line) - std.num.min(sel.anchor.line, sel.head.line) < 2
+    if near && s.docs[i].buf.selected_text().trim().is_empty() { return }
+    let table = s.docs[i].layout.lines[sel.anchor.line].kind.block is .Table || s.docs[i].layout.lines[sel.head.line].kind.block is .Table
+    bar.count = if table { INLINE } else { TOOLS.len() }
+    for k in 0..bar.count {
+        bar.on.push(match TOOLS[k].act {
+            .Wrap(m) => s.is_styled(m)
+            .Turn(to) => s.docs[i].buf.has_shape(to)
+            .Link => s.link_in_selection() is .Some(l) && !(l.form is .Image)
+            .Code => false
+        })
+    }
+}
+
+/// Whether the toolbar is on screen.
+pub fn State.has_bar(s: State) -> bool { s.bar is .Some(b) && b.count > 0 && b.per_row > 0 && s.context is .None }
+
+/// Hides the toolbar until the selection changes.
+pub fn State.hide_bar(mut s: State) {
+    if s.bar.clone() is .Some(b) { s.bar = .Some(Bar { count: 0, on: [], ..b }) }
+}
+
+/// A click on tool `k`: what its shortcut does, except that a line shape goes on every selected line,
+/// and comes off them all if they have it.
+pub fn State.use_tool(mut s: State, k: u64) needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    s.want_page = true
+    if !s.has_doc() || k >= TOOLS.len() { return }
+    if s.shut() { return s.say(s.why_shut(), true) }
+    let .Turn(to) = TOOLS[k].act else { return s.run(TOOLS[k].cmd) }
+    if s.in_verbatim() { return s.say(NOT_HERE, false) }
+    if s.fold_stops_selection() { return }
+    let i = s.cur
+    s.edited(s.docs[i].buf.toggle_shape(to))
+    s.tell_title(to)
+}
+
+pub fn draw_bar(s: State, p: Palette, b: Bar, mut v: ui.View<Msg>) {
+    let hold = v.style(ui.Style { pad: ui.Insets { left: b.x, top: b.y, right: 0.0, bottom: 0.0, specified: true } })
+    v.col("bar", ui.Box { w: .Hug, h: .Hug, style: hold }) { mut v =>
+        let card = v.style(ui.Style {
+            bg: .Some(p.raised), radius: CARD_RADIUS, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(BAR_PAD)
+            shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.28, fade_enter: true
+        })
+        v.col("card", ui.Box { w: .Hug, style: card }) { mut v =>
+            let rows = (b.count + b.per_row - 1) / b.per_row
+            for r in 0..rows {
+                v.row("r$r", ui.Box { w: .Hug, h: .Fixed { pt: TOOL_W } }) { mut v =>
+                    for k in r * b.per_row..std.num.min(b.count, (r + 1) * b.per_row) { draw_tool(s, p, k, b.on[k], mut v) }
+                }
+            }
+        }
+        on_press(mut v, .KeepPage)
+    }
+}
+
+priv fn draw_tool(s: State, p: Palette, k: u64, on: bool, mut v: ui.View<Msg>) {
+    let ink = if on { p.accent } else { p.text }
+    let st = v.style(ui.Style { radius: ROW_RADIUS, bg: .Some(if on { p.active } else { p.raised }), hover_bg: .Some(p.active) })
+    v.col(TOOLS[k].name, ui.Box { w: .Fixed { pt: TOOL_W }, h: .Fixed { pt: TOOL_W }, align: .Center, justify: .Center, style: st }) { mut v =>
+        if TOOLS[k].symbol {
+            v.system_symbol("i", TOOLS[k].mark, 18.0, 13.0, 2, .Color { color: ink })
+        } else {
+            let text = v.style(ui.Style { color: .Some(ink), font: font(13.0, ui.FACE_SEMIBOLD) })
+            v.text("i", TOOLS[k].mark, text)
+        }
+    }
+    v.describe_label("${TOOLS[k].name}, ${TOOLS[k].cmd.keys()}${if on { ", on" } else { "" }}")
+    on_press_named(mut v, s, .Tool(k), TOOLS[k].name, TOOLS[k].cmd.keys())
+}
+
+// ---- The link box
+
+/// A link being made or changed. The note only changes with Return, as one step to undo.
+pub struct LinkBox {
+    pub line: u64
+    /// The line when the box opened. If it reads otherwise by the end, nothing is changed.
+    pub was: str
+    /// The link that is there, or the words to make one of.
+    pub old: Option<core.link.Link> = .None
+    pub from: u64, pub to: u64
+    pub text: str, pub url: str
+    /// The keyboard is in the address, else in the text.
+    pub on_url: bool
+}
+
+/// Whether `m` can happen while the box stays open. Anything else closes it and changes nothing.
+pub fn Msg.keeps_link(m: Msg) -> bool {
+    match m {
+        .Tick | .Tip(_) | .Scroll { .. } | .ScrollTree(_) | .ScrollLinks(_) | .Contents(.Scroll(_)) | .Drag { .. } | .Release | .Dismiss | .TitleBarDoubleClick => true
+        .LinkText(_) | .LinkUrl(_) | .LinkFocus(_) | .LinkDone => true
+        .Map { .. } => m.moves_map()
+        _ => false
+    }
+}
+
+/// The part of the selection's line that is selected, without marks and the blanks around the words;
+/// `.None` if it takes in several lines.
+priv fn State.link_range(s: State) -> Option<(u64, u64, u64)> {
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    let (a, z) = if sel.anchor < sel.head { (sel.anchor, sel.head) } else { (sel.head, sel.anchor) }
+    let line = s.docs[i].buf.line(a.line)
+    // A line selected whole reaches to the start of the next.
+    if z.line == a.line + 1 && z.col == 0 { z = core.buffer.Pos { line: a.line, col: line.len() } }
+    if a.line != z.line { return .None }
+    let kind = s.docs[i].layout.lines[a.line].kind
+    let start = kind.content.to_u64()
+    if kind.opens && core.md.callout_head(line, kind.content) is .Some(h) { start = h.title.to_u64() }
+    let lo = std.num.max(a.col, start)
+    let hi = std.num.max(z.col, lo)
+    let b: [u8] = line
+    while lo < hi && b[lo] == ' ' { lo += 1 }
+    while hi > lo && b[hi - 1] == ' ' { hi -= 1 }
+    .Some((a.line, lo, hi))
+}
+
+priv fn State.link_in_selection(s: State) -> Option<core.link.Link> {
+    let .Some((line, lo, hi)) = s.link_range() else { return .None }
+    let i = s.cur
+    core.link.find(s.docs[i].buf.line(line), s.docs[i].layout.lines[line].kind.content.to_u64(), lo, hi)
+}
+
+/// Opens the box for the link at the caret or in the selection, else for a new one from the selected
+/// words or the word at the caret.
+pub fn State.open_link(mut s: State) {
+    if s.shut() { return s.say(s.why_shut(), true) }
+    if s.in_verbatim() { return s.say(NOT_HERE, false) }
+    s.balance()
+    let .Some((line, lo, hi)) = s.link_range() else { return s.say("Select words on one line to link them", false) }
+    let i = s.cur
+    let was: str = s.docs[i].buf.line(line).to_owned()
+    if s.link_in_selection() is .Some(l) {
+        if l.form is .Image { return s.say("That shows an image or a note; it is not a link", false) }
+        let text: str = was[l.text_from..l.text_to].clone()
+        let url: str = was[l.url_from..l.url_to].clone()
+        s.link = .Some(LinkBox { line, was, old: .Some(l), from: l.from, to: l.to, text, url, on_url: true })
+    } else {
+        let content = s.docs[i].layout.lines[line].kind.content
+        if core.md.in_code(was, content, lo) && core.md.in_code(was, content, hi) { return s.say(NOT_HERE, false) }
+        if lo == hi {
+            let (a, z) = s.docs[i].buf.word_at(core.buffer.Pos { line, col: lo })
+            if a >= content.to_u64() { lo = a; hi = z }
+        }
+        let text: str = was[lo..hi].clone()
+        s.link = .Some(LinkBox { line, was, from: lo, to: hi, text: text.clone(), url: "", on_url: !text.is_empty() })
+    }
+    s.want_link = true
+}
+
+/// Closes the box, changes nothing and gives the keyboard back to the page.
+pub fn State.drop_link(mut s: State) {
+    if s.link is .None { return }
+    s.link = .None
+    s.want_link = false
+    s.want_page = true
+}
+
+pub fn State.link_msg(mut s: State, move m: Msg) needs { ui.WindowHost } {
+    let .Some(l) = s.link.clone() else { return }
+    match move m {
+        .LinkText(t) => s.link = .Some(LinkBox { text: one_line(t), ..l })
+        .LinkUrl(t) => s.link = .Some(LinkBox { url: one_line(t), ..l })
+        .LinkFocus(on_url) => { s.link = .Some(LinkBox { on_url, ..l }); s.want_link = true }
+        .LinkDone => { s.drop_link(); s.put_link(l) }
+        _ => {}
+    }
+}
+
+priv fn one_line(t: str) -> str { t.replace("\r\n", " ").replace("\n", " ").replace("\r", " ") }
+
+/// Puts what was typed in the note, with the caret after the link.
+priv fn State.put_link(mut s: State, l: LinkBox) needs { ui.WindowHost } {
+    let i = s.cur
+    if l.line >= s.docs[i].buf.line_count() || s.docs[i].buf.line(l.line).to_owned() != l.was {
+        return s.say("The note changed meanwhile, so the link was not changed", true)
+    }
+    // Kept as it is if it was not touched, spaces and all.
+    let kept = l.old is .Some(o) && l.url == l.was[o.url_from..o.url_to]
+    let url = if kept { l.url.clone() } else { l.url.trim().clone() }
+    if url.starts_with("www.") && !kept { url = "https://$url" }
+    let kind = s.docs[i].layout.lines[l.line].kind
+    let table = kind.block is .Table
+    let form: Option<core.link.Form> = if l.old is .Some(o) { .Some(o.form) } else { .None }
+    // The name of a note makes a link to it; a link of the other kind stays what it is.
+    let named = !url.contains("://") && !url.starts_with("#") && s.vault.resolve(url, s.docs[i].path) is .Some(_)
+    let wiki = if form is .Some(.Wiki) { !url.contains("://") && !url.starts_with("mailto:") } else { named && !(form is .Some(.Inline)) }
+    let edit: Option<core.link.Edit> = if l.old is .Some(o) {
+        core.link.change(l.was, o, l.text, url, core.link.Style { wiki, table })
+    } else if url.is_empty() {
+        .None
+    } else if !wiki && !table && l.from < l.to && l.text == l.was[l.from..l.to] && core.md.link_over(l.was, kind.content, l.from, l.to, url) is .Some((from, to, text)) {
+        // As a pasted address does.
+        .Some(core.link.Edit { from, to, text })
+    } else {
+        .Some(core.link.Edit { from: l.from, to: l.to, text: core.link.compose(l.text, url, core.link.Style { wiki, table }) })
+    }
+    let .Some(e) = edit else { return }
+    let done = s.docs[i].buf.splice(core.buffer.Pos { line: l.line, col: e.from }, core.buffer.Pos { line: l.line, col: e.to }, e.text)
+    if done is .Some(_) {
+        // After all of it, also when only a part was replaced.
+        let end = if l.old is .Some(o) { o.to + e.text.len() - (e.to - e.from) } else { e.from + e.text.len() }
+        s.docs[i].buf.set_caret(core.buffer.Pos { line: l.line, col: end }, false)
+    }
+    s.edited(done)
+}
+
+priv const LINK_W: f32 = 380.0
+priv const LINK_H: f32 = 112.0
+
+/// The field with the keyboard.
+pub fn State.link_id(s: State, on_url: bool) -> ui.Id { s.page_id().child("link").child("card").child(if on_url { "url" } else { "text" }) }
+
+pub fn draw_link(s: State, p: Palette, l: LinkBox, x: f32, top: f32, caret_h: f32, mut v: ui.View<Msg>) {
+    let left = std.num.max(8.0, std.num.min(x, s.pane_box(s.focus).w - LINK_W - 8.0))
+    let y = top + caret_h + 4.0
+    if y + LINK_H > s.page_h(s.focus) { y = std.num.max(4.0, top - LINK_H - 4.0) }
+    let hold = v.style(ui.Style { pad: ui.Insets { left, top: std.num.max(4.0, y), right: 0.0, bottom: 0.0, specified: true } })
+    v.col("link", ui.Box { w: .Hug, h: .Hug, style: hold }) { mut v =>
+        let card = v.style(ui.Style {
+            bg: .Some(p.raised), radius: CARD_RADIUS, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(8.0)
+            shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.28, fade_enter: true, enter_dy: 6.0
+        })
+        v.col("card", ui.Box { w: .Fixed { pt: LINK_W }, gap: 6.0, style: card }) { mut v =>
+            link_field(p, "text", "Text", l.text, false, mut v)
+            link_field(p, "url", "Address, or the name of a note", l.url, true, mut v)
+            let hint = v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0) })
+            v.row("hint", ui.Box { style: hint }) { mut v =>
+                label(mut v, "t", if l.old is .Some(_) && l.url.trim().is_empty() { "↩ takes the link off   esc cancel" } else { "↩ done   ⇥ next field   esc cancel" }, 11.5, ui.FACE_REGULAR, p.faint)
+            }
+        }
+        on_press(mut v, .LinkFocus(l.on_url))
+    }
+}
+
+priv fn link_field(p: Palette, key: str, hint: str, text: str, is_url: bool, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.bg), radius: 6.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(8.0, 0.0)
+        color: .Some(p.text), font: font(13.5, ui.FACE_REGULAR), caret_ink: .Some(p.accent)
+    })
+    v.field(key, hint, text, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: st }) { move t => if is_url { .LinkUrl(move t) } else { .LinkText(move t) } }
+    v.on_key(.Enter, ui.Mods {}, .LinkDone)
+    v.on_key(.Tab, ui.Mods {}, .LinkFocus(!is_url))
+    v.on_key(.Tab, ui.Mods { shift: true }, .LinkFocus(!is_url))
+    v.on_key(.Escape, ui.Mods {}, .Dismiss)
+}

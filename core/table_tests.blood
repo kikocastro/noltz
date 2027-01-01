@@ -1,0 +1,264 @@
+namespace core.table
+
+priv fn texts(line: str, width: u64) -> Vec<str> { [line[c.start..c.end].clone() for c in cells(line, width)] }
+
+priv fn all_of(b: core.buffer.Buffer) -> Table {
+    let t = read(b, 0, b.line_count())
+    assert t is .Some(_)
+    t ?? Table { top: 0, end: 0, aligns: [] }
+}
+
+priv fn cell(r: u64, c: u64) -> Range { Range { r0: r, r1: r, c0: c, c1: c } }
+
+/// `text`, a table and nothing else, after `op`; "no" if it can't be done.
+priv fn after(text: str, g: Range, op: Op) -> str {
+    let b = core.buffer.Buffer.from_text(text)
+    let t = all_of(b)
+    let .Some(p) = plan(b, t, g, op) else { return "no" }
+    let was = b.text()
+    let _ = b.set_lines(t.top, t.end - t.top, p.lines.clone(), p.sel)
+    let now = b.text()
+    let _ = b.undo()
+    assert b.text() == was
+    let _ = b.redo()
+    assert b.text() == now
+    now
+}
+
+test "a cell ends at a bar, except one that is escaped or belongs to the text" {
+    assert texts(r"| a | c \| d |  e|", 3) == ["a", r"c \| d", "e"]
+    assert texts(r"| [[Note|name]] | `x|y` | ``a ` | b`` |", 3) == ["[[Note|name]]", "`x|y`", "``a ` | b``"]
+    assert texts(r"| a \\| b |", 2) == [r"a \\", "b"]
+    assert texts("|a||  |", 3) == ["a", "", ""]
+    assert texts("  | é | b", 2) == ["é", "b"] && texts("| a | b | ", 2) == ["a", "b"]
+    assert texts("", 0).is_empty() && texts("|", 1).is_empty() && texts("||", 1) == [""]
+    // A lone mark takes nothing with it.
+    assert texts("| a ` | b |", 3) == ["a `", "b"] && texts("| [[a | [[b]] |", 1) == ["[[a", "[[b]]"]
+}
+
+test "a row that is full when read as other apps do is read so" {
+    assert texts("| a` | `b |", 2) == ["a`", "`b"]
+    assert texts("| a` | `b |", 1) == ["a` | `b"]
+}
+
+test "the caret in an empty cell goes after one space" {
+    let all = cells("|    ||", 2)
+    assert all[0] == (Cell { from: 1, start: 2, end: 2, to: 5 }) && all[1] == (Cell { from: 6, start: 6, end: 6, to: 6 })
+    assert at(all, 0) == .Some(0) && at(all, 5) == .Some(0) && at(all, 6) == .Some(1) && at(all, 7) == .Some(1) && at([], 0) is .None
+}
+
+test "the line below the heading decides whether it is a table, and its alignment" {
+    assert is_rule("|---|:-:|") && is_rule("| - | --: |") && is_rule("|---|---")
+    assert !is_rule("| a |") && !is_rule("| |") && !is_rule("|---||") && !is_rule("|- -|") && !is_rule("|::|") && !is_rule("---") && !is_rule("|")
+    let b = core.buffer.Buffer.from_text("| a | b | c | d |\n|---|:--|:-:|--:|\n| 1 |")
+    assert all_of(b).aligns == [.None, .Left, .Center, .Right]
+    for bad in ["| a |", "| a |\n| b |", "| a | b |\n|---|", "|---|\n| a |", "| a |\n|---|---|"] {
+        let c = core.buffer.Buffer.from_text(bad)
+        assert read(c, 0, c.line_count()) is .None
+    }
+    assert read(b, 0, 9) is .None
+}
+
+test "typing in a cell changes only that cell" {
+    assert put("|  a|b   |", 2, 4, 4, "ç") == ("|  aç|b   |", 6)
+    assert put("| a | b |", 2, 3, 3, "x|y") == (r"| ax\|y | b |", 7)
+    assert put(r"| a\ | b |", 2, 4, 4, "|") == (r"| a\| | b |", 5)
+    assert put("| a | b |", 2, 2, 3, "1\r\n2\n3") == ("| 1 2 3 | b |", 7)
+    // What would escape the next `|` is kept from it.
+    assert put("|a|b|", 2, 2, 2, "\\") == (r"|a\ |b|", 3)
+    assert put(r"|a\x|b|", 2, 3, 4, "") == (r"|a\ |b|", 3)
+    // Taking off a mark of code sets its `|` free.
+    let (line, _) = put("| `a|b` | c | d |", 3, 7, 8, "")
+    assert line == "| `a|b | c | d |" || texts(line, 3).len() == 3
+    assert put("| a", 2, 3, 3, "|") == (r"| a\|", 5)
+}
+
+test "typing in any cell of any row never touches the others" {
+    let bits = ["a", " ", "|", "\\", "`", "[[", "]]", "ção", "**", "``", "\n", "👩‍👩‍👧"]
+    let seed: u64 = 0x9E3779B97F4A7C15
+    for round in 0..4000u64 {
+        let line = "|"
+        let width: u64 = 1 + round % 4
+        for _ in 0..width {
+            for _ in 0..3u64 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                let k = (seed >> 33) % bits.len()
+                if bits[k] != "\n" && bits[k] != "|" { line.push(bits[k]) }
+            }
+            line.push(" |")
+        }
+        let had = cells(line, width)
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        if had.len() != width { continue }
+        let c = (seed >> 33) % width
+        let text = bits[(seed >> 40) % bits.len()]
+        let was = texts(line, width)
+        let (now, col) = put(line, width, had[c].end, had[c].end, text)
+        let got = texts(now, width)
+        assert got.len() == width
+        for k in 0..width { assert k == c || got[k] == was[k] }
+        assert now.is_char_boundary(col) && at(cells(now, width), col) == .Some(c)
+    }
+}
+
+test "a cell that a short row does not have can be made" {
+    assert reach("| a |", 3, 2) == ("| a |  |  |", 9)
+    assert reach("| a", 2, 1) == ("| a|  |", 5)
+    assert reach("|", 2, 1) == ("|  |  |", 5)
+}
+
+priv const T: str = "| a | b |\n|---|:-:|\n| 1 | 2 |\n| 3 |\n|5|6| 7 |"
+
+test "rows are added, moved, duplicated, emptied and taken out" {
+    assert after(T, cell(2, 0), .RowAbove) == "| a | b |\n|---|:-:|\n|  |  |\n| 1 | 2 |\n| 3 |\n|5|6| 7 |"
+    assert after(T, cell(0, 0), .RowBelow) == "| a | b |\n|---|:-:|\n|  |  |\n| 1 | 2 |\n| 3 |\n|5|6| 7 |"
+    assert after(T, cell(4, 0), .RowBelow) == "$T\n|  |  |"
+    assert after(T, cell(3, 0), .RowUp) == "| a | b |\n|---|:-:|\n| 3 |\n| 1 | 2 |\n|5|6| 7 |"
+    assert after(T, cell(3, 0), .RowDown) == "| a | b |\n|---|:-:|\n| 1 | 2 |\n|5|6| 7 |\n| 3 |"
+    let two = Range { r0: 2, r1: 3, c0: 0, c1: 0 }
+    assert after(T, two, .RowDown) == "| a | b |\n|---|:-:|\n|5|6| 7 |\n| 1 | 2 |\n| 3 |"
+    assert after(T, two, .RowTwice) == "| a | b |\n|---|:-:|\n| 1 | 2 |\n| 3 |\n| 1 | 2 |\n| 3 |\n|5|6| 7 |"
+    assert after(T, two, .RowDelete) == "| a | b |\n|---|:-:|\n|5|6| 7 |"
+    assert after(T, cell(4, 0), .RowClear) == "| a | b |\n|---|:-:|\n| 1 | 2 |\n| 3 |\n|||  |"
+    // The heading stays, and nothing goes past an end.
+    for op in [Op.RowAbove, .RowUp, .RowDown, .RowTwice, .RowDelete] { assert after(T, cell(0, 0), op) == "no" }
+    assert after(T, cell(2, 0), .RowUp) == "no" && after(T, cell(4, 0), .RowDown) == "no"
+    assert after("| a |\n|---|\n| b |", cell(2, 0), .RowDelete) == "| a |\n|---|"
+}
+
+test "columns are added, moved, duplicated, emptied and taken out" {
+    assert after(T, cell(0, 0), .ColumnBefore) == "|  | a | b |\n| --- |---|:-:|\n|  | 1 | 2 |\n|  | 3 |\n|  |5|6| 7 |"
+    // A row without a cell there stays as it is.
+    assert after(T, cell(0, 1), .ColumnAfter) == "| a | b |  |\n|---|:-:| --- |\n| 1 | 2 |  |\n| 3 |\n|5|6|  | 7 |"
+    assert after(T, cell(0, 0), .ColumnRight) == "| b | a |\n|:-:|---|\n| 2 | 1 |\n|  | 3 |\n|6|5| 7 |"
+    assert after(T, cell(0, 1), .ColumnLeft) == "| b | a |\n|:-:|---|\n| 2 | 1 |\n|  | 3 |\n|6|5| 7 |"
+    assert after(T, cell(0, 0), .ColumnTwice) == "| a | a | b |\n|---|---|:-:|\n| 1 | 1 | 2 |\n| 3 | 3 |\n|5|5|6| 7 |"
+    assert after(T, cell(0, 0), .ColumnDelete) == "| b |\n|:-:|\n| 2 |\n|\n|6| 7 |"
+    assert after(T, cell(0, 1), .ColumnDelete) == "| a |\n|---|\n| 1 |\n| 3 |\n|5| 7 |"
+    assert after(T, cell(4, 2), .ColumnDelete) == "| a | b |\n|---|:-:|\n| 1 | 2 |\n| 3 |\n|5|6|"
+    assert after(T, cell(0, 1), .ColumnClear) == "| a |  |\n|---|:-:|\n| 1 |  |\n| 3 |\n|5|| 7 |"
+    assert after(T, cell(0, 0), .ColumnLeft) == "no" && after(T, cell(0, 1), .ColumnRight) == "no"
+    assert after(T, Range { r0: 0, r1: 0, c0: 0, c1: 1 }, .ColumnDelete) == "no"
+    // Without a closing bar.
+    assert after("| a | b\n|---|---\n| 1 | 2", cell(0, 1), .ColumnAfter) == "| a | b|  |\n|---|---| --- |\n| 1 | 2|  |"
+    assert after("| a | b\n|---|---\n| 1 | 2", cell(0, 1), .ColumnDelete) == "| a \n|---\n| 1 "
+}
+
+test "a bar in code stays in its cell when the number of columns changes" {
+    let b = core.buffer.Buffer.from_text(after("| a | b |\n|---|---|\n| `x|y` | z |", cell(0, 1), .ColumnAfter))
+    assert b.line(2) == "| `x|y` | z |  |"
+    let c = core.buffer.Buffer.from_text(after("| a | b | c |\n|---|---|---|\n| `x|y` | [[p|q]] | z |", cell(0, 2), .ColumnTwice))
+    assert texts(c.line(2), 4).len() == 4
+}
+
+test "alignment only changes the colons" {
+    assert after(T, cell(2, 0), .Align(.Right)).starts_with("| a | b |\n|---:|:-:|\n| 1 |")
+    assert after(T, cell(2, 1), .Align(.None)).starts_with("| a | b |\n|---|-|\n")
+    assert after("| a |\n| ----- |", cell(0, 0), .Align(.Center)) == "| a |\n| :-----: |"
+    assert after("| a |\n| :---: |", cell(0, 0), .Align(.Left)) == "| a |\n| :--- |"
+}
+
+/// The cells of a column in the order that sorting gives them.
+priv fn order(items: Vec<str>, down: bool) -> str {
+    let text = "| h |\n|---|"
+    for x in items { text.push("\n| $x |") }
+    let b = core.buffer.Buffer.from_text(text)
+    let .Some(p) = plan(b, all_of(b), cell(0, 0), .Sort { down }) else { return "no" }
+    std.text.join([std.text.join(texts(p.lines[i], 1), "") for i in 2..p.lines.len()], ";")
+}
+
+test "numbers sort as numbers" {
+    assert order(["10", "9", "-3", "+2", "2.5", "0", "\u{2212}4"], false) == "\u{2212}4;-3;0;+2;2.5;9;10"
+    assert order(["10", "9", "-3"], true) == "10;9;-3"
+    assert order(["1,000", "999", "1,234,567", "1000.5"], false) == "999;1,000;1000.5;1,234,567"
+    assert order(["R$$ 1.234,56", "R$$ 99,90", "-R$$ 5", "R$$ 1.000"], false) == "-R$$ 5;R$$ 99,90;R$$ 1.000;R$$ 1.234,56"
+    assert order(["€5", "4 €", "$$3.50", "USD 2", "1 234 EUR", "$$-7"], false) == "$$-7;USD 2;$$3.50;4 €;€5;1 234 EUR"
+    assert order(["50%", "7.5 %", "100%"], false) == "7.5 %;50%;100%"
+    assert order(["**10**", "`9`", "~~8~~"], false) == "~~8~~;`9`;**10**"
+    // More digits than a float holds.
+    assert order(["10000000000000000002", "10000000000000000001"], false) == "10000000000000000001;10000000000000000002"
+    // `1.234` is a thousand if the others have a decimal comma.
+    assert order(["1.234", "2,5"], false) == "2,5;1.234" && order(["1.234", "2.5"], true) == "2.5;1.234"
+}
+
+test "what only looks like a number is text" {
+    assert order(["1.2.10", "1.2.9", "555-1234", "12 apples"], false) == "1.2.10;1.2.9;12 apples;555-1234"
+}
+
+test "dates sort as dates" {
+    assert order(["2026-12-31", "2025-01-02", "2026-02-01T10:30", "2026-02-01 09:00", "2026-02-01"], false) == "2025-01-02;2026-02-01;2026-02-01 09:00;2026-02-01T10:30;2026-12-31"
+}
+
+test "text sorts without regard to case, and accents stand with their letters" {
+    assert order(["zebra", "Água", "abacaxi", "Éclair", "eco", "Ação", "acao"], false) == "abacaxi;Ação;acao;Água;Éclair;eco;zebra"
+    assert order([r"b \| c", "[[x|alpha]]", "**a**"], false) == r"**a**;[[x|alpha]];b \| c"
+}
+
+test "empty cells are last both ways, equal rows keep their order, and kinds stand together" {
+    assert order(["b", "", "a", " ", "c"], false) == "a;b;c;;" && order(["b", "", "a", "c"], true) == "c;b;a;"
+    let text = "| h | n |\n|---|---|\n| b | 1 |\n| A | 2 |\n| a | 3 |\n| b | 4 |\n| |5|"
+    assert after(text, cell(0, 0), .Sort { down: false }) == "| h | n |\n|---|---|\n| A | 2 |\n| a | 3 |\n| b | 1 |\n| b | 4 |\n| |5|"
+    assert after(text, cell(0, 0), .Sort { down: true }) == "| h | n |\n|---|---|\n| b | 1 |\n| b | 4 |\n| A | 2 |\n| a | 3 |\n| |5|"
+    assert order(["x", "2026-01-01", "5", "", "a", "-1"], false) == "-1;5;2026-01-01;a;x;"
+    assert order(["x", "2026-01-01", "5", "", "a", "-1"], true) == "x;a;2026-01-01;5;-1;"
+}
+
+test "sorting moves whole rows, however they are written, and follows the caret's" {
+    let b = core.buffer.Buffer.from_text("| n | x |\r\n|---|---|\r\n|  2|b |\r\n| 1 |\r\n|0| `p|q` | extra |")
+    let t = all_of(b)
+    let .Some(p) = plan(b, t, cell(2, 0), .Sort { down: false }) else { assert false; return }
+    assert p.sel.head == (core.buffer.Pos { line: 4, col: 4 })
+    let _ = b.set_lines(0, 5, p.lines.clone(), p.sel)
+    assert b.text() == "| n | x |\r\n|---|---|\r\n|0| `p|q` | extra |\r\n| 1 |\r\n|  2|b |"
+    // Sorting what is sorted changes nothing.
+    let .Some(q) = plan(b, t, cell(2, 0), .Sort { down: false }) else { assert false; return }
+    assert b.set_lines(0, 5, q.lines.clone(), q.sel) is .None
+    assert after("| n |\n|---|\n| 1 |", cell(2, 0), .Sort { down: true }) == "no"
+}
+
+test "cells are read from a spreadsheet and from a table" {
+    assert grid("a\tb\r\n1\t2|3\r\n") == .Some([["a", "b"], ["1", r"2\|3"]])
+    assert grid("\"x\ny\"\t\"say \"\"hi\"\"\"\n\"open\t2") == .Some([["x y", "say \"hi\""], ["\"open", "2"]])
+    assert grid("| a | b |\n|---|---|\n| 1 |") == .Some([["a", "b"], ["1"]])
+    assert grid("plain") is .None && grid("\tcode\n\tmore") is .None && grid("| a |\n| b |") is .None
+    assert is_sheet("a\tb\nc\td") && is_sheet("a\tb\n") && !is_sheet("a\tb") && !is_sheet("a\tb\nc") && !is_sheet("| a |\n|---|")
+    assert grid("\"a\"\t\"\"") == .Some([["\"a\"", "\"\""]])
+    assert column("a\nb\tc\n") == [["a"], ["b c"]]
+}
+
+test "cells go out as a table and come back in" {
+    let b = core.buffer.Buffer.from_text(T)
+    let t = all_of(b)
+    let g = Range { r0: 0, r1: 4, c0: 1, c1: 2 }
+    assert copy(b, t, g) == "| b |  |\n| :-: | --- |\n| 2 |  |\n|  |  |\n| 6 | 7 |"
+    assert copy(b, t, Range { r0: 2, r1: 3, c0: 0, c1: 1 }) == "| 1 | 2 |\n| --- | :-: |\n| 3 |  |"
+    let p = fill(b, t, 3, 1, [["x", "y"], ["", "z|"], ["last"]])
+    assert std.text.join(p.lines, "\n") == "| a | b |  |\n|---|:-:| --- |\n| 1 | 2 |\n| 3 | x | y |\n|5|| z\\| |\n|  | last |  |"
+    assert p.sel.head == (core.buffer.Pos { line: 5, col: 9 })
+    let q = fill(b, t, 0, 0, [["H"], ["one"]])
+    assert q.lines[0] == "| H | b |" && q.lines[2] == "| one | 2 |" && q.lines[1] == "|---|:-:|"
+}
+
+test "marks go around each cell and come off them all" {
+    let b = core.buffer.Buffer.from_text("| a | **b** |\n|---|---|\n|  |c|")
+    let t = all_of(b)
+    let g = Range { r0: 0, r1: 2, c0: 0, c1: 1 }
+    let p = wrap(b, t, g, "**")
+    assert std.text.join(p.lines, "\n") == "| **a** | **b** |\n|---|---|\n|  |**c**|" && !is_wrapped(b, t, g, "**")
+    let c = core.buffer.Buffer.from_text(std.text.join(p.lines, "\n"))
+    assert is_wrapped(c, t, g, "**") && !is_wrapped(c, t, g, "*")
+    assert std.text.join(wrap(c, t, g, "**").lines, "\n") == "| a | b |\n|---|---|\n|  |c|"
+}
+
+test "text is made to fit a cell, and read without its Markdown" {
+    assert fit("a|b\r\nc\td") == r"a\|b c d" && barred(r"\| | \\|") == r"\| \| \\\|" && barred("ç") == "ç"
+    let line = r"| **a** [b](c) \| `d` |"
+    assert shown(line, cells(line, 1)[0]) == "a b | d"
+    assert compose([["a"], ["b|", "c"]], [.Left, .Right]) == ["| a |  |", "| :-- | --: |", r"| b\| | c |"]
+}
+
+test "a row keeps its cells when only the text of one changes" {
+    assert keeps("| a | b |", "| xyz | b |", 2, 2)
+    assert !keeps("| a | b |", "| a | c |", 2, 2)
+    assert !keeps("| a | b |", "| a | x | b |", 2, 2)
+}

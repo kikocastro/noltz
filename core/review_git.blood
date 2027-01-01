@@ -1,0 +1,118 @@
+/// Portable, strict parsers for Git plumbing. NUL, never whitespace, terminates a path.
+/// An unexpected format fails the listing instead of quietly dropping changed files.
+namespace core.review_git
+
+pub struct Revision {
+    pub sha: str = ""
+    pub parent: str = ""
+    pub author: str = ""
+    pub date: str = ""
+    pub subject: str = ""
+}
+
+pub struct Delta {
+    pub path: str
+    pub old: str = ""
+    pub before: str = ""
+    pub after: str = ""
+    pub kind: core.git.Mark
+    pub rev: Revision = Revision {}
+    pub mode: str = ""
+    pub unchanged: bool = false
+}
+
+pub struct Entry {
+    pub path: str
+    pub oid: str
+    pub mode: str
+    pub conflict: bool
+    pub cached: str
+    pub skipped: bool
+}
+
+pub fn oid(value: str) -> bool {
+    (value.len() == 40 || value.len() == 64) && core.checkouts.revision_id(value)
+}
+
+pub fn nonzero(value: str) -> str {
+    let bytes: [u8] = value
+    for b in bytes { if b != '0' { return value.clone() } }
+    ""
+}
+
+pub fn safe_path(path: str) -> bool {
+    if path.len() > 4096 { return false }
+    for p in path.split("/") {
+        if p.is_empty() || p == ".." || p == "." || p.contains("\0") || std.text.lower(p) == ".git" { return false }
+    }
+    true
+}
+
+/// --raw --no-abbrev -z, optionally preceded by five NUL-separated pretty fields per commit.
+pub fn deltas(text: str, log: bool) -> Option<Vec<Delta>> {
+    if text.len() > 0 && !text.ends_with("\0") { return .None }
+    let parts = text.split("\0")
+    let out: Vec<Delta> = []
+    let rev = Revision {}
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let header = parts[i].trim()
+        i += 1
+        if log && oid(header) {
+            // Avoid duplicating an unbounded commit subject for every path.
+            if i + 4 >= parts.len() || parts[i+1].len() > 4096 || parts[i+3].len() > 4096 { return .None }
+            let parent = parts[i].split(" ")[0].clone()
+            if !parent.is_empty() && !oid(parent) { return .None }
+            rev = Revision { sha: header.clone(), parent, author: parts[i+1].clone(), date: parts[i+2].clone(), subject: parts[i+3].clone() }
+            i += 4
+            continue
+        }
+        if !header.starts_with(":") || log && rev.sha.is_empty() || out.len() >= 65_536 { return .None }
+        let fields = header[1..].clone().split(" ")
+        if fields.len() != 5 || !oid(fields[2]) || !oid(fields[3]) || i >= parts.len() { return .None }
+        let kind: core.git.Mark = match fields[4] {
+            "A" => .Added, "M" | "T" => .Modified, "D" => .Deleted, "U" => .Conflict
+            _ => if fields[4].starts_with("R") || fields[4].starts_with("C") { .Renamed } else { return .None }
+        }
+        let old = ""
+        if kind is .Renamed {
+            if !safe_path(parts[i]) || i+1 >= parts.len() { return .None }
+            old = parts[i].clone()
+            i += 1
+        }
+        if !safe_path(parts[i]) { return .None }
+        let mode = if fields[0] != fields[1] && fields[0] != "000000" && fields[1] != "000000" { "${fields[0]} → ${fields[1]}" } else { "" }
+        out.push(Delta { path: parts[i].clone(), old, before: nonzero(fields[2]), after: nonzero(fields[3]), kind, rev: rev.clone(), mode })
+        i += 1
+    }
+    .Some(move out)
+}
+
+/// ls-files --stage --debug -z. Metadata is only an optimization. A different stamp
+/// always requires checking the bytes. A new debug schema must never misalign paths.
+pub fn entries(text: str) -> Option<Vec<Entry>> {
+    let out: Vec<Entry> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.find_byte_in(text, at, text.len(), 0)
+        if end == text.len() || out.len() >= 100_000 { return .None }
+        let .Some(split) = (try std.text.split_once(text[at..end], "\t")).ok() else { return .None }
+        let fields = split.before.split(" ")
+        if fields.len() != 3 || !oid(fields[1]) || !safe_path(split.after) { return .None }
+        at = end + 1
+        let last = at
+        for _ in 0..5 {
+            last = std.text.find_byte_in(text, last, text.len(), '\n')
+            if last >= text.len() { return .None }
+            last += 1
+        }
+        let meta = text[at..last]
+        let .Some(flag) = (try std.text.split_once(meta, "\tflags: ")).ok() else { return .None }
+        let flags = flag.after.trim()
+        if !meta.starts_with("  ctime: ") || !meta.contains("\n  mtime: ") || meta.contains("\0") { return .None }
+        let skipped = flags.len() == 8 && (flags.starts_with("4") || flags.starts_with("6"))
+        out.push(Entry { path: split.after.clone(), oid: fields[1].clone(), mode: fields[0].clone(), conflict: fields[2] != "0", cached: meta.clone(), skipped })
+        at = last
+    }
+    .Some(move out)
+}

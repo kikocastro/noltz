@@ -1,0 +1,148 @@
+namespace app
+
+priv fn Rig.grid_for_sizing(mut r: Rig) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.a.s.open_note("One.md", .None)
+    assert r.a.s.split(false)
+    r.a.s.open_note("Two.md", .None)
+    assert r.a.s.split(true)
+    r.a.s.open_note("Pasta/Ação.md", .None)
+    r.send_tick()
+}
+
+priv fn Rig.slide_pane_edge(mut r: Rig, x: f32, y: f32, dx: f32, dy: f32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.send(.Move { x, y })
+    r.send(.Down { x, y })
+    r.send(.Move { x: x + dx, y: y + dy })
+    r.send(.Up { x: x + dx, y: y + dy })
+    r.frames(2)
+}
+
+test "resize panes in a mixed grid, then type in the same note and restart" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.grid_for_sizing()
+        let id = r.a.s.focus
+        let first = r.a.s.pane_box(id)
+        let x = first.x + r.a.s.side_w()
+        r.send(.Move { x, y: 205.0 })
+        assert r.a.s.resize_cursor() is .ResizeEW
+        r.slide_pane_edge(x, 205.0, 76.0, 31.0)
+        let wide = r.a.s.pane_box(id)
+        assert (wide.x - first.x - 76.0).abs() < 0.1 && (first.w - wide.w - 76.0).abs() < 0.1
+        assert first.y == wide.y && first.h == wide.h
+        r.send(.Move { x: 1000.0, y: wide.y })
+        assert r.a.s.resize_cursor() is .ResizeNS
+        r.slide_pane_edge(1000.0, wide.y, -21.0, -117.0)
+        let final = r.a.s.pane_box(id)
+        assert (final.y - wide.y + 117.0).abs() < 0.1 && (final.h - wide.h - 117.0).abs() < 0.1
+        assert final.x == wide.x && final.w == wide.w
+        assert (r.page().x - final.x - SIDEBAR_W).abs() < 0.1 && (r.page().y - final.y - TOPBAR_H).abs() < 0.1
+        assert r.a.s.here() == "Pasta/Ação.md" && r.where_keys() == "page"
+        r.type("still here ")
+        assert r.text().contains("still here ")
+        let doc = r.a.s.cur
+        r.a.s.save_doc(doc, false)
+        r.a.s.keep_space()
+        let spaces = Spaces.decode(r.a.s.spaces.encode())
+        let .Some(vault) = spaces.open_first() else { assert false; return }
+        r.a.s = State.start(move vault, move spaces, false)
+        r.send_tick()
+        assert r.a.s.here() == "Pasta/Ação.md" && r.text().contains("still here ")
+        let restored = r.a.s.pane_box(r.a.s.focus)
+        assert (restored.x - final.x).abs() < 0.1 && (restored.y - final.y).abs() < 0.1
+        assert (restored.w - final.w).abs() < 0.1 && (restored.h - final.h).abs() < 0.1
+        r.sh.close()
+    }
+}
+
+test "resize panes honors minima, resets adjacent columns and cancels rows on Escape or blur" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.grid_for_sizing()
+        let id = r.a.s.focus
+        let first = r.a.s.pane_box(id)
+        r.slide_pane_edge(first.x + SIDEBAR_W, 230.0, 900.0, 0.0)
+        let narrow = r.a.s.pane_box(id)
+        assert narrow.w >= MIN_PANE_W && narrow.w < MIN_PANE_W + 0.1
+        r.frames(35)
+        r.click(narrow.x + SIDEBAR_W, 230.0)
+        r.click(narrow.x + SIDEBAR_W, 230.0)
+        assert r.a.s.pane_box(id).x == first.x
+        for cancel in [true, false] {
+            r.frames(35)
+            r.send(.Move { x: 948.0, y: first.y })
+            r.send(.Down { x: 948.0, y: first.y })
+            r.send(.Move { x: 948.0, y: 733.0 })
+            let small = r.a.s.pane_box(id)
+            assert small.h >= MIN_PANE_H && small.h < MIN_PANE_H + 0.1
+            if cancel { r.send(.Cancel) } else { r.plain(.Escape); r.send(.Up { x: 948.0, y: 733.0 }) }
+            assert r.a.s.sizing_panes.is_none() && r.a.s.pane_box(id).y == first.y
+        }
+        r.a.s.win_w = 520.0
+        r.a.s.win_h = 360.0
+        r.send(.Resize { width: 520.0, height: 360.0 })
+        r.send_tick()
+        let compact = r.a.s.pane_box(id)
+        assert compact.w > 0.0 && compact.h > 0.0
+        assert compact.x + compact.w == 520.0 && compact.y + compact.h == 360.0 - STATUS_H
+        r.sh.close()
+    }
+}
+
+test "resize panes moves only the touched pair among three columns" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        assert r.a.s.split(false)
+        r.a.s.open_note("Two.md", .None)
+        assert r.a.s.split(false)
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        r.send_tick()
+        let middle = r.a.s.cols[1].panes[0].id
+        let original = r.a.s.pane_box(middle)
+        let untouched = r.a.s.pane_box(r.a.s.focus)
+        r.slide_pane_edge(original.x + SIDEBAR_W, 202.0, 26.0, 0.0)
+        let now = r.a.s.pane_box(middle)
+        assert (now.x - original.x - 26.0).abs() < 0.1
+        assert (r.a.s.pane_box(r.a.s.focus).x - untouched.x).abs() < 0.1
+        assert r.a.s.pane_box(r.a.s.focus).w == untouched.w
+        r.sh.close()
+    }
+}
+
+test "resize panes ignores old or invalid session weights" {
+    for raw in ["", "split 0 0", "split -1 1", "split nan 1", "split 987654321 1"] {
+        let s = Session.decode("tab One.md\nat 0 0 front\n$raw\n")
+        assert s.tabs[0].col_weight == 1.0 && s.tabs[0].pane_weight == 1.0
+    }
+}
+
+test "resize panes rejects a stale drag after closing and reopening a split" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.grid_for_sizing()
+        let old = r.a.s.focus
+        let box = r.a.s.pane_box(old)
+        r.send(.Move { x: 965.0, y: box.y })
+        r.send(.Down { x: 965.0, y: box.y })
+        r.send(.Move { x: 965.0, y: 605.0 })
+        assert r.a.s.sizing_panes.is_some()
+        let i = r.a.s.cur
+        r.a.s.drop_tab(i)
+        assert r.a.s.split(true)
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        r.send_tick()
+        assert old != r.a.s.focus && r.a.s.sizing_panes.is_none()
+        r.send(.Up { x: 965.0, y: 605.0 })
+        assert r.a.s.pane_box(r.a.s.focus).h == box.h
+        r.sh.close()
+    }
+}

@@ -1,0 +1,336 @@
+/// Changes shares the Worktrees focus and input boundary. A review is always explicit.
+namespace app
+
+pub const REVIEW_MODES: [str; 6] = ["Inline", "Source", "Split", "Before", "After", "Split source"]
+pub const REVIEW_GROUPS: [str; 7] = ["Original order", "Repository", "Folder", "Branch", "Commit", "Author", "Date"]
+pub const REVIEW_KINDS: [str; 8] = ["All files", "Documents", "Remaining", "Reviewed", "Pinned", "Code", "Assets", "Generated"]
+
+pub enum ReviewMsg {
+    PickBranch(u64), BranchStep(bool), PrepareVisit(u64), Visit, Start(ReviewQuery), Close, Refresh, Rail, Scope(str), Menu(str), Mode(u64), By(bool), Step(bool)
+    Fold(u64), Queue, Search(str), QueueStep(bool), File(u64), Jump(u64), Mark, Advance, Commits(bool), Context, Quiet, Field(str), Input(str), Erase, Submit, Paste, Escape, Group(u64), Kind(u64)
+    Highlight(u64), Scroll(f32), ListScroll(f32), Point(f32), Copy(str), Resolve(u64), Open, Resume, Checkpoint, Since, LastReview
+}
+
+pub struct ReviewDesk {
+    pub active: bool = false
+    pub token: u64 = 0
+    pub pending: Option<ReviewJob> = .None
+    pub loading: bool = false
+    pub stale: bool = false
+    pub check_at: u64 = 0
+    pub query: ReviewQuery = ReviewQuery { root: "" }
+    pub phrase: str = ""
+    pub buffer: Option<str> = .None
+    pub home_buffer: bool = false
+    pub list: ReviewList = ReviewList {}
+    pub order: Vec<u64> = []
+    pub folders: Vec<ReviewFolder> = []
+    pub queue_focus: bool = false
+    pub hidden_done: u64 = 0
+    pub reviewed: Vec<bool> = []
+    pub done: u64 = 0
+    pub pos: u64 = 0
+    pub first: u64 = 0
+    pub menu_first: u64 = 0
+    pub rail: bool = true
+    pub choose_after_load: bool = false
+    pub choices: Vec<ReviewChoice> = []
+    pub previous_query: str = ""
+    pub matches: Vec<u64> = []
+    pub choice: u64 = 0
+    pub commits: bool = false
+    pub menu: str = ""
+    pub highlight: Option<u64> = .None
+    pub typed: str = ""
+    pub filter: str = ""
+    pub group: u64 = 0
+    pub kind: u64 = 0
+    pub info: str = ""
+    pub book: ReviewBook = ReviewBook {}
+    pub spread: Option<ReviewSpread> = .None
+    pub auto_source: Option<u64> = .None
+    pub options: ReviewView = ReviewView {}
+    pub row: u64 = 0
+    pub aim: Option<u64> = .None
+    pub scroll: f32 = 0.0
+    pub offset: Option<f32> = .None
+    pub return_draft: bool = false
+}
+
+fn ReviewDesk.current(d: ReviewDesk) -> Option<view ReviewFile> {
+    if d.pos >= d.order.len() { return .None }
+    .Some(d.list.rows[d.order[d.pos]])
+}
+
+fn ReviewDesk.ask(mut d: ReviewDesk, move task: ReviewTask) {
+    d.token += 1
+    d.pending = .Some(ReviewJob { token: d.token, task: move task })
+    d.loading = true
+    d.info = ""
+}
+
+fn ReviewFile.group_name(f: ReviewFile, group: u64) -> str {
+    match group {
+        1 => f.root.clone()
+        2 => "${f.root}\0${std.path.parent(f.path) ?? ""}"
+        3 => f.branch.clone()
+        4 => f.commit.clone()
+        5 => f.author.clone()
+        6 => f.date.clone()
+        _ => ""
+    }
+}
+
+fn ReviewFile.category(f: ReviewFile) -> u64 {
+    let path = core.vault.bare(f.path)
+    if path.ends_with(".md") || path.ends_with(".markdown") { return 1 }
+    if core.vault.is_picture(path) || path.ends_with(".pdf") || path.ends_with(".mp3") || path.ends_with(".mp4") { return 6 }
+    if path.ends_with(".lock") || path.ends_with(".min.js") || path.starts_with("target/") || path.starts_with("dist/") || path.contains("/generated/") { return 7 }
+    5
+}
+
+fn State.filter_review(mut s: State, target: str) {
+    if s.review.loading && s.review.list.rows.is_empty() { return }
+    let live = s.review.queue_focus && s.review.reviewed.len() == s.review.list.rows.len()
+    let filter = core.vault.bare(s.review.filter.trim())
+    let terms = filter.split_whitespace()
+    let total_done: u64 = 0
+    let group = s.review.group
+    let kind = s.review.kind
+    let rows: Vec<(str,u64)> = []
+    let checked: Vec<bool> = []
+    let seen: Set<str> = Set.new()
+    if !live { for mark in s.review_store.log.marks { let _ = seen.insert(mark.clone()) } }
+    for i in 0..s.review.list.rows.len() {
+        let f = s.review.list.rows[i]
+        let done = if live { s.review.reviewed[i] } else { seen.contains(f.key()) }
+        checked.push(done)
+        if done { total_done += 1 }
+        if kind == 2 && done || kind == 3 && !done { continue }
+        if kind == 4 {
+            let path = core.checkouts.within(s.vault.folder(), "${f.root}/${f.path}") ?? ""
+            let pinned = for pin in s.places.pins { if pin == path || (pin.ends_with("/") && path.starts_with(pin)) { break true } } else { false }
+            if !pinned { continue }
+        }
+        if (kind == 1 || kind >= 5) && kind != f.category() { continue }
+        if !filter.is_empty() {
+            let text = core.vault.bare("${f.path} ${f.old} ${f.root} ${f.branch} ${f.kind} ${f.author} ${f.date} ${f.subject} ${f.commit}")
+            let ok = for bit in terms { if !text.contains(bit) { break false } } else { true }
+            if !ok { continue }
+        }
+        rows.push((f.group_name(group), i))
+    }
+    if group != 0 { rows.sort_by({ x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }) }
+    s.review.reviewed = move checked
+    s.review.pos = 0
+    s.review.done = 0
+    s.review.order.clear()
+    s.review.folders.clear()
+    if group != 0 {
+        let start: u64 = 0
+        while start < rows.len() {
+            let end = start + 1
+            while end < rows.len() && rows[end].0 == rows[start].0 { end += 1 }
+            for _ in start..end { s.review.folders.push(ReviewFolder { start, count: end - start }) }
+            start = end
+        }
+    }
+    for pair in rows {
+        if s.review.list.rows[pair.1].id == target { s.review.pos = s.review.order.len() }
+        if s.review.reviewed[pair.1] { s.review.done += 1 }
+        s.review.order.push(pair.1)
+    }
+    s.review.hidden_done = total_done - s.review.done
+    s.review.first = 0
+    let pos = s.review.pos
+    // Refining the filter must not start another read, reset scroll or discard
+    // a stale-file warning when the same snapshot is still selected.
+    if live && !target.is_empty() && s.review.current() is .Some(f) && f.id == target {
+        s.review.reveal_file(s.win_h)
+        return
+    }
+    s.read_review(pos, !target.is_empty())
+}
+
+fn State.read_review(mut s: State, pos: u64, restore: bool) {
+    s.review.pos = pos
+    s.review.spread = .None
+    s.review.book = ReviewBook {}
+    s.review.stale = false
+    s.review.scroll = 0.0
+    s.review.offset = .None
+    s.review.row = 0
+    s.review.aim = .None
+    s.review.menu = ""
+    s.review.reveal_file(s.win_h)
+    s.review.token += 1
+    s.review.pending = .None
+    s.review.loading = false
+    let .Some(f) = s.review.current() else { return }
+    let file = f.to_owned()
+    if restore && s.review_store.log.file == file.id {
+        s.review.row = s.review_store.log.row
+        s.review.aim = .Some(s.review_store.log.anchor)
+    }
+    s.review.choose_mode(file.category() == 1)
+    let options = s.review.options
+    let buffer = s.review.buffer.clone()
+    s.review.ask(.Read(move file, move buffer, options))
+}
+
+/// A code file temporarily falls back to Source. Explicit mode choices follow the reader.
+fn ReviewDesk.choose_mode(mut d: ReviewDesk, markdown: bool) {
+    if d.auto_source is .Some(preference) { d.options.mode = preference }
+    d.auto_source = .None
+    if !markdown && (d.options.mode == 0 || d.options.mode == 2) {
+        d.auto_source = .Some(d.options.mode)
+        d.options.mode = if d.options.mode == 2 { 5 } else { 1 }
+    }
+}
+
+fn State.remember_review(mut s: State) {
+    if !s.review.active || s.review.buffer.is_some() || !s.review.phrase.is_empty() || s.review.loading { return }
+    let .Some(row) = s.review.current() else { return }
+    let log = s.review_store.log
+    let aim = s.review.anchor()
+    let preferred: u64 = s.review.auto_source ?? s.review.options.mode
+    if log.file == row.id && log.row == s.review.row && log.anchor == aim && log.mode == preferred && log.context == s.review.options.context && log.quiet == s.review.options.quiet && log.filter == s.review.filter && log.group == s.review.group && log.kind == s.review.kind && log.resume is .Some(q) && q.scope == s.review.query.scope && q.root == s.review.query.root && q.path == s.review.query.path && q.base == s.review.query.base && q.tip == s.review.query.tip && q.last == s.review.query.last { return }
+    let q = ReviewQuery { dirs: [], ..s.review.query.clone() }
+    s.review_store.log.resume = .Some(move q)
+    s.review_store.log.file = row.id.clone()
+    s.review_store.log.row = s.review.row
+    s.review_store.log.anchor = aim
+    s.review_store.log.mode = preferred
+    s.review_store.log.context = s.review.options.context
+    s.review_store.log.quiet = s.review.options.quiet
+    s.review_store.log.filter = s.review.filter.clone()
+    s.review_store.log.group = s.review.group
+    s.review_store.log.kind = s.review.kind
+    s.review_store.dirty = true
+}
+
+fn State.start_review(mut s: State, move q: ReviewQuery, resume: bool, phrase: str = "") {
+    let draft = s.panel is .Worktrees && s.drafts.page.is_some()
+    if !(s.panel is .Worktrees) { s.show_panel(.Worktrees) }
+    s.want_viewer = true
+    if q.guard.is_empty() && q.path.is_empty() && q.root == s.vault.folder() && q.scope != "since" && q.scope != "commit" && q.scope != "tips" && q.scope != "branch" { q.dirs = s.folders() }
+    let d = ReviewDesk { active: true, token: s.review.token + 1, query: q.clone(), return_draft: draft, rail: s.win_w >= 850.0, phrase: phrase.clone() }
+    d.options.mode = if s.review_store.log.split { 2 } else { 0 }
+    if q.scope != "history" { d.group = 2 }
+    if q.last { d.kind = 2 }
+    if resume {
+        let log = s.review_store.log
+        d.options = ReviewView { mode: log.mode, quiet: log.quiet, context: log.context }
+        d.filter = log.filter.clone()
+        d.group = log.group
+        d.kind = log.kind
+    }
+    if q.scope == "disk" {
+        for doc in s.docs { if s.vault.disk_path(doc.path) == q.path { d.buffer = .Some(doc.buf.text()); break } }
+        if d.buffer.is_none() { d.info = "Open this note to compare its buffer."; s.review = move d; return }
+    }
+    if draft && q.scope == "checkout" && s.drafts.page is .Some(page) && q.path == page.file.full() && q.base == page.file.home {
+        for doc in s.docs {
+            if s.vault.disk_path(doc.path) == "${q.base}/${page.file.path}" && doc.dirty() {
+                d.buffer = .Some(doc.buf.text())
+                d.home_buffer = true
+                break
+            }
+        }
+    }
+    d.ask(.List(move q, phrase.clone()))
+    s.review = move d
+}
+
+fn State.receive_review(mut s: State, move result: ReviewResult) needs { std.sys.Fs, ui.WindowHost } {
+    s.review.loading = false
+    match move result {
+        .Listed(list) => {
+            if s.review.home_buffer && !list.rows.is_empty() { list.rows[0].left = "Unsaved · ${list.rows[0].other_branch}" }
+            s.review.list = move list
+            let target = s.review_store.log.file.clone()
+            s.filter_review(target)
+        }
+        .Loaded(book, spread) => {
+            s.review.book = move book
+            s.review.spread = move spread
+            if s.review.aim.is_none() || s.review.row >= s.review.book.diff.rows.len() {
+                s.review.row = s.review.book.steps.get(0) ?? 0
+                s.review.aim = .Some(s.review.row)
+            }
+            s.review.check_at = s.now_ns + 3_000_000_000
+        }
+        .Projected(spread) => s.review.spread = .Some(move spread)
+        .Choices(items) => {
+            s.review.choices = move items
+            s.review.match_choices()
+        }
+        .Visited(name, vault, error) => {
+            if vault is .Some(v) && s.ready_to_visit() {
+                let note = if s.review.current() is .Some(row) { row.path.clone() } else { s.here() }
+                return s.enter_review_workspace(name, move v, note)
+            }
+            s.review.menu = "branches"
+            s.review.info = if !error.is_empty() { error.clone() } else { "Workspace unavailable or edits pending. Stayed here." }
+            s.want_viewer = true
+        }
+        .Current(ok) => if !ok { s.review.stale = true }
+    }
+    if s.review.choose_after_load && !s.review.loading {
+        s.review.choose_after_load = false
+        s.review_msg(.Menu("branches"))
+    }
+}
+
+fn ReviewDesk.anchor(d: ReviewDesk) -> u64 {
+    if d.spread is .Some(sp) {
+        let i = sp.main.layout.line_at(std.num.max(0.0, d.scroll - 22.0))
+        if i < sp.main.lines.len() { return sp.main.lines[i].row }
+    }
+    d.row
+}
+
+fn ReviewDesk.project(mut d: ReviewDesk) {
+    if d.spread.is_none() { return }
+    d.aim = .Some(d.anchor())
+    if d.spread is .Some(sp) {
+        let i = sp.main.layout.line_at(std.num.max(0.0, d.scroll - 22.0))
+        d.offset = .Some(d.scroll - sp.main.layout.tops[i])
+    }
+    let options = d.options
+    d.ask(.Project(options))
+}
+
+fn ReviewDesk.jump(mut d: ReviewDesk, i: u64) {
+    if i >= d.book.diff.rows.len() { return }
+    d.row = i
+    d.offset = .None
+    d.aim = .Some(i)
+    d.menu = ""
+    d.info = ""
+}
+
+fn ReviewDesk.reference(d: ReviewDesk) -> str {
+    let .Some(f) = d.current() else { return "" }
+    let line = ""
+    if d.row < d.book.diff.rows.len() {
+        let r = d.book.diff.rows[d.row]
+        let a = if r.a is .Some(i) { "${i + 1}" } else { "∅" }
+        let b = if r.b is .Some(i) { "${i + 1}" } else { "∅" }
+        line = " · ${r.heading} · L$a → L$b"
+    }
+    let sides = if d.buffer.is_some() && !d.home_buffer { "Disk → Unsaved buffer" } else { "${f.left} → ${f.right}" }
+    let rev = if f.commit.is_empty() { f.head.clone() } else { f.commit.clone() }
+    let base = if f.parent.is_empty() { f.from_blob.clone() } else { f.parent.clone() }
+    let other = if f.other.is_empty() { "" } else { " · from ${std.json.encode(f.other)}" }
+    "${std.json.encode("${f.root}/${f.path}")} · ${f.branch} · $sides$other$line\n\nBase $base · Revision $rev · After BLAKE3 ${d.book.digest}"
+}
+
+fn ReviewDesk.summary(d: ReviewDesk) -> str {
+    let out = "# ${d.order.len()} files · ${d.done} reviewed\n"
+    for idx in d.order {
+        let f = d.list.rows[idx]
+        out.push("\n- ${f.kind} ${std.json.encode("${f.root}/${f.path}")} (${f.branch}, ${f.left} → ${f.right})")
+    }
+    out
+}

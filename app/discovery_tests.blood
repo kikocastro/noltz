@@ -1,0 +1,367 @@
+namespace app
+
+test "discovery keeps quick open targets when capture inserts before them" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.clock = .Some(std.time.utc(std.time.parse_rfc3339("2027-01-01T12:00:00Z")?))
+        r.cmd('o')
+        r.type("Two")
+        assert r.a.s.chosen() == .Some("Two.md")
+        r.apply(.Capture(.Open))
+        r.apply(.Capture(.Text("take a note")))
+        r.apply(.Capture(.Add))
+        assert r.a.s.panel is .Files
+        assert r.a.s.items[r.a.s.pick].label == "Two"
+        r.key(.Enter, ui.Mods {})
+        std.test.assert_eq("visible Two opened ${r.a.s.docs[r.a.s.cur].path}", r.a.s.docs[r.a.s.cur].path, "Two.md")
+        r.sh.close()
+    }
+}
+
+test "discovery refresh follows the picked path even when another match arrives before it" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.cmd('o')
+        r.type("Two")
+        std.sys.Fs.make_dir_all("${r.dir}/A")?
+        std.sys.write_text("${r.dir}/A/Two.md", "another one")?
+        r.a.s.disk_changed()
+        assert r.a.s.chosen() == .Some("Two.md")
+        std.sys.Fs.rename("${r.dir}/Two.md", "${r.dir}/Gone.md")?
+        r.a.s.disk_changed()
+        r.apply(.Accept)
+        assert r.a.s.panel is .Files && r.a.s.chosen() is .None
+        r.plain(.Down)
+        r.plain(.Enter)
+        assert r.a.s.docs[r.a.s.cur].path == "A/Two.md"
+        r.sh.close()
+    }
+}
+
+test "discovery changes scope before matching and preview follows the picker, not the editor" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.cmd('o')
+        r.apply(.Discover(.Folder("Pasta/")))
+        assert r.a.s.items.len() == 1 && r.a.s.items[0].label == "Ação"
+        assert r.a.s.discovery.preview.lines == ["Coração"]
+        r.apply(.Discover(.Exclude("Pasta/")))
+        r.apply(.Discover(.All))
+        assert r.a.s.items.len() == 2 && r.a.s.discovery.excluded == ["Pasta/"]
+        r.apply(.Discover(.Include))
+        assert r.a.s.items.len() == 3
+        r.plain(.Escape)
+        assert r.a.s.docs.len() == 1 && r.a.s.docs[0].path == "One.md" && r.where_keys() == "page"
+        r.sh.close()
+    }
+}
+
+test "discovery restores the query and location through Back, reopening, and session round trip" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.big('f')
+        r.type("note")
+        assert r.a.s.items.len() == 1 && r.a.s.discovery.preview.lines == ["Second note"]
+        r.apply(.Discover(.Save))
+        r.plain(.Enter)
+        assert r.a.s.docs[r.a.s.cur].path == "Two.md"
+        r.cmd('[')
+        assert r.a.s.panel is .Search && r.a.s.query == "note" && r.where_keys() == "query"
+        assert r.a.s.chosen() == .Some("Two.md")
+        r.plain(.Escape)
+        r.big('f')
+        assert r.a.s.query == "note"
+        r.apply(.Discover(.Clear))
+        assert r.a.s.items.len() == 1 && r.a.s.items[0].to is .Saved(0)
+        r.plain(.Enter)
+        assert r.a.s.query == "note" && r.a.s.panel is .Search
+        r.apply(.Discover(.Exclude("Pasta/")))
+        let saved = Session.decode(r.a.s.session().encode())
+        assert saved.research.search.query == "note" && saved.research.path == "Two.md"
+        assert saved.saved_queries.len() == 1 && saved.excluded == ["Pasta/"]
+        r.plain(.Escape)
+        r.a.s.put_on(saved)
+        r.big('f')
+        assert r.a.s.query == "note" && r.a.s.chosen() == .Some("Two.md")
+        r.apply(.Discover(.Save))
+        assert r.a.s.discovery.saved.is_empty()
+        r.sh.close()
+    }
+}
+
+test "discovery saved searches preserve whitespace and delimiters" {
+    let q = SavedSearch { query: "  \"x\"\ny", folder: "a\tb/" }
+    let s = Session { saved_queries: [q.clone()], excluded: ["a\tb/"] }
+    let t = Session.decode(s.encode())
+    assert t.saved_queries == [q] && t.excluded == s.excluded
+    assert Session.decode("saved-search bad\nresearch bad\n").saved_queries.is_empty()
+}
+
+test "discovery Tab scopes to a folder, Command Return opens beside, and keyboard focus follows" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        r.send_tick()
+        r.cmd('o')
+        r.plain(.Tab)
+        assert r.a.s.items.len() == 1 && r.a.s.active_scope().folder == "Pasta/" && r.where_keys() == "query"
+        r.plain(.Tab)
+        r.type("Two")
+        assert r.a.s.chosen() == .Some("Two.md")
+        r.key(.Enter, ui.Mods { cmd: true })
+        assert r.a.s.docs[r.a.s.cur].path == "Two.md"
+        assert r.a.s.cols.len() == 2 && r.where_keys() == "page"
+        r.sh.close()
+    }
+}
+
+test "discovery keyboard paging retains the hit and Forward returns from search to the note" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let text = "# A heading\n"
+        for i in 0..211u64 { text.push("Orchard $i\n") }
+        std.sys.write_text("${t.path()}/Trees.md", text)?
+        let r = Rig.open(t.path())?
+        r.two()
+        r.big('f')
+        r.type("orchard")
+        assert r.a.s.items.len() == 200 && r.a.s.discovery.more
+        r.plain(.Down)
+        r.key(.Down, ui.Mods { cmd: true })
+        assert r.a.s.items.len() == 211 && !r.a.s.discovery.more && r.a.s.pick == 1
+        assert r.a.s.discovery.preview.heading == "A heading"
+        r.cmd('s')
+        assert r.a.s.discovery.saved.len() == 1
+        r.plain(.Enter)
+        assert r.head().line == 2 && r.a.s.docs[r.a.s.cur].path == "Trees.md"
+        r.cmd('[')
+        assert r.a.s.panel is .Search && r.a.s.pick == 1 && r.a.s.items.len() == 211
+        r.cmd(']')
+        assert r.a.s.panel is .None && r.head().line == 2
+        r.cmd('[')
+        r.cmd('[')
+        assert r.a.s.panel is .None && r.a.s.docs[r.a.s.cur].path == "One.md"
+        r.sh.close()
+    }
+}
+
+
+test "discovery choose any folder retains the query, follows the keyboard, and Escape unwinds one level" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.big('f')
+        r.type("coracao")
+        r.key(.Tab, ui.Mods { shift: true })
+        assert r.a.s.panel is .SearchFolders && r.where_keys() == "query"
+        r.type("past")
+        r.plain(.Enter)
+        assert r.a.s.panel is .Search && r.where_keys() == "query" && r.a.s.active_scope().folder == "Pasta/"
+        assert r.a.s.query == "coracao" && r.a.s.chosen() == .Some("Pasta/Ação.md")
+        r.key(.Tab, ui.Mods { shift: true })
+        r.plain(.Escape)
+        assert r.a.s.panel is .Search && r.a.s.query == "coracao"
+        r.plain(.Escape)
+        assert r.a.s.panel is .None && r.where_keys() == "page"
+        r.sh.close()
+    }
+}
+
+test "discovery blank picks cannot target the open tab with a destructive shortcut" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.cmd('o')
+        r.type("notfound")
+        r.key(.Backspace, ui.Mods { cmd: true, shift: true })
+        assert r.a.s.panel is .Files && r.a.s.chosen().is_none()
+        r.plain(.Escape)
+        assert r.a.s.docs[r.a.s.cur].path == "One.md"
+        r.sh.close()
+    }
+}
+
+test "discovery click acts on the visible result and restores the clicked row on reopen" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        std.sys.write_text("${t.path()}/A.md", "First note")?
+        let r = Rig.open(t.path())?
+        r.two()
+        r.big('f')
+        r.type("note")
+        assert r.a.s.items.len() == 2 && r.a.s.pick == 0
+        r.click(232.0, r.a.s.discovery_top() + 104.0 + r.a.s.discovery_row() * 1.5)
+        assert r.a.s.panel is .None && r.a.s.docs[r.a.s.cur].path == "Two.md"
+        r.big('f')
+        assert r.a.s.panel is .Search && r.a.s.pick == 1
+        r.sh.close()
+    }
+}
+
+test "discovery changing a term in the same long line updates both excerpts" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let text = "Orchard"
+        for _ in 0..70u64 { text.push(" flower") }
+        text.push(" Fig tree\n")
+        std.sys.write_text("${t.path()}/Planting.md", text)?
+        let r = Rig.open(t.path())?
+        r.big('f')
+        r.type("orchard")
+        assert r.a.s.discovery.rows[0].text.contains("Orchard")
+        r.apply(.Query("fig"))
+        assert r.a.s.items[0].excerpt.word == "Fig"
+        assert r.a.s.discovery.rows[0].text.contains("Fig")
+        r.apply(.Query("planting"))
+        assert r.a.s.items[0].label == "Planting"
+        assert r.a.s.discovery.first_active.is_none()
+        r.sh.close()
+    }
+}
+
+test "discovery repeated identical results keep the chosen line when returning from another panel" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        std.sys.write_text("${t.path()}/A.md", "Orchard\nOrchard\n")?
+        let r = Rig.open(t.path())?
+        r.big('f')
+        r.type("orchard")
+        r.plain(.Down)
+        assert r.a.s.pick == 1
+        r.cmd('p')
+        r.plain(.Escape)
+        assert r.a.s.panel is .Search && r.a.s.pick == 1
+        r.plain(.Enter)
+        assert r.head().line == 1
+        r.sh.close()
+    }
+}
+
+test "discovery backlinks beyond 200 can be selected in the aside and its keyboard picker" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let text = ""
+        for i in 0..211u64 { text.push("[[Two]] reference $i\n") }
+        std.sys.write_text("${t.path()}/A.md", text)?
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.big('b')
+        r.opt('e')
+        assert r.a.s.link_rows.len() >= 211
+        r.type("reference 210")
+        assert r.a.s.panel is .Links && r.a.s.items.len() == 1
+        r.plain(.Enter)
+        assert r.head().line == 210 && r.a.s.docs[r.a.s.cur].path == "A.md"
+        r.sh.close()
+    }
+}
+
+test "discovery Quick Open shows only a nested folder and sends the keyboard to its first child" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        std.sys.Fs.make_dir_all("${t.path()}/Research/Café")?
+        std.sys.write_text("${t.path()}/Research/Café/Plan.md", "Keep notes here")?
+        let r = Rig.open(t.path())?
+        r.two()
+        r.cmd('o')
+        r.type("res/cafe")
+        assert r.a.s.items[0].path == "Research/Café/" && r.a.s.items[0].to is .SearchIn
+        assert r.a.s.discovery.rows.len() == 1 && r.a.s.discovery.rows[0].text == "Plan"
+        r.plain(.Enter)
+        assert r.a.s.panel is .None && r.a.s.top == "Research/Café/" && r.where_keys() == "files"
+        assert r.a.s.tree.len() == 1 && r.a.s.docs.len() == 2 && r.a.s.here() == "One.md"
+        assert Session.decode(r.a.s.session().encode()).top == "Research/Café/"
+        r.plain(.Enter)
+        assert r.a.s.here() == "Research/Café/Plan.md" && r.where_keys() == "page"
+        r.cmd('o')
+        r.type("Two")
+        r.plain(.Enter)
+        assert r.a.s.here() == "Two.md" && r.a.s.top == "Research/Café/"
+        r.sh.close()
+    }
+}
+
+test "discovery folder clicks distinguish a note of the same name and respect everyday exclusions" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        std.sys.write_text("${t.path()}/Pasta.md", "Recipe")?
+        let r = Rig.open(t.path())?
+        r.two()
+        r.cmd('o')
+        r.type("pasta")
+        assert r.a.s.items[0].path == "Pasta.md" && r.a.s.items[1].path == "Pasta/"
+        assert r.a.s.match_notes("pasta", 10).len() == 2
+        r.apply(.Discover(.Exclude("Pasta/")))
+        assert r.a.s.items.len() == 1 && r.a.s.items[0].path == "Pasta.md"
+        r.apply(.Discover(.Include))
+        r.type("/")
+        assert r.a.s.items[0].path == "Pasta/" && r.a.s.local_scope() == "Pasta/"
+        let key = ui.key("root").child("shade").child("card").child("content").child("preview").child("only")
+        let (x, y) = middle(r.w.rect_of(key))
+        r.click(x, y)
+        assert r.a.s.top == "Pasta/" && r.where_keys() == "files" && r.a.s.here() == "One.md"
+        r.sh.close()
+    }
+}
+
+test "discovery an obsolete folder click never retargets a different folder or the open note" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.cmd('o')
+        r.type("past")
+        assert r.a.s.items[0].path == "Pasta/"
+        std.sys.Fs.rename("${r.dir}/Pasta", "${r.dir}/Pastel")?
+        r.a.s.disk_changed()
+        r.apply(.Discover(.ShowOnly("Pasta/")))
+        assert r.a.s.top.is_empty() && r.a.s.panel is .Files
+        r.sh.close()
+    }
+}
+
+test "discovery Quick Open folder action reveals the drawer in narrow windows and keeps context" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.a.s.win_w = 520.0
+        r.send(.Resize { width: 520.0, height: 780.0 })
+        r.send_tick()
+        r.cmd('o')
+        r.type("past")
+        assert r.a.s.items[0].path == "Pasta/" && r.a.s.discovery.rows.is_empty()
+        r.click(163.0, r.a.s.discovery_top() + 124.0)
+        assert r.a.s.drawer && r.a.s.top == "Pasta/" && r.where_keys() == "files"
+        r.plain(.Escape)
+        assert !r.a.s.drawer && r.a.s.here() == "One.md"
+        r.sh.close()
+    }
+}

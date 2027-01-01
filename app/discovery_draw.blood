@@ -1,0 +1,252 @@
+/// Two scales of the picker. Quick open is a short dialog. Text search keeps a larger
+/// reading pane and a resumable position. Neither creates a tab until a result is opened.
+namespace app
+
+const DISCOVERY_SIDE: f32 = 690.0
+fn State.discovery_width(s: State) -> f32 { s.card_w(if s.panel is .Files { 828.0 } else { 1090.0 }) }
+fn State.discovery_top(s: State) -> f32 { if s.win_h < 560.0 { 20.0 } else if s.panel is .Search { 40.0 } else { 88.0 } }
+fn State.discovery_row(s: State) -> f32 { if s.panel is .Files { 49.0 } else { 56.0 } }
+fn discovery_left(w: f32) -> f32 { if w >= DISCOVERY_SIDE { w * 0.47 } else { w } }
+
+fn discovery_input(e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind { .Wheel { dy, .. } => .Send(.Discover(.Wheel(dy))), .Down { .. } => .Send(.KeepPage), _ => .Pass }
+}
+
+/// The useful bit of a path is usually at the end.
+priv fn path_tail(path: str, most: u64) -> str {
+    let b: [u8] = path
+    let at = b.len()
+    for _ in 0..most {
+        if at == 0 { break }
+        at -= 1
+        while at > 0 && (b[at] & 0xC0) == 0x80 { at -= 1 }
+    }
+    if at == 0 { path.clone() } else { "…${path[at..]}" }
+}
+
+priv fn chip(p: Palette, key: str, text: str, on: bool, move msg: DiscoveryMsg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { p.active } else { ui.Color.clear() }), hover_bg: .Some(p.select), radius: 7.0
+        pad: ui.Insets.xy(9.0, 5.0), color: .Some(if on { p.link } else { p.muted }), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    v.button_styled(key, text, st, .Discover(move msg))
+}
+
+priv fn draw_areas(s: State, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    let q = s.active_scope()
+    let local = s.local_scope()
+    let filtered = !s.discovery.excluded.is_empty()
+    let here = !q.folder.is_empty()
+    let wide = w >= DISCOVERY_SIDE
+    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("areas", ui.Box { h: .Fixed { pt: 42.0 }, align: .Center, gap: 3.0, style: st }) { mut v =>
+        if filtered { chip(p, "usual", "Everyday", !here && q.omit, .All, mut v) }
+        chip(p, "all", if wide { "All folders" } else { "All" }, !here && (!q.omit || !filtered), if filtered { .Include } else { .All }, mut v)
+        if !local.is_empty() {
+            chip(p, "local", path_tail(local, if wide { 23 } else { 10 }), here, .Folder(local.clone()), mut v)
+            if here {
+                let hide = !s.discovery.excluded.contains(local)
+                let hint = if hide { "Hide from everyday" } else { "Add to everyday" }
+                chip(p, "exclude", if wide { hint } else if hide { "Hide" } else { "Include" }, false, .Exclude(local.clone()), mut v)
+            }
+        }
+        if wide || !here { chip(p, "choose", if wide { "Folder…" } else { "…"}, false, .Choose, mut v) }
+        v.space()
+        if !s.query.is_empty() { chip(p, "clear", "Clear", false, .Clear, mut v) }
+        if s.panel is .Search && !s.query.trim().is_empty() {
+            let saved = s.discovery.saved.contains(q)
+            chip(p, "save", if saved { "Unsave" } else if wide { "Save search" } else { "Save" }, saved, .Save, mut v)
+        }
+        if wide && (!here || w > 770.0) {
+            chip(p, "switch", if s.panel is .Search { "By name" } else { "Search text" }, false, .Switch, mut v)
+        }
+    }
+}
+
+priv fn draw_match(item: Item, p: Palette, mut v: ui.View<Msg>) {
+    let a = item.excerpt
+    if a.word.is_empty() { return fitted(mut v, "text", item.label, .Fill, 13.5, ui.FACE_MEDIUM, p.text) }
+    v.row("quote", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center }) { mut v =>
+        if !a.before.is_empty() { fitted(mut v, "before", a.before, .Hug, 13.5, ui.FACE_REGULAR, p.text) }
+        let mark = v.style(ui.Style { bg: .Some(p.mark_bg), radius: 3.0 })
+        v.row("match", ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, style: mark }) { mut v =>
+            fitted(mut v, "hit", clip(a.word, 24), .Hug, 13.5, ui.FACE_SEMIBOLD, p.text)
+        }
+        if !a.after.is_empty() { fitted(mut v, "after", a.after, .Fill, 13.5, ui.FACE_REGULAR, p.text) }
+    }
+}
+
+priv fn draw_result(s: State, p: Palette, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let chosen = s.pick == i
+    let item = s.items[i]
+    let st = v.style(ui.Style {
+        bg: .Some(if chosen { p.active } else { ui.Color.clear() }), hover_bg: .Some(p.select)
+        radius: 9.0, pad: ui.Insets.xy(12.0, 0.0), clip_children: true
+    })
+    v.row_ix(i, ui.Box { h: .Fixed { pt: s.discovery_row() }, align: .Center, gap: 10.0, style: st }) { mut v =>
+        if item.to is .SearchIn { v.on_click(.Discover(.ShowOnly(item.path.clone()))) }
+        else { v.on_click(.PickRow(i)) }
+        if item.to is .Line { line, .. } {
+            v.col("body", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                draw_match(item, p, mut v)
+                v.row("at", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center, gap: 6.0 }) { mut v =>
+                    label(mut v, "line", if item.excerpt.word.is_empty() { "Title" } else { "L${line + 1}" }, 11.5, ui.FACE_MEDIUM, if chosen { p.link } else { p.muted })
+                    fitted(mut v, "path", path_tail(item.path, ((w - 100.0) / 6.5).to_u64()), .Fill, 12.0, ui.FACE_REGULAR, p.muted)
+                }
+            }
+        } else {
+            let folder = item.to is .SearchIn
+            v.system_symbol("icon", if folder { "folder" } else if item.to is .Saved(_) { "bookmark" } else { "doc.text" }, 18.0, 14.0, 2, .Color { color: if chosen { p.link } else { p.muted } })
+            v.col("body", ui.Box { w: .Fill }) { mut v =>
+                fitted(mut v, "title", item.label, .Fill, 14.0, ui.FACE_MEDIUM, p.text)
+                if !(item.to is .Info) {
+                    let room = w - (if folder { 152.0 } else { 70.0 })
+                    let path = if item.detail.is_empty() { "Vault root" } else { path_tail(item.detail, (room / 6.5).to_u64()) }
+                    fitted(mut v, "path", path, .Fill, 12.0, ui.FACE_REGULAR, p.muted)
+                }
+            }
+            if folder { label(mut v, "only", "Show only", 12.0, ui.FACE_MEDIUM, if chosen { p.link } else { p.muted }) }
+        }
+    }
+    if item.to is .SearchIn { v.describe_label("Show only ${item.path} in the sidebar") }
+    else { v.describe_label("${item.label}  ${if item.path.is_empty() { item.detail } else { item.path }}") }
+}
+
+priv fn draw_excerpt(s: State, p: Palette, h: f32, mut v: ui.View<Msg>) {
+    let item = s.items[s.pick]
+    let section = s.discovery.preview.heading
+    let st = v.style(ui.Style { pad: ui.Insets.xy(21.0, 18.0), clip_children: true })
+    v.col("preview", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: st }) { mut v =>
+        if item.to is .SearchIn {
+            let heading = if s.catalog.files.get_view(item.path) is .Some(ids) { "Folder  ·  ${count(ids.len(), "note")} here" } else { "Folder" }
+            label(mut v, "where", heading, 12.0, ui.FACE_MEDIUM, p.link)
+            fitted(mut v, "heading", item.label, .Fill, 17.0, ui.FACE_SEMIBOLD, p.text)
+            fitted(mut v, "path", item.path, .Fill, 12.0, ui.FACE_REGULAR, p.muted)
+            v.spacer("air", .Fill, .Fixed { pt: 4.0 })
+            let most = std.num.max(1.0, (h - 144.0) / 26.0).to_u64()
+            let rows = s.discovery.rows
+            for k in 0..std.num.min(rows.len(), most) {
+                let row = rows[k]
+                v.row_ix(k, ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 7.0 }) { mut v =>
+                    v.system_symbol("icon", if row.heading { "folder" } else { "doc.text" }, 16.0, 13.0, 1, .Color { color: p.muted })
+                    fitted(mut v, "name", row.text, .Fill, 13.0, ui.FACE_REGULAR, p.text)
+                }
+            }
+            v.space()
+            let style = v.style(ui.Style { bg: .Some(p.active), hover_bg: .Some(p.select), radius: 7.0,
+                pad: ui.Insets.xy(11.0, 6.0), color: .Some(p.link), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+            v.button_styled("only", "Show only this folder  ↩", style, .Discover(.ShowOnly(item.path.clone())))
+            return
+        }
+        let at = if item.to is .Line { line, .. } && !item.excerpt.word.is_empty() { "Line ${line + 1}" } else { "Preview" }
+        label(mut v, "where", at, 12.0, ui.FACE_MEDIUM, p.link)
+        let title = if !section.is_empty() { section.clone() } else if s.vault.find(item.path) is .Some(id) { s.vault.notes[id.to_u64()].title.clone() } else { item.label.clone() }
+        fitted(mut v, "heading", title, .Fill, 17.0, ui.FACE_SEMIBOLD, p.text)
+        fitted(mut v, "path", item.path, .Fill, 12.0, ui.FACE_REGULAR, p.muted)
+        v.spacer("air", .Fill, .Fixed { pt: 2.0 })
+        let rows = s.discovery.rows
+        let most = std.num.max(1.0, (h - 122.0) / 26.0).to_u64()
+        let active = s.discovery.first_active
+        let before = std.num.min(3, most / 3)
+        let start = if active is .Some(k) && k > before { k - before } else { 0 }
+        if !item.excerpt.word.is_empty() && active is .None { return draw_match(item, p, mut v) }
+        if rows.is_empty() { return label(mut v, "empty", "No text to preview", 13.0, ui.FACE_REGULAR, p.muted) }
+        let first = if start == 0 && rows[0].text == title && !rows[0].active { 1 } else { start }
+        for k in first..std.num.min(rows.len(), first + most) {
+            let row = rows[k]
+            let ink = v.style(ui.Style { bg: if row.active { .Some(p.mark_bg) } else { .None }, radius: 4.0 })
+            v.row_ix(k, ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, style: ink }) { mut v =>
+                fitted(mut v, "line", row.text, .Fill, 14.0, if row.heading { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, p.text)
+            }
+        }
+    }
+}
+
+priv fn draw_no_hits(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let empty = s.query.trim().is_empty()
+    let start = empty && s.panel is .Search
+    let need = s.panel is .Search && !empty && s.query.trim().len() < 2
+    let scoped = !s.active_scope().folder.is_empty() || !s.search_area().excluded.is_empty()
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+        v.system_symbol("icon", if start { "text.magnifyingglass" } else { "magnifyingglass" }, 32.0, 25.0, 2, .Color { color: p.link })
+        label(mut v, "head", if start { "Search inside your notes" } else if need { "Type at least two characters" } else { "No matches" }, 17.0, ui.FACE_SEMIBOLD, p.text)
+        if start { label(mut v, "hint", "Save a search with ⌘S to find it here again.", 13.0, ui.FACE_REGULAR, p.muted) }
+        else if !need && scoped { chip(p, "all", "Search all folders", true, if s.discovery.excluded.is_empty() { .All } else { .Include }, mut v) }
+        else if !need { chip(p, "switch", if s.panel is .Files { "Search within notes" } else { "Search by name" }, true, .Switch, mut v) }
+    }
+}
+
+priv fn draw_search_footer(s: State, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.side), pad: ui.Insets.xy(18.0, 0.0) })
+    v.row("footer", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 10.0, style: st }) { mut v =>
+        let saved = s.panel is .Search && s.query.trim().is_empty()
+        let n = s.items.len()
+        let count = if n == 0 { "" } else { "   ${s.pick + 1} of $n${if s.discovery.more { "+" } else { "" }}" }
+        let name = if saved && n > 0 { "Saved searches" } else if s.panel is .Search { "Text search" } else { "Quick open" }
+        label(mut v, "count", "$name$count", 12.0, ui.FACE_MEDIUM, p.muted)
+        if s.discovery.more { chip(p, "more", "Show more", true, .More, mut v) }
+        if w > 770.0 || (w > 470.0 && !s.discovery.more) {
+            let style = v.style(ui.Style {
+                bg: .Some(p.active), hover_bg: .Some(p.select), radius: 7.0
+                pad: ui.Insets.xy(9.0, 5.0), color: .Some(p.link), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+            })
+            v.button_styled("drafts", "Worktrees", style, .Draft(.Search(s.query.clone())))
+        }
+        v.space()
+        if s.panel is .Search && w > 900.0 && n > 0 && !saved { label(mut v, "back", "⌘[ back to results", 12.0, ui.FACE_REGULAR, p.muted) }
+        if w > 670.0 && !s.local_scope().is_empty() { label(mut v, "scope", "⇥ scope", 12.0, ui.FACE_REGULAR, p.muted) }
+        if s.pick < n && s.items[s.pick].to is .SearchIn {
+            if w >= DISCOVERY_SIDE { label(mut v, "navigate", "↑↓ preview", 12.0, ui.FACE_REGULAR, p.muted) }
+            else { label(mut v, "focus", "↩ show only", 12.0, ui.FACE_MEDIUM, p.link) }
+        } else if n > 0 && !saved {
+            if w > 670.0 { label(mut v, "navigate", "↑↓ preview     ↩ open", 12.0, ui.FACE_REGULAR, p.muted) }
+            if w > 475.0 || !s.discovery.more { label(mut v, "beside", "⌘↩ beside", 12.0, ui.FACE_REGULAR, p.muted) }
+        }
+        label(mut v, "close", "esc close", 12.0, ui.FACE_REGULAR, p.muted)
+    }
+}
+
+fn draw_discovery(s: State, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    let scope = s.active_scope()
+    let local = s.local_scope()
+    if s.pick < s.items.len() && s.items[s.pick].to is .SearchIn {
+        let shortcut = parse_keys(Cmd.OnlyFolder.keys())
+        v.on_key(shortcut.key(), shortcut.mods, .Discover(.ShowOnly(s.items[s.pick].path.clone())))
+    }
+    v.on_key(.Enter, ui.Mods { cmd: true }, .Discover(.Beside))
+    v.on_key(.Tab, ui.Mods { shift: true }, .Discover(.Choose))
+    v.on_key(.Down, ui.Mods { cmd: true }, .Discover(.More))
+    if !local.is_empty() || !s.discovery.excluded.is_empty() {
+        let next: DiscoveryMsg = if !scope.folder.is_empty() { .All } else if scope.omit && !s.discovery.excluded.is_empty() { .Include }
+            else if !local.is_empty() { .Folder(local.clone()) } else { .All }
+        v.on_key(.Tab, ui.Mods {}, .Discover(move next))
+    }
+    if s.panel is .Search {
+        v.on_key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Discover(.Save))
+        v.on_key(.Char { ch: '[' }, ui.Mods { cmd: true }, .Run(.GoBack))
+        v.on_key(.Char { ch: ']' }, ui.Mods { cmd: true }, .Run(.GoForward))
+    }
+    let separator = v.style(ui.Style { bg: .Some(p.line) })
+    v.rect("hairline", ui.Box { h: .Fixed { pt: 1.0 }, style: separator })
+    draw_areas(s, p, w, mut v)
+    let room = std.num.max(1.0, (s.win_h - s.discovery_top() - 179.0) / s.discovery_row()).to_u64()
+    let want = if s.panel is .Files { 7 } else if s.items.is_empty() { 5 } else { std.num.max(8, s.items.len()) }
+    let most = std.num.min(want, room)
+    let h = most.to_f32() * s.discovery_row() + 16.0
+    let side = w >= DISCOVERY_SIDE && h > 180.0 && s.pick < s.items.len() && !s.items[s.pick].path.is_empty()
+    v.row("content", ui.Box { h: .Fixed { pt: h } }) { mut v =>
+        if s.items.is_empty() { return draw_no_hits(s, p, mut v) }
+        let width = if side { discovery_left(w) } else { w }
+        let st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 8.0) })
+        v.col("rows", ui.Box { w: .Fixed { pt: width }, h: .Fill, style: st }) { mut v =>
+            let center = most / 2
+            let first = if s.pick <= center || s.items.len() <= most { 0 } else { std.num.min(s.items.len() - most, s.pick - center) }
+            for i in first..std.num.min(first + most, s.items.len()) { draw_result(s, p, i, width, mut v) }
+        }
+        if side {
+            v.rect("divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: separator })
+            draw_excerpt(s, p, h, mut v)
+        }
+    }
+    draw_search_footer(s, p, w, mut v)
+}

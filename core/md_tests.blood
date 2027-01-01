@@ -1,0 +1,591 @@
+namespace core.md
+
+/// `Block.Heading { 0: 2 }`, which is what `Show` prints, as `Heading(2)`.
+priv fn name(block: Block) -> str {
+    "$block".replace("Block.", "").replace(" { 0: ", "(").replace(" }", ")")
+}
+
+/// A line as `block indent content`, e.g. `Heading(2) 0 3`.
+priv fn scan(line: str) -> str {
+    let carry: Carry = .Body
+    let l = scan_line(line, mut carry)
+    "${name(l.block)} ${l.indent} ${l.content}"
+}
+
+/// Scans a document and lists its blocks.
+priv fn blocks(lines: Vec<str>) -> str {
+    let carry: Carry = .Start
+    let names: Vec<str> = []
+    for line in lines {
+        let l = scan_line(line, mut carry)
+        names.push(name(l.block))
+    }
+    std.text.join(names, " ")
+}
+
+/// Spans as text: `{**}` is Syntax, anything else is its kind, styles and text, then its target:
+/// `Text+b(bold)`, `Wiki(alias>Note)`.
+priv fn render(line: str) -> str { render_from(line, 0) }
+
+priv fn render_from(line: str, content: u32) -> str {
+    let out: Vec<Span> = []
+    spans(line, content, mut out)
+    check_spans(line, content, out)
+    let r = ""
+    for s in out {
+        if !r.is_empty() { r.push(" ") }
+        let text = line[s.start.to_u64()..s.end.to_u64()]
+        if s.kind is .Syntax {
+            r.push("{$text}")
+            continue
+        }
+        r.push("${s.kind}".replace("Kind.", ""))
+        if s.bold || s.italic || s.strike || s.mark { r.push("+") }
+        if s.bold { r.push("b") }
+        if s.italic { r.push("i") }
+        if s.strike { r.push("s") }
+        if s.mark { r.push("m") }
+        r.push("($text")
+        if s.target_end > 0 {
+            r.push(">")
+            r.push(line[s.target_start.to_u64()..s.target_end.to_u64()])
+        }
+        r.push(")")
+    }
+    r
+}
+
+/// Spans are in order, not empty, without gaps, and on character boundaries.
+priv fn check_spans(line: str, content: u32, out: Vec<Span>) {
+    let at = content
+    for s in out {
+        assert s.start == at
+        assert s.end > s.start
+        assert line.is_char_boundary(s.end.to_u64())
+        assert s.target_start <= s.target_end && s.target_end.to_u64() <= line.len()
+        assert line.is_char_boundary(s.target_start.to_u64()) && line.is_char_boundary(s.target_end.to_u64())
+        if s.kind is .Syntax | .Text { assert s.target_end == 0 }
+        if s.kind is .Wiki | .Link | .Url | .Image { assert s.target_end > s.target_start }
+        at = s.end
+    }
+    assert at.to_u64() == line.len()
+}
+
+test "blank and paragraph" {
+    assert scan("") == "Blank 0 0"
+    assert scan("  \t") == "Blank 4 3"
+    assert scan("hello") == "Para 0 0"
+    assert scan("  olá") == "Para 2 2"
+    assert scan("\tx") == "Para 4 1"
+    assert scan("  \tx") == "Para 4 3"
+}
+
+test "headings" {
+    assert scan("# a") == "Heading(1) 0 2"
+    assert scan("###### a") == "Heading(6) 0 7"
+    assert scan("##   a") == "Heading(2) 0 5"
+    assert scan("## ") == "Heading(2) 0 3"
+    assert scan("####### a") == "Para 0 0"
+    assert scan("#tag") == "Para 0 0"
+    assert scan("#") == "Para 0 0"
+    assert scan("    # a") == "Para 4 4"
+}
+
+test "quotes and callouts" {
+    assert scan("> a") == "Quote(1) 0 2"
+    assert scan(">a") == "Quote(1) 0 1"
+    assert scan(">") == "Quote(1) 0 1"
+    assert scan(">> a") == "Quote(2) 0 3"
+    assert scan("> > > a") == "Quote(3) 0 6"
+    assert scan(">   a") == "Quote(1) 0 2"
+    assert scan("> [!note] Title") == "Quote(1) 0 2"
+    assert scan(std.text.repeat(">", 300)) == "Quote(255) 0 300"
+}
+
+/// The callouts each line of a document is in, outermost first; `*` where one starts, `-` for none.
+priv fn callouts(text: str) -> str {
+    let carry: Carry = .Start
+    let out: Vec<str> = []
+    for line in std.text.split(text, "\n") {
+        let l = scan_line(line, mut carry)
+        let one = ""
+        for c in l.callouts { if c is .Some(x) { one.push("$x".replace("Callout.", "")) } else { one.push("-") } }
+        while one.ends_with("-") { one = one[..one.len() - 1].clone() }
+        if one.is_empty() { one = "-" }
+        out.push(if l.opens { "$one*" } else { move one })
+    }
+    std.text.join(out, " ")
+}
+
+test "a callout lasts as long as its quote" {
+    assert callouts("> [!tip] T\n> a\n>\n>b\n\n> c") == "Tip* Tip Tip Tip - -"
+    assert callouts("> [!tip]\ntext\n> a") == "Tip* - -"
+    // Only the first line of a quote starts one.
+    assert callouts("> a\n> [!tip] T\n> b") == "- - -"
+    assert callouts("> [!tip] T\n> [!info] a") == "Tip* Tip"
+    assert callouts("> [!tip] T\n\n> [!info] a") == "Tip* - Info*"
+    assert callouts("---\n> [!tip]\n---\n```\n> [!tip]\n```\n> [!tip]") == "- - - - - - Tip*"
+    assert callouts("[!tip] a") == "-"
+}
+
+test "callouts nest, four deep" {
+    assert callouts("> [!tip]\n> > [!info] I\n> > a\n> b\n> > c\n> d\n> > [!quote]") == "Tip* TipInfo* TipInfo Tip Tip Tip TipQuote*"
+    assert callouts("> a\n> > [!info] I\n> b") == "- -Info* -"
+    assert callouts(">>>> [!info]\n>>>>> [!info]") == "---Info* ---Info"
+    assert callouts("${std.text.repeat(">", 300)} [!info]") == "-"
+}
+
+/// `look name fold title` of a line's callout.
+priv fn head(line: str) -> str {
+    let .Some(h) = callout_head(line, 0) else { return "none" }
+    let fold = if h.fold is .Some(f) { if f { "-" } else { "+" } } else { "" }
+    let look = "${h.look}".replace("Callout.", "")
+    "$look ${line[h.name_start.to_u64()..h.name_end.to_u64()]}$fold|${line[h.title.to_u64()..]}"
+}
+
+test "the first line of a callout" {
+    assert head("[!warning] Title") == "Warning warning|Title"
+    assert head("[!WARNING]") == "Warning WARNING|" && head("[!tip]  ") == "Tip tip|"
+    assert head("[!info]- Closed") == "Info info-|Closed" && head("[!info]+") == "Info info+|"
+    assert head("  [! danger | wide ] a") == "Danger danger|a"
+    assert head("[!success]\tção") == "Success success|ção"
+    // Obsidian's other names for these, and types nobody knows.
+    assert head("[!hint] a") == "Tip hint|a" && head("[!faq]") == "Question faq|" && head("[!cite]") == "Quote cite|"
+    assert head("[!ação] é") == "Note ação|é" && head("[!note]") == "Note note|"
+    for no in ["", "[", "[!", "[!]", "[! ]", "[!|a]", "[!note", "[note] a", "[!note]a", "[!note](x)", "[!note]--", "[![a](b)]", "![!note]"] {
+        assert head(no) == "none"
+    }
+}
+
+test "lists" {
+    assert scan("- a") == "Bullet 0 2"
+    assert scan("* a") == "Bullet 0 2"
+    assert scan("+ a") == "Bullet 0 2"
+    assert scan("    -  a") == "Bullet 4 7"
+    assert scan("\t- a") == "Bullet 4 3"
+    assert scan("- ") == "Bullet 0 2"
+    assert scan("-a") == "Para 0 0"
+    assert scan("-") == "Para 0 0"
+    assert scan("1. a") == "Ordered 0 3"
+    assert scan("12) a") == "Ordered 0 4"
+    assert scan("1.a") == "Para 0 0"
+    assert scan("1234567890. a") == "Para 0 0"
+    assert scan("2026 was") == "Para 0 0"
+}
+
+test "tasks" {
+    assert scan("- [ ] a") == "Task(32) 0 6"
+    assert scan("- [x] a") == "Task(120) 0 6"
+    assert scan("* [X] a") == "Task(88) 0 6"
+    assert scan("  - [ ] ") == "Task(32) 2 8"
+    assert scan("- [ ]") == "Task(32) 0 5"
+    assert scan("- [x](url)") == "Bullet 0 2"
+    assert scan("- [y] a") == "Task(121) 0 6"
+    assert scan("- [é]") == "Task(233) 0 6"
+    assert scan("- [\u{1F525}] a") == "Task(128293) 0 9"
+    assert scan("- [ab] c") == "Bullet 0 2"
+    assert scan("- [é") == "Bullet 0 2"
+    assert scan("- []") == "Bullet 0 2"
+}
+
+test "rules and tables" {
+    assert scan("---") == "Rule 0 3"
+    assert scan("***") == "Rule 0 3"
+    assert scan("___  ") == "Rule 0 5"
+    assert scan("- - -") == "Rule 0 5"
+    assert scan("--") == "Para 0 0"
+    assert scan("--- a") == "Para 0 0"
+    assert scan("--*") == "Para 0 0"
+    assert scan("| a | b |") == "Table 0 0"
+    assert scan("  |---|") == "Table 2 2"
+    assert scan("a | b") == "Para 0 0"
+}
+
+test "front matter only on the first line" {
+    assert blocks(["---", "a: 1", "", "# x", "---", "# x", "---"]) == "Front Front Front Front Front Heading(1) Rule"
+    assert blocks(["", "---", "a"]) == "Blank Rule Para"
+    assert blocks(["--- ", "---", "a"]) == "Front Front Para"
+    assert blocks([" ---", "a"]) == "Rule Para"
+    assert blocks(["----", "a"]) == "Rule Para"
+    assert blocks(["# x", "a"]) == "Heading(1) Para"
+}
+
+test "fences close with the same character and length" {
+    assert blocks(["```blood", "# x", "", "```", "# x"]) == "Fence Code Code Fence Heading(1)"
+    assert blocks(["````", "```", "~~~~", "`````", "a"]) == "Fence Code Code Fence Para"
+    assert blocks(["~~~", "```", "~~~ x", "~~~  ", "a"]) == "Fence Code Code Fence Para"
+    assert blocks(["```", "---", "- a"]) == "Fence Code Code"
+    assert blocks(["```a```", "a"]) == "Para Para"
+    assert blocks(["``", "a"]) == "Para Para"
+    assert blocks(["- a", "  ```", "  x", "  ```", "a"]) == "Bullet Fence Code Fence Para"
+    assert scan("``` blood") == "Fence 0 4"
+    let carry: Carry = .Fence { ch: '`', len: 3 }
+    assert scan_line("    x", mut carry) == (Line { block: .Code, indent: 4, content: 0 })
+    assert carry == (Carry.Fence { ch: '`', len: 3 })
+    assert scan_line("```", mut carry) == (Line { block: .Fence, indent: 0, content: 3 })
+    assert carry is .Body
+    // A block may start right below another.
+    assert scan_line("```", mut carry).starts && carry is .Fence { .. }
+}
+
+test "plain text" {
+    assert render("") == ""
+    assert render("hello, olá 🎉") == "Text(hello, olá 🎉)"
+    assert render_from("## a *b*", 3) == "Text(a ) {*} Text+i(b) {*}"
+    assert render_from("- ", 2) == ""
+}
+
+test "content past the end or inside a character is clamped" {
+    let out: Vec<Span> = []
+    spans("abc", 9, mut out)
+    assert out.is_empty()
+    spans("éa", 1, mut out)
+    assert out.len() == 1 && out[0].start == 0
+}
+
+test "emphasis" {
+    assert render("a **b** c") == "Text(a ) {**} Text+b(b) {**} Text( c)"
+    assert render("*a* _b_") == "{*} Text+i(a) {*} Text( ) {_} Text+i(b) {_}"
+    assert render("__a__") == "{__} Text+b(a) {__}"
+    assert render("***a***") == "{***} Text+bi(a) {***}"
+    assert render("**a *b* c**") == "{**} Text+b(a ) {*} Text+bi(b) {*} Text+b( c) {**}"
+    assert render("***a** b*") == "{***} Text+bi(a) {**} Text+i( b) {*}"
+    assert render("***a* b**") == "{***} Text+bi(a) {*} Text+b( b) {**}"
+    assert render("*a **b***") == "{*} Text+i(a ) {**} Text+bi(b) {***}"
+    assert render("**é🎉**ã") == "{**} Text+b(é🎉) {**} Text(ã)"
+    assert render("a*b*c") == "Text(a) {*} Text+i(b) {*} Text(c)"
+    assert render("*foo**bar*") == "{*} Text+i(foo**bar) {*}"
+}
+
+test "underscores inside words are text" {
+    assert render("snake_case_name") == "Text(snake_case_name)"
+    assert render("a__b__c") == "Text(a__b__c)"
+    assert render("é_a_é") == "Text(é_a_é)"
+    assert render("_a_b_") == "{_} Text+i(a_b) {_}"
+    assert render("(_a_)") == "Text(() {_} Text+i(a) {_} Text())"
+}
+
+test "strike and highlight" {
+    assert render("~~a~~ ==b==") == "{~~} Text+s(a) {~~} Text( ) {==} Text+m(b) {==}"
+    assert render("**~~==a==~~**") == "{**} {~~} {==} Text+bsm(a) {==} {~~} {**}"
+    assert render("~a~ =b= ===c=== ~~~d~~~") == "Text(~a~ =b= ===c=== ~~~d~~~)"
+    assert render("a == b and c == d") == "Text(a == b and c == d)"
+}
+
+test "unclosed and crossing markers are text" {
+    assert render("**a") == "Text(**a)"
+    assert render("a**") == "Text(a**)"
+    assert render("** a **") == "Text(** a **)"
+    assert render("**a*") == "Text(*) {*} Text+i(a) {*}"
+    assert render("*a**") == "{*} Text+i(a) {*} Text(*)"
+    assert render("~~a ==b") == "Text(~~a ==b)"
+    assert render("**a ~~b** c~~") == "{**} Text+b(a ~~b) {**} Text( c~~)"
+    assert render("`a") == "Text(`a)"
+    assert render("``a`") == "Text(``a`)"
+    assert render("[[a") == "Text([[a)"
+    assert render("[[a]") == "Text([[a])"
+    assert render("[a](b") == "Text([a](b)"
+    assert render("[a]") == "Text([a])"
+    assert render("a] ![b") == "Text(a] ![b)"
+    assert render(r"$a") == r"Text($a)"
+    assert render("****") == "Text(****)"
+}
+
+test "inline code" {
+    assert render("a `b **c** [[d]]` e") == "Text(a ) {`} Code(b **c** [[d]]) {`} Text( e)"
+    assert render("``a ` b``") == "{``} Code(a ` b) {``}"
+    assert render("**`a`**") == "{**} {`} Code+b(a) {`} {**}"
+    assert render("*a `b* c`") == "Text(*a ) {`} Code(b* c) {`}"
+    assert render(r"`a\` b") == r"{`} Code(a\) {`} Text( b)"
+    assert render("`a ``b`` c") == "Text(`a ) {``} Code(b) {``} Text( c)"
+    let long = std.text.repeat("`", 33)
+    assert render("${long}a$long") == "Text(${long}a$long)"
+}
+
+test "wikilinks" {
+    assert render("a [[Note]] b") == "Text(a ) {[[} Wiki(Note>Note) {]]} Text( b)"
+    assert render("[[Note|alias]]") == "{[[Note|} Wiki(alias>Note) {]]}"
+    assert render("[[Note#Heading]]") == "{[[} Wiki(Note#Heading>Note#Heading) {]]}"
+    assert render("[[Note#H|é]]") == "{[[Note#H|} Wiki(é>Note#H) {]]}"
+    assert render("[[#H]]") == "{[[} Wiki(#H>#H) {]]}"
+    assert render("[[Note|]]") == "{[[} Wiki(Note>Note) {|]]}"
+    assert render(r"| [[Note\|alias]] |") == r"Text(| ) {[[Note\|} Wiki(alias>Note) {]]} Text( |)"
+    assert render("**[[a_b_c]]**") == "{**} {[[} Wiki+b(a_b_c>a_b_c) {]]} {**}"
+    assert render("[[a]][[b]]") == "{[[} Wiki(a>a) {]]} {[[} Wiki(b>b) {]]}"
+    assert render("[[a [[b]]") == "Text([[a ) {[[} Wiki(b>b) {]]}"
+    assert render("[[[a]]]") == "Text([) {[[} Wiki(a>a) {]]} Text(])"
+    assert render("[[]] [[ ]] [[|a]]") == "Text([[]] [[ ]] [[|a]])"
+}
+
+test "images and embeds" {
+    assert render("![[a b.png]]") == "{![[} Image(a b.png>a b.png) {]]}"
+    assert render("![[a.png|300]]") == "{![[} Image(a.png>a.png) {|300]]}"
+    assert render("![[a.png|300x20]]") == "{![[} Image(a.png>a.png) {|300x20]]}"
+    assert render("![[a.png|Me]]") == "{![[a.png|} Image(Me>a.png) {]]}"
+    assert render("![alt](u.png)") == "{![} Image(alt>u.png) {](u.png)}"
+    assert render("![](u.png)") == "{![](} Image(u.png>u.png) {)}"
+    assert render("![*a* b](u)") == "{![} {*} Image+i(a>u) {*} Image( b>u) {](u)}"
+    assert render("[![a](b) c](d)") == "{[} {![} Image(a>b) {](b)} Link( c>d) {](d)}"
+    assert render("![a [b](c) d](e)") == "{![} Image(a >e) {[} Image(b>e) {](c)} Image( d>e) {](e)}"
+    assert render("wow! [a](b)") == "Text(wow! ) {[} Link(a>b) {](b)}"
+}
+
+test "links" {
+    assert render("a [b c](http://x.y/z) d") == "Text(a ) {[} Link(b c>http://x.y/z) {](http://x.y/z)} Text( d)"
+    assert render("[a](b(c)d)") == "{[} Link(a>b(c)d) {](b(c)d)}"
+    assert render("[a](<b c>)") == "{[} Link(a>b c) {](<b c>)}"
+    assert render("[a](b \"t\")") == "{[} Link(a>b) {](b \"t\")}"
+    assert render("[a](b 't' )") == "{[} Link(a>b) {](b 't' )}"
+    assert render("[a](b c)") == "Text([a](b c))"
+    assert render("[a]() [a]") == "Text([a]() [a])"
+    assert render("[](u)") == "{[](} Link(u>u) {)}"
+    assert render("[a [b] c](d)") == "{[} Link(a [b] c>d) {](d)}"
+    assert render("[a [b](c) d](e)") == "Text([a ) {[} Link(b>c) {](c)} Text( d](e))"
+    assert render("[`a`](b)") == "{[} {`} Code(a>b) {`} {](b)}"
+    assert render("[http://x.y](http://z.w)") == "{[} Link(http://x.y>http://z.w) {](http://z.w)}"
+}
+
+test "formatting in links and links in formatting" {
+    assert render("**[a](b)**") == "{**} {[} Link+b(a>b) {](b)} {**}"
+    assert render("[**a** b](c)") == "{[} {**} Link+b(a>c) {**} Link( b>c) {](c)}"
+    assert render("*a [b* c](d)") == "Text(*a ) {[} Link(b* c>d) {](d)}"
+    assert render("*a [b *c](d) e*") == "{*} Text+i(a ) {[} Link+i(b *c>d) {](d)} Text+i( e) {*}"
+    assert render("==a [~~b~~](c)==") == "{==} Text+m(a ) {[} {~~} Link+sm(b>c) {~~} {](c)} {==}"
+}
+
+test "bare urls" {
+    assert render("see https://a.b/c_d_e?f=1, ok") == "Text(see ) Url(https://a.b/c_d_e?f=1>https://a.b/c_d_e?f=1) Text(, ok)"
+    assert render("(http://a.b)") == "Text(() Url(http://a.b>http://a.b) Text())"
+    assert render("http://a.b/c_(d)") == "Url(http://a.b/c_(d)>http://a.b/c_(d))"
+    assert render("**https://a.b**") == "{**} Url+b(https://a.b>https://a.b) {**}"
+    assert render("==https://a.b==") == "{==} Url+m(https://a.b>https://a.b) {==}"
+    assert render("https://a.b?c==") == "Url(https://a.b?c==>https://a.b?c==)"
+    assert render("xhttp://a http:// ftp://a a: b") == "Text(xhttp://a http:// ftp://a a: b)"
+    assert render("é http://é.b/🎉 é") == "Text(é ) Url(http://é.b/🎉>http://é.b/🎉) Text( é)"
+}
+
+test "tags" {
+    assert render("#a b #c-d_e/f1.") == "Tag(#a) Text( b ) Tag(#c-d_e/f1) Text(.)"
+    assert render("#ação #🎉 #2026 #y2026") == "Tag(#ação) Text( ) Tag(#🎉) Text( #2026 ) Tag(#y2026)"
+    assert render("a#b ##c (#d) # e #") == "Text(a#b ##c (#d) # e #)"
+    assert render("#a—b") == "Tag(#a) Text(—b)"
+    assert render("**a #b**") == "{**} Text+b(a ) Tag+b(#b) {**}"
+    assert render_from("- #a", 2) == "Tag(#a)"
+}
+
+test "math" {
+    assert render(r"a $x_1 * y_2$ b") == r"Text(a ) {$} Math(x_1 * y_2) {$} Text( b)"
+    assert render(r"$$ x $$") == r"{$$} Math( x ) {$$}"
+    assert render(r"costs $5 and $10") == r"Text(costs $5 and $10)"
+    assert render(r"$5-$10") == r"Text($5-$10)"
+    assert render(r"$a\$b$") == r"{$} Math(a\$b) {$}"
+    assert render(r"$$ $$$ $ x$") == r"Text($$ $$$ $ x$)"
+}
+
+test "backslash escapes" {
+    assert render(r"\*a\*") == r"{\} Text(*a) {\} Text(*)"
+    assert render(r"\[[a]] \#b \$c$") == r"{\} Text([[a]] ) {\} Text(#b ) {\} Text($c$)"
+    assert render(r"\\*a*") == r"{\} Text(\) {*} Text+i(a) {*}"
+    assert render(r"\a \é \") == r"Text(\a \é \)"
+    assert render(r"[a\](b)") == r"Text([a) {\} Text(](b))"
+}
+
+/// A line of Markdown punctuation and multibyte text, different for every state of `seed`.
+priv fn random_line(mut seed: u64) -> str {
+    let parts: Vec<str> = [
+        "*", "**", "***", "_", "__", "~~", "==", "`", "``", "[", "[[", "]", "]]", "](", "(", ")", "![", "![[", "|",
+        r"$", r"$$", "\\", "#", "#a", "http://", "https://a.b", "<", ">", "\"", " ", " ", "a", "b1", "é", "ã", "🎉",
+        "—", "\u{a0}", "漢", "\t", "- ", "~~~", "300", "](u)",
+    ]
+    let line = ""
+    let count = next(mut seed) % 24
+    for _ in 0..count { line.push(parts[next(mut seed) % parts.len()]) }
+    line
+}
+
+priv fn next(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    seed >> 33
+}
+
+test "random lines keep the span invariants" (seed: u64) {
+    let state = seed.wrapping_mul(1000003) + 1
+    let out: Vec<Span> = []
+    let fresh: Vec<Span> = []
+    for _ in 0..4000 {
+        let line = random_line(mut state)
+        let carry: Carry = .Start
+        let l = scan_line(line, mut carry)
+        assert l.content.to_u64() <= line.len()
+        assert line.is_char_boundary(l.content.to_u64())
+        if callout_head(line, l.content) is .Some(h) {
+            assert h.name_start < h.name_end && h.name_end < h.title && h.title.to_u64() <= line.len()
+            for at in [h.name_start, h.name_end, h.title] { assert line.is_char_boundary(at.to_u64()) }
+        }
+        spans(line, l.content, mut out)
+        check_spans(line, l.content, out)
+        // What `out` held before does not matter.
+        fresh = []
+        spans(line, l.content, mut fresh)
+        assert out == fresh
+    }
+}
+
+/// Lines that make a careless parser quadratic, `n` bytes or a little more.
+priv fn hostile(n: u64) -> Vec<str> {
+    let units: Vec<str> = [
+        "*", "_", "`", "[", "]", r"$", "\\", "#", "[[", "![[", "*a ", "a* ", "**a ", "_a ", "*a_ ", "a**b", "~~a ",
+        "==a", r"$a ", r"$$a ", r"$a", "[[a ", "[a](", "[a](b", "[a](<", "[a](b \"", "[a](b '", "![a](b)", "![", "[a",
+        "a](b)", "`a``", "http://", "http://a)", "#1", "*a[b](c)", "*a **b _c ", "((", "[a](b)", "a]]", r"$$$", "\\`",
+        "[a]()", "[a](\\(", "http://a==",
+    ]
+    let lines = [std.text.repeat(u, n / u.len() + 1) for u in units]
+    lines.push("${std.text.repeat("![", n / 7)}a${std.text.repeat("](b)", n / 7)}")
+    lines.push("${std.text.repeat("*", n / 2)}a${std.text.repeat("*", n / 2)}")
+    lines.push("${std.text.repeat("*a ", n / 6)}${std.text.repeat("b* ", n / 6)}")
+    lines.push("${std.text.repeat("[a](", n / 5)}${std.text.repeat(")", n / 5)}")
+    lines.push("${std.text.repeat("[", n / 5)}a${std.text.repeat("](b)", n / 5)}")
+    let ticks = ""
+    let len: u64 = 1
+    while ticks.len() < n {
+        ticks.push(std.text.repeat("`", len))
+        ticks.push(" ")
+        len += 1
+    }
+    lines.push(move ticks)
+    lines
+}
+
+/// Nanoseconds for one run.
+priv fn cost(line: str, mut out: Vec<Span>) -> u64 {
+    let from = std.perf.now_ns()
+    let carry: Carry = .Start
+    let l = scan_line(line, mut carry)
+    spans(line, l.content, mut out)
+    std.perf.now_ns() - from
+}
+
+test "hostile lines take linear time" {
+    let out: Vec<Span> = []
+    let small = hostile(12500)
+    let large = hostile(100000)
+    for i in 0..large.len() {
+        spans(large[i], 0, mut out)
+        check_spans(large[i], 0, out)
+        // 8 times the text: 8 times the work if linear, 64 if quadratic. The floor absorbs noise. A busy
+        // machine only ever adds time, so the best runs of both sizes count, taken in turns so that both
+        // have the same luck. One that is quadratic is over the limit in every round.
+        let best = cost(small[i], mut out)
+        let took = cost(large[i], mut out)
+        let rounds: u64 = 1
+        while rounds < 3 || (took > best * 24 + 5_000_000 && rounds < 40) {
+            best = std.num.min(best, cost(small[i], mut out))
+            took = std.num.min(took, cost(large[i], mut out))
+            rounds += 1
+        }
+        let limit = best * 24 + 5_000_000
+        if took > limit { assert "${large[i][0..12]}: $took ns" == "at most $limit ns" }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spans_without_heap(lines: Vec<str>, mut out: Vec<Span>) {
+    for line in lines {
+        let carry: Carry = .Start
+        let l = scan_line(line, mut carry)
+        spans(line, l.content, mut out)
+    }
+}
+
+test "a warm buffer allocates nothing" {
+    let state: u64 = 7
+    let lines = hostile(2000)
+    for _ in 0..500 { lines.push(random_line(mut state)) }
+    let out: Vec<Span> = []
+    for line in lines { spans(line, 0, mut out) }
+    let before = std.perf.heap_allocs()
+    spans_without_heap(lines, mut out)
+    assert std.perf.heap_allocs() == before
+}
+
+/// One screen of ordinary lines: 50 lines, 3.9 kB.
+pub fn bench_screen(mut b: std.perf.Bencher) -> u64 {
+    let page: Vec<str> = [
+        "## Reunião de planejamento #projeto/noltz",
+        "Falei com **Ana** sobre o [[Plano 2026|plano]] e o prazo de *março*; ver https://example.com/a_b?c=1.",
+        "- [ ] Rever `scan_line` e os ==casos raros== com ~~calma~~ pressa",
+        "> [!note] Um texto comum, sem nenhuma marcação, que ocupa a linha toda da janela do editor.",
+        "Plain text with nothing to find in it, long enough to wrap once or twice in a narrow window.",
+    ]
+    let bytes: u64 = 0
+    for line in page { bytes += line.len() * 10 }
+    b.set_bytes_per_iter(bytes)
+    let out: Vec<Span> = []
+    let total: u64 = 0
+    while b.step() {
+        for _ in 0..10 {
+            for line in page {
+                let carry: Carry = .Body
+                let l = scan_line(line, mut carry)
+                spans(line, l.content, mut out)
+                total += out.len()
+            }
+        }
+    }
+    total
+}
+
+// ---- pasting ----
+
+/// `line` with what is between the two `^` linked to `url`, or "no".
+priv fn linked(line: str, url: str) -> str {
+    let parts = [p.clone() for p in line.split("^")]
+    let whole = "${parts[0]}${parts[1]}${parts[2]}"
+    let from = parts[0].len()
+    let carry: Carry = .Body
+    let kind = scan_line(whole, mut carry)
+    let .Some(got) = link_over(whole, kind.content, from, from + parts[1].len(), url) else { return "no" }
+    let (lo, hi, text) = move got
+    "${whole[..lo]}$text${whole[hi..]}"
+}
+
+test "selected words become a link" {
+    let u = "https://e.com/a"
+    assert linked("see ^this^ now", u) == "see [this](https://e.com/a) now"
+    assert linked("^ação 日本^", u) == "[ação 日本](https://e.com/a)"
+    assert linked("a^ word ^b", u) == "a [word](https://e.com/a) b"
+    // Markers of the line stay in front.
+    assert linked("^- [ ] task^", u) == "- [ ] [task](https://e.com/a)"
+    assert linked("^## Title^", u) == "## [Title](https://e.com/a)"
+    assert linked("^**bold**^", u) == "[**bold**](https://e.com/a)"
+    assert linked("^`code`^", u) == "[`code`](https://e.com/a)"
+    // Brackets in the words can't make another link.
+    assert linked("^[1]^", u) == r"[\[1\]](https://e.com/a)"
+    assert linked(r"^\[1\]^", u) == r"[\[1\]](https://e.com/a)"
+    // An address with odd parentheses still ends where it should.
+    assert linked("^x^", "https://e.com/a_(b)") == "[x](https://e.com/a_(b))"
+    assert linked("^x^", "https://e.com/a)b") == "[x](<https://e.com/a)b>)"
+}
+
+test "what can't be a link is left alone" {
+    let u = "https://e.com/a"
+    for line in ["a^^b", "a^  ^b", "^https://old.com^", "[x](^https://old.com^)", "[a ^b^](c)", "a ^b [[C]]^", "`a ^b^ c`", "^a `b^ c`", "wow!^x^", r"^x\^", "[x](https://^example^.com)"] {
+        assert linked(line, u) == "no"
+    }
+}
+
+test "inline code is known by where the caret is" {
+    let line = "é `co` x"
+    assert !in_code(line, 0, 3) && in_code(line, 0, 4) && in_code(line, 0, 6) && !in_code(line, 0, 7) && !in_code("", 0, 0)
+}
+
+test "a web address is one address and nothing else" {
+    for t in ["https://e.com", "http://é.com/a?b=c#d"] { assert is_url(t) }
+    for t in ["", "https://", "e.com", "https://e.com x", "https://a.com\nhttps://b.com", "ftp://e.com", "x https://e.com"] { assert !is_url(t) }
+}
+
+test "a box holds one character" {
+    assert box_at("[ ] a", 0) == .Some((' ', 3))
+    assert box_at("- [ç]", 2) == .Some(('ç', 6))
+    for s in ["", "[", "[x", "[]", "[x]a", "[xy]", "(x)"] { assert box_at(s, 0) is .None }
+}

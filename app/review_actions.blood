@@ -1,0 +1,346 @@
+namespace app
+
+fn State.review_command(mut s: State, c: Cmd, path: str) needs { std.sys.Fs, ui.WindowHost } {
+    if c is .ResumeReview { return s.review_msg(.Resume) }
+    let file = if c is .Changes { "" } else { s.vault.disk_path(path) }
+    let scope = match c { .Timeline => "history", .BufferDiff => "disk", _ => "working" }
+    s.review_msg(.Start(ReviewQuery { root: s.vault.folder(), path: file, scope }))
+}
+
+fn ReviewDesk.file_path(d: ReviewDesk) -> str {
+    if !d.query.path.is_empty() { return d.query.path.clone() }
+    if d.current() is .Some(f) { return "${f.root}/${f.path}" }
+    ""
+}
+
+fn ReviewDesk.editing(d: ReviewDesk) -> bool {
+    match d.menu { "branches" | "comment" | "branch" | "tips" | "commit" | "trace" | "checkout" => true, _ => false }
+}
+
+fn State.review_scope(mut s: State, scope: str, value: str = "") {
+    let q = s.review.query.clone()
+    q.last = false
+    q.scope = scope.clone()
+    q.base = ""
+    q.tip = ""
+    q.guard = ""
+    let phrase = ""
+    if scope == "all" { q = ReviewQuery { root: s.vault.folder() } }
+    if scope == "worktrees" { q.path = "" }
+    if scope == "history" || scope == "trace" || scope == "disk" || scope == "checkout" || scope == "note" {
+        q.path = s.review.file_path()
+        if q.path.is_empty() { q.path = if s.has_doc() { s.vault.disk_path(s.here()) } else { "" } }
+        if q.path.is_empty() { s.review.info = "Select a file first"; s.review.menu = ""; return }
+    }
+    if scope == "note" { q.scope = "working" }
+    if scope == "trace" { q.scope = "history"; phrase = value.clone() }
+    if scope == "branch" || scope == "checkout" { q.base = value.clone() }
+    if scope == "commit" { q.tip = value.clone() }
+    if scope == "tips" {
+        let parts = value.split("..")
+        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { s.review.info = "Enter two revisions like main..HEAD"; return }
+        q.base = parts[0].clone()
+        q.tip = parts[1].clone()
+    }
+    if scope == "branch" || scope == "commit" || scope == "tips" {
+        if s.review.current() is .Some(f) { q.root = f.root.clone() }
+        q.dirs.clear()
+    }
+    s.start_review(move q, false, phrase)
+}
+
+fn State.review_capacity(s: State) -> u64 { std.num.max(1, (std.num.max(0.0, s.win_h - 214.0) / 55.0).to_u64()) }
+
+fn State.review_msg(mut s: State, move msg: ReviewMsg) needs { std.sys.Fs, ui.WindowHost } {
+    if !s.review_store.loaded {
+        let dir = s.review_store.dir.clone()
+        if !dir.is_empty() { s.review_store.load(dir) }
+    }
+    if msg is .Start(q) { return s.start_review(q.clone(), false) }
+    if msg is .Resume {
+        if s.review_store.log.resume is .Some(q) { let query = q.clone(); return s.start_review(move query, true) }
+        return s.start_review(ReviewQuery { root: s.vault.folder() }, false)
+    }
+    if !s.review.active { return }
+    s.want_viewer = true
+    let d = std.mem.replace(mut s.review, ReviewDesk {})
+    s.review.token = d.token + 1
+    let reset = false
+    let advance = msg is .Advance
+    let last = msg is .LastReview
+    if d.menu == "visiting" && !(msg is .Escape | .Close) { s.review = move d; return }
+    if d.menu == "branches" && msg is .Submit && d.choice < d.matches.len() { msg = .PickBranch(d.matches[d.choice]) }
+    if d.menu == "branches" && msg is .ListScroll(dy) && dy != 0.0 { msg = .BranchStep(dy > 0.0) }
+    if msg is .Menu(name) && name == "filter" { d.queue_focus = false; msg = .Queue }
+    if d.queue_focus && msg is .Escape {
+        msg = if d.filter.is_empty() { ReviewMsg.Queue } else { ReviewMsg.Search("") }
+    }
+    if d.queue_focus && msg is .Advance | .Mark | .Point(_) | .File(_) | .Menu(_) | .Rail | .By(_) | .Step(_) { d.queue_focus = false }
+    match move msg {
+        .Start(_) | .Resume => {}
+        .PickBranch(i) => if i < d.choices.len() {
+            let query = d.choices[i].query.clone()
+            let options = d.options
+            options.mode = d.auto_source ?? options.mode
+            s.start_review(move query, false)
+            s.review.options = options
+            return
+        }
+        .Commits(value) => {
+            let name = if d.choice < d.matches.len() { d.choices[d.matches[d.choice]].name.clone() } else { "" }
+            let terms = d.typed.split_whitespace()
+            if terms.contains("worktree") || terms.contains("branch") {
+                d.typed = std.text.join([t.clone() for t in terms if t != "worktree" && t != "branch"], " ")
+            }
+            d.commits = value
+            d.match_choices()
+            for k in 0..d.matches.len() { if d.choices[d.matches[k]].name == name { d.choice = k; break } }
+        }
+        .BranchStep(next) => if !d.matches.is_empty() {
+            d.choice = if next { std.num.min(d.choice + 1, d.matches.len() - 1) } else { d.choice - std.num.min(1, d.choice) }
+        }
+        .PrepareVisit(i) => if i < d.choices.len() {
+            if !s.ready_to_visit() { d.info = "Finish pending edits or Quick Capture before opening a workspace" }
+            else { d.menu = "visit"; d.choice = i; d.info = "" }
+        }
+        .Visit => if d.menu == "visit" && d.choice < d.choices.len() && s.ready_to_visit() {
+            let choice = d.choices[d.choice].clone()
+            d.menu = "visiting"
+            d.ask(.Visit(move choice, s.review_store.dir.clone()))
+        }
+        .Checkpoint => {
+            d.menu = ""
+            if !d.stale && d.current() is .Some(f) && core.review_git.oid(f.head) {
+                let point = ReviewPoint { checkout: f.checkout.clone(), branch: f.branch.clone(), sha: f.head.clone(), root: f.root.clone() }
+                s.review_store.log.points.retain { v => v.checkout != point.checkout || v.branch != point.branch }
+                s.review_store.log.points.push(point)
+                s.review_store.dirty = true
+                d.info = "Saved HEAD as a local checkpoint. Disk edits stay visible."
+            } else { d.info = "Choose a current checkout with a commit first" }
+        }
+        .Since | .LastReview => {
+            d.menu = ""
+            let points = if last { s.review_store.log.completed.clone() } else { s.review_store.log.points.clone() }
+            for pt in points {
+                let matches = if d.current() is .Some(f) { pt.checkout == f.checkout && pt.branch == f.branch } else { pt.root == d.query.root }
+                if matches {
+                    let query = ReviewQuery { root: pt.root.clone(), base: pt.sha.clone(), scope: "since", guard: "${pt.checkout}:${pt.branch}", last }
+                    return s.start_review(move query, false)
+                }
+            }
+            d.info = if last { "Finish a local review first to save its starting commit" } else { "No checkpoint for this checkout and branch" }
+        }
+        .Close | .Escape => {
+            if d.menu == "visiting" {
+                d.token += 1
+                d.loading = false
+                d.pending = .None
+                d.menu = ""
+                d.info = "Stayed here. A private checkout may still finish."
+            } else if d.menu == "visit" { d.menu = "branches"; d.match_choices() }
+            else if !d.menu.is_empty() { d.menu = ""; d.info = "" }
+            else {
+                d.active = false
+                if !d.return_draft { s.panel = .None; s.want_viewer = false }
+                d = ReviewDesk { token: d.token + 1 }
+            }
+        }
+        .Refresh => {
+            let q = d.query.clone()
+            let phrase = d.phrase.clone()
+            return s.start_review(move q, true, phrase)
+        }
+        .Queue => {
+            d.menu = ""
+            d.rail = true
+            d.queue_focus = !d.queue_focus
+            if !d.queue_focus && s.win_w < 850.0 { d.rail = false }
+        }
+        .Search(text) => if text.len() <= 3000 && d.filter != text {
+            d.filter = move text
+            reset = true
+        }
+        .QueueStep(next) => {
+            let at = d.queue_step(next)
+            if at != d.pos {
+                s.review = move d
+                return s.read_review(at, false)
+            }
+        }
+        .Fold(i) => d.toggle_folder(i, s.win_h)
+        .Rail => { d.rail = !d.rail; d.menu = "" }
+        .Scope(scope) => { s.review = move d; return s.review_scope(scope) }
+        .Highlight(i) => d.highlight = .Some(i)
+        .Menu(name) => {
+            d.highlight = .None
+            d.info = ""
+            if name == "branches" && d.loading && d.menu != name {
+                d.choose_after_load = true
+                s.review = move d
+                return
+            }
+            if name == "branches" && d.menu != name {
+                let root = d.query.root.clone()
+                if d.query.scope != "tree" && d.current() is .Some(row) { root = row.root.clone() }
+                d.commits = d.query.scope == "branch" || d.query.scope == "commit"
+                d.choices.clear()
+                d.matches.clear()
+                d.ask(.Choices(move root))
+            }
+            d.menu = if name == d.menu { "" } else { name.clone() }
+            if d.menu == "outline" || d.menu == "feedback" { d.menu_first = 0 }
+            d.typed = ""
+        }
+        .Mode(i) => if i < REVIEW_MODES.len() && (d.spread.is_some() || !d.loading) {
+            if i != 3 && i != 4 {
+                s.review_store.log.split = i == 2 || i == 5
+                s.review_store.dirty = true
+            }
+            d.auto_source = .None
+            d.options.mode = i
+            if (i == 1 || i == 5) && d.current() is .Some(row) && row.category() != 1 {
+                d.auto_source = .Some(if i == 1 { 0 } else { 2 })
+            }
+            d.menu = ""
+            d.project()
+        }
+        .Context => { d.options.context = match d.options.context { 0 => 2, 2 => 6, _ => 0 }; d.menu = ""; d.project() }
+        .Quiet => { d.options.quiet = !d.options.quiet; d.menu = ""; d.project() }
+        .By(next) => if !d.order.is_empty() {
+            let at = if next { std.num.min(d.pos + 1, d.order.len() - 1) } else { d.pos - std.num.min(1, d.pos) }
+            s.review = move d
+            return s.read_review(at, false)
+        }
+        .File(i) => if i < d.order.len() {
+            if s.win_w < 850.0 { d.rail = false }
+            s.review = move d
+            return s.read_review(i, false)
+        }
+        .Step(next) => {
+            let to = d.row
+            for i in d.book.steps {
+                if next && i > d.row { to = i; break }
+                if !next && i < d.row { to = i }
+            }
+            d.jump(to)
+        }
+        .Jump(i) => d.jump(i)
+        .Point(y) => if d.spread is .Some(sp) {
+            let n = sp.main.layout.line_at(std.num.max(0.0, y + d.scroll - 22.0))
+            if n < sp.main.lines.len() {
+                d.row = sp.main.lines[n].row
+                d.info = ""
+                if sp.main.lines[n].sign == "…" { d.options.quiet = false; d.options.context = 0; d.project() }
+            }
+        }
+        .Scroll(dy) => { d.scroll = std.num.max(0.0, d.scroll + dy); d.aim = .None }
+        .ListScroll(dy) => if d.menu.is_empty() { d.queue_scroll(dy, s.win_h) } else {
+            let total = if d.menu == "outline" { d.book.sections.len() } else if d.menu == "feedback" { s.review_store.log.comments.len() } else { d.order.len() }
+            let n = std.num.max(1, (dy.abs() / 36.0).to_u64())
+            let last = total - std.num.min(s.review_capacity(), total)
+            d.menu_first = if dy > 0.0 { std.num.min(d.menu_first + n, last) } else { d.menu_first - std.num.min(d.menu_first, n) }
+        }
+        .Mark | .Advance => if d.buffer.is_none() && d.spread.is_some() && !d.loading && !d.stale && d.pos < d.order.len() {
+            let i = d.order[d.pos]
+            let key = d.list.rows[i].key()
+            if d.reviewed[i] {
+                s.review_store.log.marks.retain { v => v != key }
+                d.done -= 1
+            } else {
+                if s.review_store.log.marks.len() >= 12000 { let _ = (try s.review_store.log.marks.remove(0)).ok() }
+                s.review_store.log.marks.push(key)
+                d.done += 1
+            }
+            d.reviewed[i] = !d.reviewed[i]
+            s.review_store.dirty = true
+            reset = d.kind == 2 || d.kind == 3
+            if d.reviewed[i] && d.done + d.hidden_done == d.list.rows.len() && d.list.notes.is_empty() &&
+                d.query.path.is_empty() && (d.query.scope == "working" || d.query.last) {
+                let seen: Set<str> = Set.new()
+                for row in d.list.rows {
+                    if !core.review_git.oid(row.head) || !seen.insert(row.checkout.clone()) { continue }
+                    let point = ReviewPoint { checkout: row.checkout.clone(), branch: row.branch.clone(), sha: row.head.clone(), root: row.root.clone() }
+                    s.review_store.log.completed.retain { v => v.checkout != point.checkout || v.branch != point.branch }
+                    s.review_store.log.completed.push(point)
+                }
+            }
+            if advance && d.reviewed[i] {
+                for step in 1..d.order.len() {
+                    let k = (d.pos + step) % d.order.len()
+                    if !d.reviewed[d.order[k]] {
+                        s.review = move d
+                        if !reset { return s.read_review(k, false) }
+                        let id = s.review.list.rows[s.review.order[k]].id.clone()
+                        return s.filter_review(id)
+                    }
+                }
+                d.info = if d.order.len() == d.list.rows.len() { "All files reviewed" } else { "All matching files reviewed" }
+            }
+        }
+        .Group(i) => if i < REVIEW_GROUPS.len() { d.group = i; reset = true }
+        .Kind(i) => if i < REVIEW_KINDS.len() { d.kind = i; reset = true }
+        .Field(text) => if d.editing() && text.len() <= 3000 { d.typed = move text }
+        .Input(text) => if d.editing() && d.typed.len() + text.len() <= 3000 { d.typed.push(text) }
+        .Paste => if d.editing() {
+            let text = s.clipboard_text()
+            if text.len() + d.typed.len() <= 3000 { d.typed.push(text) }
+        }
+        .Erase => if !d.typed.is_empty() { let t = d.typed.clone(); d.typed = t[..prev_char(t, t.len())].clone() }
+        .Submit => {
+            if d.menu == "branches" { s.review = move d; return }
+            if d.menu == "comment" && !d.typed.trim().is_empty() && d.spread.is_some() {
+                if s.review_store.log.comments.len() < 300 {
+                    let excerpt = clip("− ${d.book.original(d.row, true)}\n+ ${d.book.original(d.row, false)}", 1000)
+                    s.review_store.log.comments.push(ReviewComment { reference: d.reference(), text: d.typed.clone(), excerpt })
+                    s.review_store.dirty = true
+                    d.info = "Comment saved locally"
+                } else { d.info = "Resolve a comment first (300 maximum)" }
+            } else if d.editing() && d.menu != "comment" {
+                let name = d.menu.clone()
+                let t = d.typed.trim().clone()
+                s.review = move d
+                return s.review_scope(name, t)
+            }
+            d.menu = ""
+        }
+        .Resolve(i) => if i < s.review_store.log.comments.len() {
+            let _ = (try s.review_store.log.comments.remove(i)).ok()
+            s.review_store.dirty = true
+            d.menu_first = 0
+        }
+        .Copy(what) => {
+            let text = match what {
+                "feedback" => s.review_store.log.prompt()
+                "reference" => d.reference()
+                "summary" => d.summary()
+                "before" => d.book.original(d.row, true)
+                "after" => d.book.original(d.row, false)
+                "old file" => std.text.join(d.book.a, "\n")
+                "new file" => std.text.join(d.book.b, "\n")
+                _ => "− ${d.book.original(d.row, true)}\n+ ${d.book.original(d.row, false)}"
+            }
+            d.info = if s.put_clipboard(text) { "Copied $what" } else { "Clipboard unavailable" }
+            d.menu = ""
+        }
+        .Open => if d.current() is .Some(f) && !d.stale {
+            let path = "${f.root}/${f.path}"
+            if exact_ref(s.vault.folder(), path, "").is_some() && core.vault.bare(path).ends_with(".md") {
+                s.want_viewer = false
+                s.panel = .None
+                let line: Option<u64> = if d.row < d.book.diff.rows.len() { d.book.diff.rows[d.row].b } else { .None }
+                let here = core.checkouts.within(s.vault.folder(), path)
+                s.draft_msg(.Exact(path, ""))
+                if here is .Some(rel) && s.has_doc() && s.here() == rel && f.disk && line is .Some(n) && n < s.docs[s.cur].buf.line_count() { s.jump(n) }
+                return
+            }
+            d.info = "This note is unavailable on disk"
+            d.menu = ""
+        }
+    }
+    if d.menu == "branches" && d.previous_query != d.typed { d.match_choices() }
+    s.review = move d
+    if reset {
+        let target = if s.review.current() is .Some(row) { row.id.clone() } else { "" }
+        s.filter_review(target)
+    }
+}

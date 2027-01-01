@@ -1,0 +1,6 @@
+/// A freestanding adapter for hosts that supply their own files and window.
+Package {
+    name: "portable"
+    deps: [Dep { name: "core", caps: [.Clock, .Fs] }]
+    ffi: .Some { value: Ffi { symbols: ["noltz_*"] } }
+}

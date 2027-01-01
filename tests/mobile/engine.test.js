@@ -1,0 +1,58 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { Source } from '../../mobile/edit.js'
+import { engine } from '../../mobile/engine.js'
+
+const bytes = readFileSync(new URL('../../target/mobile/noltz.wasm', import.meta.url))
+
+test('the offline module has no imports and isolates path generations', async () => {
+    assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(bytes)), [])
+    const a = await engine(bytes, ['A/Café.md', 'A/Plan.md', 'B/Plan.md', 'Evening.md'])
+    const b = await engine(bytes, ['A/Plan.md'])
+    assert.equal(a('supply', 'A/Café.md', '# Dicas\nAção [[Plan#Chá|hoje]]'), true)
+    assert.equal(a('supply', 'stale.md', 'other'), false)
+    assert.equal(a('resolve', 'A/Café.md', 'Plan#Chá'), 'A/Plan.md')
+    assert.equal(a('resolve', 'Evening.md', 'Plan'), null)
+    assert.equal(a('section', '# Hoje\n## Chá', 'Plan#Chá'), 1)
+    assert.equal(a('backlinks', 'A/Plan.md')[0].path, 'A/Café.md')
+    assert.equal(a('search', 'acao')[0].line, 1)
+    assert.equal(a('search', 'acao', 'B/').length, 0)
+    assert.deepEqual(b('search', 'acao'), [])
+    assert.deepEqual(b('backlinks', 'A/Plan.md'), [])
+})
+
+test('reader crosses memory growth with Unicode and untrusted text intact', async () => {
+    const call = await engine(bytes, [])
+    const text = '# **Jardim**\n- [ ] 🌱\n' + '<script>hello</script>\n'.repeat(1500)
+    const rows = call('render', text)
+    assert.equal(rows[0].kind, 'h1')
+    assert.equal(rows[0].runs[0].text, 'Jardim')
+    assert.equal(rows[1].kind, 'task')
+    assert.equal(rows[1].runs[0].text, '🌱')
+    assert.equal(rows[1501].runs[0].text, '<script>hello</script>')
+    assert.equal(call('tick', '- [ ] 🌱', '20000'), '- [x] 🌱 ✅ 2024-10-04')
+    assert.equal(call('tick', 'não é tarefa', '20000'), null)
+})
+
+test('reader tables arrive as cells and the note keeps its bytes', async () => {
+    const call = await engine(bytes, [])
+    const text = '| Plant | Days |\n|---|--:|\n| Mint \\| lime | 30 |\n'
+    const rows = call('render', text)
+    assert.deepEqual(rows[0].cells.map(c => c[0].text), ['Plant', 'Days'])
+    assert.equal(rows[1].kind, 'trule')
+    assert.equal(rows[1].marker, 'lr')
+    assert.equal(rows[2].cells[0].map(r => r.text).join(''), 'Mint | lime')
+})
+
+test('the Mac smoke fixture opens and round-trips on mobile', async () => {
+    const path = 'Welcome.md'
+    const source = readFileSync(new URL('../../examples/vault/Welcome.md', import.meta.url))
+    const page = new Source(source.toString('utf8'))
+    const call = await engine(bytes, [path, 'Projects/Garden plan.md'])
+    assert.equal(call('supply', path, page.value), true)
+    assert.equal(call('render', page.value).find(row => row.kind === 'h1').runs[0].text, 'Welcome to Noltz')
+    assert.equal(call('search', 'acao')[0].path, path)
+    assert.equal(call('resolve', path, 'Projects/Garden plan|the garden plan'), 'Projects/Garden plan.md')
+    assert.deepEqual(Buffer.from(page.raw), source)
+})

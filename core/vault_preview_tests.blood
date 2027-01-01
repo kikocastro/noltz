@@ -1,0 +1,36 @@
+namespace core.vault
+
+test "worktree preview link paths stay relative to this tree and its folder" {
+    assert preview_links("Plan#A", "A/Log.md") == ["A/Plan.md", "Plan.md"]
+    assert preview_links("B/Plan|Another", "A/Log.md") == ["B/Plan.md", "A/B/Plan.md"]
+    assert preview_links("/B/Plan", "A/Log.md") == ["B/Plan.md"]
+    assert preview_links("a%20b.png", "A/Log.md") == ["A/a b.png", "a b.png"]
+    assert preview_links("#B", "A/Log.md") == ["A/Log.md"]
+    assert preview_links("../B.md", "A/One.md") == ["B.md"]
+    assert preview_links("../../B.md", "A/One.md").is_empty()
+    assert preview_links("https://host", "A/One.md").is_empty()
+}
+
+test "worktree preview reads an exact note without loading other files" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        std.sys.write_text("${t.path()}/a.md", "One")?
+        assert preview_text(t.path(), "a.md") == .Some("One")
+        assert preview_text(t.path(), "../a.md") is .None
+        assert preview_text(t.path(), ".git/secret.md") is .None
+        assert preview_text(t.path(), "new.md") is .None && !std.sys.Fs.exists("${t.path()}/new.md")?
+    }
+}
+
+test "worktree previews reject links and binary Markdown files" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = t.path().clone()
+        std.sys.write_text("$dir/binary.md", "A\0B")?
+        std.sys.write_text("$dir/file.md", "ok")?
+        std.sys.Fs.symlink("$dir/file.md", "$dir/link.md")?
+        assert preview_text(dir, "binary.md").is_none() && preview_text(dir, "link.md").is_none()
+    }
+}

@@ -1,0 +1,167 @@
+/// Writing keys back into a mind map block: only the lines of those keys change.
+namespace core.mindmap
+
+/// A value as YAML, as it follows `key:`. Lists and maps start on a new line, `indent` deep.
+pub fn yaml_of(v: Value, indent: u64) -> str {
+    let pad = " ".repeat(indent)
+    match v {
+        .Null => " null"
+        .Bool(_) | .Num(_) => " ${v.text()}"
+        .Text(t) => " ${quoted(t)}"
+        .List(items) => {
+            if items.is_empty() { return " []" }
+            let out = ""
+            for x in items {
+                // The first line of a map stands beside the dash.
+                let inner = yaml_of(x, indent + 2)
+                let head = "\n$pad  "
+                if x is .Map(_) && inner.starts_with(head) { out.push("\n$pad- "); out.push(inner[head.len()..]) } else { out.push("\n$pad-$inner") }
+            }
+            out
+        }
+        .Map(pairs) => {
+            if pairs.is_empty() { return " {}" }
+            let out = ""
+            for p in pairs { out.push("\n$pad${quoted(p.key)}:${yaml_of(p.value, indent + 2)}") }
+            out
+        }
+    }
+}
+
+/// `t` as it is if it reads back as the same text anywhere in YAML, else in quotes.
+priv fn quoted(t: str) -> str {
+    let same = false
+    if !t.contains("\n") && !t.contains("\r") && !t.contains("\t") {
+        let a: Option<Value> = try parse("[k: [$t], j: $t]")
+        let b: Option<Value> = try parse("$t: $t")
+        if a is .Some(x) && b is .Some(y) {
+            same = x == .List([.Map([Pair { key: "k", value: .List([.Text(t.clone())]) }]), .Map([Pair { key: "j", value: .Text(t.clone()) }])]) && y == .Map([Pair { key: t.clone(), value: .Text(t.clone()) }])
+        }
+    }
+    if same { return t.clone() }
+    let out = "\""
+    for ch in t.chars() {
+        let c: u32 = ch
+        match c {
+            '"' => out.push("\\\""), '\\' => out.push("\\\\"), '\n' => out.push("\\n"), '\r' => out.push("\\r"), '\t' => out.push("\\t")
+            _ => if c < 32 { out.push("\\x${c / 16}${"0123456789abcdef"[(c % 16).to_u64()..(c % 16).to_u64() + 1]}") } else { out.push_char(ch) }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// `views` as YAML that follows `views:`; empty if there are none.
+pub fn views_yaml(views: Vec<View>) -> str {
+    if views.is_empty() { return "" }
+    let out: Vec<Value> = []
+    for v in views {
+        let pairs: Vec<Pair> = [Pair { key: "name", value: .Text(v.name.clone()) }]
+        let filters: Vec<Pair> = [Pair { key: p.prop.clone(), value: .List([.Text(x.clone()) for x in p.values]) } for p in v.filters]
+        pairs.push(Pair { key: "filters", value: .Map(move filters) })
+        if v.mode is .Some(m) { pairs.push(Pair { key: "view", value: .Text(m.name()) }) }
+        if !v.closed.is_empty() { pairs.push(Pair { key: "collapsed", value: .List([.Text(x.clone()) for x in v.closed]) }) }
+        for p in v.rest { pairs.push(p.clone()) }
+        out.push(.Map(move pairs))
+    }
+    yaml_of(.List(move out), 2)
+}
+
+/// `t` as YAML that follows a key.
+pub fn text_yaml(t: str) -> str { " ${quoted(t)}" }
+
+priv fn indent_of(line: str) -> u64 { std.text.skip_bytes(line, 0, { c => c == ' ' }) }
+priv fn is_gap(line: str) -> bool { let t = line.trim_view(); t.is_empty() || t.starts_with("#") }
+
+/// The key that `line` starts with, without quotes.
+priv fn key_of(line: str) -> str {
+    let t = line.trim().clone()
+    let b: [u8] = t
+    if t.is_empty() { return "" }
+    if b[0] == '"' || b[0] == '\'' {
+        let to = std.text.find_byte_in(t, 1, t.len(), b[0])
+        return t[1..std.num.max(1, to)].clone()
+    }
+    let to = std.text.find_byte_in(t, 0, t.len(), ':')
+    if to == t.len() { "" } else { t[..to].trim().clone() }
+}
+
+/// The lines of `key`: `from..to`, without the blank lines and comments below it.
+priv fn lines_of(lines: Vec<str>, key: str, base: u64) -> Option<(u64, u64)> {
+    let from = lines.len()
+    for i in 0..lines.len() {
+        if is_gap(lines[i]) { continue }
+        let open = from < i
+        let t = lines[i].trim()
+        let at_base = indent_of(lines[i]) <= base
+        // A list may stand as far left as its key.
+        if open && at_base && !t.starts_with("- ") && t != "-" && !t.starts_with("]") && !t.starts_with("}") {
+            let to = i
+            while to > from + 1 && is_gap(lines[to - 1]) { to -= 1 }
+            return .Some((from, to))
+        }
+        if !open && from == lines.len() && at_base && key_of(lines[i]) == key { from = i }
+    }
+    if from == lines.len() { return .None }
+    let to = lines.len()
+    while to > from + 1 && is_gap(lines[to - 1]) { to -= 1 }
+    .Some((from, to))
+}
+
+/// The comment at the end of a line whose value is plain.
+priv fn comment_of(line: str) -> str {
+    if line.contains("\"") || line.contains("'") { return "" }
+    let at: Option<u64> = try std.text.find(line, " #")
+    if at is .Some(i) { line[i..].clone() } else { "" }
+}
+
+/// The lines of a block with other values for `keys`, given as YAML that follows `key:`; an empty one takes the
+/// key out. All other lines stay as they are. `.None` if the block is written in a way that this can't do.
+pub fn set_keys(lines: Vec<str>, keys: Vec<(str, str)>) -> Option<Vec<str>> {
+    let out = lines.clone()
+    let base: u64 = 0
+    for l in lines { if !is_gap(l) && !l.starts_with("---") { base = indent_of(l); break } }
+    let pad = " ".repeat(base)
+    for (key, value) in keys {
+        let had = lines_of(out, key, base)
+        let new: Vec<str> = if value.is_empty() { [] } else { "$key:$value".split("\n") }
+        for i in 0..new.len() { if !new[i].is_empty() { new[i] = "$pad${new[i]}" } }
+        let (from, to) = had ?? {
+            let end = out.len()
+            while end > 0 && is_gap(out[end - 1]) { end -= 1 }
+            // A size goes near the top, where people write it.
+            if key == "width" || key == "height" {
+                for near in [if key == "width" { "height" } else { "width" }, "title"] { if lines_of(out, near, base) is .Some(q) { end = q.1; break } }
+            }
+            (end, end)
+        }
+        if new.len() == 1 && to == from + 1 { let tail = comment_of(out[from]); new[0].push(tail) }
+        let next = out[..from].to_vec()
+        for x in new { next.push(x.clone()) }
+        for i in to..out.len() { next.push(out[i].clone()) }
+        out = move next
+    }
+    let a: Option<Value> = try parse(std.text.join(lines, "\n"))
+    let b: Option<Value> = try parse(std.text.join(out, "\n"))
+    let .Some(was) = a else { return .None }
+    let .Some(now) = b else { return .None }
+    for (key, value) in keys {
+        let want: Option<Value> = if value.is_empty() { .Some(.Null) } else { try parse("k:$value") }
+        let .Some(w) = want else { return .None }
+        if now.get(key) != (if value.is_empty() { .Null } else { w.get("k") }) { return .None }
+    }
+    if was.without(keys) != now.without(keys) { return .None }
+    .Some(move out)
+}
+
+/// The pairs of a map except `keys`, or all of it.
+priv fn Value.without(v: Value, keys: Vec<(str, str)>) -> Value {
+    let .Map(pairs) = v else { return v.clone() }
+    let out: Vec<Pair> = []
+    for p in pairs {
+        let cut = false
+        for k in keys { if k.0 == p.key { cut = true } }
+        if !cut { out.push(p.clone()) }
+    }
+    .Map(move out)
+}

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light dark">
+  <title>Noltz</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="main.js"></script>
+</head>
+<body>
+  <main>
+    <section id="home">
+      <header>
+        <div class="brand"><svg viewBox="0 0 32 32" width="31" height="31" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#22232d"/>
+          <path d="M9 23V9L23 23" stroke="#dedfe4" stroke-width="3.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M23 7V25" stroke="#ac9bff" stroke-width="3.6" stroke-linecap="round"/>
+        </svg>Noltz</div>
+        <button id="refresh" data-icon="refresh" aria-label="Refresh"></button>
+        <button id="location" class="location" data-icon="folder"><span id="workspace">Folder</span></button>
+      </header>
+      <div id="library" class="scroll">
+        <div class="heading"><h1>Notes</h1><span id="total"></span></div>
+        <p id="warning" class="notice" hidden></p>
+        <div id="finder" hidden>
+          <label class="search"><i data-icon="search"></i><input id="query" type="search" placeholder="Search notes" aria-label="Search notes" autocomplete="off"></label>
+          <div class="filters">
+            <button id="scope" data-icon="folder">All folders</button>
+            <button id="sort" data-icon="sort">Recent</button>
+          </div>
+          <div id="progress" role="status"></div>
+        </div>
+        <div id="entries"></div>
+        <div id="empty" hidden>
+          <svg width="150" height="140" viewBox="0 0 150 140" aria-hidden="true">
+            <circle cx="74" cy="69" r="63" fill="var(--wash)"/>
+            <g stroke="var(--ink)" stroke-width="2.2" stroke-linejoin="round">
+              <rect x="36" y="26" width="67" height="87" rx="7" transform="rotate(-12 69 70)" fill="var(--tint)"/>
+              <g transform="rotate(6 80 66)">
+                <rect x="47" y="20" width="68" height="88" rx="7" fill="var(--bg)"/>
+                <path d="M60 39h21m-21 19h41M60 69h41M60 80h25" stroke-linecap="round"/>
+                <path d="M91 74v12" stroke="var(--accent)" stroke-width="3" stroke-linecap="round"/>
+              </g>
+            </g>
+            <path d="M116 25l4-11 4 11 10 4-10 4-4 11-4-11-10-4Z" fill="var(--accent)"/>
+          </svg>
+          <h2>Your first note</h2>
+          <p>Write a note or open a folder<br>of Markdown files.</p>
+          <button id="first" class="primary" data-icon="plus">New note</button>
+          <button id="browse" class="link" data-icon="folder">Open folder</button>
+        </div>
+      </div>
+      <button id="add" class="fab primary" data-icon="plus" hidden>New note</button>
+    </section>
+    <section id="note" hidden>
+      <header>
+        <button id="back" data-icon="back" aria-label="Back"></button>
+        <div class="identity"><b id="filename"></b><span id="status" role="status"></span></div>
+        <button id="outline" aria-label="Contents and links" data-icon="outline"></button>
+        <button id="share" aria-label="Share" data-icon="share"></button>
+        <button id="preview" aria-label="Preview" data-icon="eye"></button>
+        <button id="save" class="primary">Save</button>
+      </header>
+      <article id="reader" class="scroll" tabindex="0"></article>
+      <button id="edit" class="fab primary" data-icon="pen">Edit</button>
+      <div id="compose">
+        <input id="title" placeholder="Note title" aria-label="Note title" enterkeyhint="next" autocomplete="off" maxlength="180">
+        <textarea id="body" placeholder="Write here…" aria-label="Note text" autocapitalize="sentences"></textarea>
+        <nav id="format" aria-label="Formatting"></nav>
+      </div>
+    </section>
+  </main>
+  <dialog id="sheet" aria-labelledby="sheetTitle">
+    <div class="handle"></div>
+    <h2 id="sheetTitle"></h2>
+    <p id="detail"></p>
+    <div id="options"></div>
+    <button id="cancel">Cancel</button>
+  </dialog>
+  <output id="toast" hidden></output>
+</body>
+</html>

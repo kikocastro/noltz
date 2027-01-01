@@ -1,0 +1,56 @@
+/// Folder membership for a single sorted note snapshot. A path is relative, with a trailing slash for folders.
+namespace core.catalog
+
+pub struct Catalog {
+    pub generation: u64 = 0
+    pub folders: Vec<str> = []
+    pub children: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    pub files: Map<str, Vec<u32>> = Map.new<str, Vec<u32>>()
+    /// Parallel search keys. First the notes by snapshot ID, then sorted folders.
+    /// Completion and an empty Quick Open query take the note prefix only.
+    pub note_count: u64 = 0
+    pub names: Vec<str> = []
+    pub paths: Vec<str> = []
+}
+
+/// Collect child lists once. The sorted input guarantees a contiguous run of descendants for every prefix.
+pub fn build(v: core.vault.Vault) -> Catalog {
+    let c = Catalog { generation: v.generation }
+    let seen: Set<str> = Set.new()
+    for i in 0..v.notes.len() {
+        let path = v.notes[i].path
+        let b: [u8] = path
+        let parent = ""
+        for j in 0..b.len() {
+            if b[j] != '/' { continue }
+            let full = path[..j + 1].clone()
+            if seen.insert(full.clone()) {
+                c.folders.push(path[..j].clone())
+                c.children.push_entry(parent.clone(), full.clone())
+            }
+            parent = move full
+        }
+        c.files.push_entry(move parent, i.to_u32())
+        c.names.push(core.vault.bare(v.notes[i].title))
+        c.paths.push(core.vault.bare("/${std.text.strip_suffix(path, ".md") ?? path}"))
+    }
+    c.folders.sort()
+    c.note_count = c.names.len()
+    for folder in c.folders {
+        c.names.push(core.vault.bare(std.path.file_name(folder) ?? folder))
+        c.paths.push(core.vault.bare("/$folder/"))
+    }
+    c
+}
+
+/// The overview is opt-in. If there are multiple conventions in use, let the user choose.
+pub fn Catalog.overviews(c: Catalog, folder: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if c.files.get_view(folder) is .Some(ids) {
+        for id in ids {
+            let name = c.names[id.to_u64()]
+            if name == "index" || name == "readme" { out.push(id) }
+        }
+    }
+    out
+}

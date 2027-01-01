@@ -1,0 +1,278 @@
+namespace app
+
+fn Rig.finish_review(mut r: Rig, mut cache: ReviewBook) needs { std.sys.Fs, std.sys.Process, ui.desktop.Host, ui.WindowHost } {
+    let program = find_git()
+    while std.mem.replace(mut r.a.s.review.pending, .None) is .Some(job) {
+        let reply = review_work(program, move job, mut cache)
+        assert r.a.s.review.token == reply.token
+        r.a.s.receive_review(move reply.result)
+    }
+    r.w.invalidate()
+    r.frames(3)
+}
+
+test "review desk uses real Git, all modes, keyboard and pointer, and resumes only explicit reviews" {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, ui.desktop.Host.Memory } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let root = "$dir/Notes"
+        let r = Rig.open(root)?
+        let cache = ReviewBook {}
+        git(at, root, ["init", "-q", "-b", "main"])?
+        git(at, root, ["add", "."])?
+        git(at, root, ["commit", "-qm", "Opening"])?
+        let index = std.sys.Fs.read("$root/.git/index")?
+        let file = "# One\n\nHello **visitor** and [[Three|Two]].\n\n- [x] a task\n"
+        std.sys.write_text("$root/One.md", file)?
+        std.sys.write_text("$root/Two.md", "revised\n")?
+        r.a.s.review_store.dir = "$dir/Support"
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.key(.Char { ch: 'r' }, ui.Mods { ctrl: true, cmd: true })
+        assert r.a.s.review.active && r.a.s.review.loading
+        let first = r.a.s.review.token
+        r.cmd('r')
+        assert r.a.s.review.token > first
+        r.finish_review(mut cache)
+        assert r.a.s.review.order.len() == 2 && r.a.s.review.done == 0
+        assert r.a.s.review.current() is .Some(f) && f.path == "One.md"
+        assert r.a.s.review.book.steps.len() == 2
+        r.key(.Down, ui.Mods {})
+        assert r.a.s.review.row == 4
+        let keys: Vec<u32> = ['2','3','6','4','5','1']
+        for ch in keys {
+            r.key(.Char { ch }, ui.Mods {})
+            r.finish_review(mut cache)
+            assert r.a.s.review.options.mode == (ch - '1').to_u64()
+            assert r.a.s.review.row == 4
+            assert r.a.s.review.spread is .Some(sp) && sp.main.buf.locked
+        }
+        r.apply(.Paste)
+        r.apply(.Run(.ToggleTask))
+        r.key(.Char { ch: 'c' }, ui.Mods {})
+        assert r.a.s.review.menu == "comment"
+        r.type("Please check the bell")
+        r.key(.Right, ui.Mods {})
+        assert r.a.s.review.pos == 0 && r.a.s.review.menu == "comment"
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.review_store.log.comments.len() == 1
+        r.apply(.Changes(.Copy("feedback")))
+        assert r.clip().contains("Please check the bell") && r.clip().contains("One.md") && r.clip().contains("a task")
+        r.key(.Char { ch: 'r' }, ui.Mods {})
+        assert r.a.s.review.done == 1
+        let queue = viewer_id().child("desk").child("queue")
+        let (x, y) = middle(r.w.rect_of(queue.child("file").index(1)))
+        r.click(x, y)
+        r.finish_review(mut cache)
+        assert r.a.s.review.pos == 1 && r.a.s.review.done == 1
+        r.a.s.review_store.save("$dir/Support")
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.panel is .None && !r.a.s.review.active
+        r.a.s.review_store = ReviewStore { dir: "$dir/Support" }
+        r.apply(.Run(.ResumeReview))
+        r.finish_review(mut cache)
+        assert r.a.s.review.done == 1 && r.a.s.review.pos == 1 && r.a.s.review_store.log.comments.len() == 1
+        r.key(.Char { ch: 'k' }, ui.Mods {})
+        r.finish_review(mut cache)
+        assert r.a.s.review.pos == 0
+        assert std.sys.Fs.read_text("$root/One.md")? == file && std.sys.Fs.read("$root/.git/index")? == index
+        std.sys.write_text("$root/One.md", "Agent edited again")?
+        let current = review_current(r.a.s.review.list.rows[0])
+        assert !current
+        r.a.s.receive_review(.Current(current))
+        r.apply(.Changes(.Mark))
+        assert r.a.s.review.stale && r.a.s.review.done == 1
+        r.cmd('r')
+        r.finish_review(mut cache)
+        assert r.a.s.review.done == 0
+        assert std.sys.Fs.read_text("$root/One.md")? == "Agent edited again"
+        r.sh.close()
+    }
+}
+
+test "review desk keeps unsaved versions distinct and filters without writing a note" {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, ui.desktop.Host.Memory } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let r = Rig.open(dir)?
+        git(at, dir, ["init", "-q", "-b", "main"])?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        let was = std.sys.Fs.read_text("$dir/One.md")?
+        r.type("Unsaved")
+        let cache = ReviewBook {}
+        r.apply(.Run(.BufferDiff))
+        r.finish_review(mut cache)
+        r.now += 3_000_000_000
+        r.frames(3)
+        assert r.a.s.review.buffer.is_some() && r.a.s.review.book.b[0].contains("Unsaved")
+        assert std.sys.Fs.read_text("$dir/One.md")? == was
+        r.key(.Char { ch: 'r' }, ui.Mods {})
+        assert r.a.s.review.done == 0
+        r.apply(.Changes(.Scope("all")))
+        r.finish_review(mut cache)
+        r.cmd('f')
+        r.type("two.md")
+        r.key(.Enter, ui.Mods {})
+        r.finish_review(mut cache)
+        assert r.a.s.review.order.len() == 1 && r.a.s.review.current() is .Some(f) && f.path == "Two.md"
+        r.sh.close()
+    }
+}
+
+test "review desk backs up malformed progress and refuses a second writer" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = "${t.path()}/Private"
+        private_dir(dir)?
+        std.sys.write_text("$dir/reviews.json", "{")?
+        let store = ReviewStore {}
+        store.load(dir)
+        assert std.sys.Fs.read_text("$dir/reviews.json.damaged")? == "{"
+        std.sys.write_text("$dir/reviews.json", "other")?
+        store.dirty = true
+        store.save(dir)
+        assert store.locked && std.sys.Fs.read_text("$dir/reviews.json")? == "other"
+    }
+}
+
+test "review desk uses Source temporarily for code and respects a chosen mode" {
+    let d = ReviewDesk {}
+    d.choose_mode(false)
+    assert d.options.mode == 1
+    d.choose_mode(false)
+    d.choose_mode(true)
+    assert d.options.mode == 0
+    d.options.mode = 1
+    d.choose_mode(false)
+    d.choose_mode(true)
+    assert d.options.mode == 1
+}
+
+test "rendered Split aligns paragraphs, tasks and both drawings while source Split preserves fences" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(std.sys.Fs.resolve(t.path())?)?
+        let before = "# Route\n\n- [ ] Ring bell\n\n```mermaid\nflowchart LR\n    A --> B\n```\n\nEnd\n"
+        let after = "# Revised route\n\n- [x] Ring bell\n\nA much longer description of the pier, the lights and the ships waiting to cross the channel.\n\n```mermaid\nflowchart LR\n    A --> B --> C\n```\n\nEnd\n"
+        let b = ReviewBook.read(ReviewPair { before, after })
+        let d = ReviewDesk { active: true, options: ReviewView { mode: 2 } }
+        d.spread = .Some(b.project(d.options))
+        r.a.s.review = move d
+        r.a.s.settle_review()
+        let assert .Some(sp) = r.a.s.review.spread
+        let assert .Some(peer) = sp.other
+        assert sp.main.layout.tops == peer.layout.tops
+        assert sp.main.layout.lines[0].kind.block is .Heading(1) && peer.layout.lines[0].kind.block is .Heading(1)
+        assert sp.main.layout.lines[2].kind.block is .Task(' ') && peer.layout.lines[2].kind.block is .Task('x')
+        assert sp.main.layout.framed.len() == 1 && peer.layout.framed.len() == 1
+        let source = b.project(ReviewView { mode: 5 })
+        assert source.main.layout.framed.is_empty() && source.main.buf.text().contains("```mermaid")
+        r.sh.close()
+    }
+}
+
+test "review desk switches comparison or explicitly visits a checkout without disturbing a draft" {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, ui.desktop.Host.Memory } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let root = "$dir/Home"
+        let other = "$dir/Agent"
+        let r = Rig.open(root)?
+        let cache = ReviewBook {}
+        git(at, root, ["init", "-q", "-b", "main"])?
+        git(at, root, ["add", "."])?
+        git(at, root, ["commit", "-qm", "Start"])?
+        git(at, root, ["worktree", "add", "-qb", "agent/plan", other.clone()])?
+        std.sys.write_text("$other/One.md", "committed")?
+        git(at, other, ["commit", "-qam", "Update"])?
+        std.sys.write_text("$other/One.md", "working")?
+        std.sys.write_text("$root/One.md", "local")?
+        let index = std.sys.Fs.read("$root/.git/index")?
+        r.a.s.review_store.dir = "$dir/Support"
+        r.apply(.Run(.Changes))
+        r.finish_review(mut cache)
+        r.click(222.0, 27.0)
+        assert r.a.s.review.menu == "scope"
+        r.key(.Escape, ui.Mods {})
+        r.key(.Char { ch: 'b' }, ui.Mods {})
+        r.finish_review(mut cache)
+        assert r.a.s.review.menu == "branches" && r.a.s.review.matches.len() == 2
+        r.type("agent/plan")
+        assert r.a.s.review.matches.len() == 1
+        assert r.a.s.review.choices[r.a.s.review.matches[0]].query.scope == "tree"
+        r.apply(.Changes(.Commits(true)))
+        assert r.a.s.review.matches.len() == 1
+        r.key(.Enter, ui.Mods {})
+        r.finish_review(mut cache)
+        assert r.a.s.review.query.scope == "branch" && r.a.s.review.book.b[0] == "committed"
+        assert r.a.s.vault.folder() == root
+        r.key(.Char { ch: 'b' }, ui.Mods {})
+        r.finish_review(mut cache)
+        r.type("worktree agent/plan")
+        assert r.a.s.review.matches.len() == 1
+        let k = r.a.s.review.matches[0]
+        r.apply(.Changes(.PrepareVisit(k)))
+        assert r.a.s.review.menu == "visit"
+        r.apply(.Changes(.Visit))
+        r.finish_review(mut cache)
+        assert r.a.s.vault.folder() == other && r.a.s.vault.read_only
+        assert r.a.s.here() == "One.md" && r.a.s.docs[r.a.s.cur].buf.text() == "working"
+        assert std.sys.Fs.read_text("$root/One.md")? == "local" && std.sys.Fs.read("$root/.git/index")? == index
+        r.apply(.Run(.Changes))
+        r.apply(.Changes(.Menu("branches")))
+        r.finish_review(mut cache)
+        r.type("branch agent/plan")
+        assert r.a.s.review.matches.len() == 1
+        let branch = r.a.s.review.matches[0]
+        r.apply(.Changes(.PrepareVisit(branch)))
+        r.apply(.Changes(.Visit))
+        r.finish_review(mut cache)
+        assert r.a.s.vault.folder().starts_with("$dir/Support/Branch-") && r.a.s.vault.read_only
+        assert r.a.s.here() == "One.md" && r.a.s.docs[r.a.s.cur].buf.text() == "committed"
+        assert std.sys.Fs.read_text("$other/One.md")? == "working"
+        assert std.sys.Fs.read_text("$root/One.md")? == "local" && std.sys.Fs.read("$root/.git/index")? == index
+        r.sh.close()
+    }
+}
+
+test "grouped Git diff keeps folder counts scoped to a checkout, scrolls and preserves the selected file" {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, ui.desktop.Host.Memory } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let root = std.sys.Fs.resolve(t.path())?
+        let r = Rig.open(root)?
+        let cache = ReviewBook {}
+        git(at, root, ["init", "-q", "-b", "main"])?
+        git(at, "$root/Pasta", ["init", "-q", "-b", "main"])?
+        for i in 0..15u64 {
+            std.sys.Fs.make_dir_all("$root/Set$i")?
+            std.sys.write_text("$root/Set$i/Test.md", "First")?
+        }
+        std.sys.write_text("$root/Pasta/One.md", "Other checkout")?
+        r.apply(.Run(.Changes))
+        r.finish_review(mut cache)
+        let assert .Some(row) = r.a.s.review.current()
+        let id = row.id.clone()
+        assert r.a.s.review.group == 2 && r.a.s.review.current() is .Some(f) && f.id == id
+        assert r.a.s.review.folders.len() == 19
+        assert r.a.s.review.folders[0].count == 2 && r.a.s.review.folders[18].count == 2
+        r.apply(.Changes(.File(18)))
+        r.finish_review(mut cache)
+        assert r.a.s.review.first > 0 && r.a.s.review.folder_end(r.a.s.win_h) == 19
+        assert r.a.s.review.current() is .Some(last) && last.root == "$root/Pasta"
+        r.key(.Char { ch: 'g' }, ui.Mods {})
+        r.finish_review(mut cache)
+        assert r.a.s.review.group == 0 && r.a.s.review.folders.is_empty()
+        r.sh.close()
+    }
+}

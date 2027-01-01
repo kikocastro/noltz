@@ -1,0 +1,212 @@
+namespace app
+
+// ---- Read-only mode, files that are not shown, and other programs
+
+/// Every file under `dir`: name, bytes and time.
+priv fn all_files(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let todo: Vec<str> = [dir.clone()]
+    while (try todo.pop()).ok() is .Some(at) {
+        for e in std.sys.Fs.list(at)? {
+            let path = "$at/${e.name}"
+            if e.kind is .Dir { todo.push(path.clone()) }
+            let st = std.sys.Fs.lstat(path)?
+            let text = if e.kind is .File { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } else { "" }
+            out.push("$path ${st.modified.ns} $text")
+        }
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+test "read-only mode changes nothing, whatever is typed, clicked or run" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        std.sys.write_text("${r.dir}/.noltz-1-1.tmp", "left over")?
+        std.sys.write_text("${r.dir}/One.md", "# One\n\n[[Two]] [[Not there]]\n\n- [ ] a task\n")?
+        std.sys.Fs.make_dir_all("${r.dir}/Daily")?
+        std.sys.Fs.make_dir_all("${r.dir}/Templates")?
+        std.sys.write_text("${r.dir}/Daily/2026-12-30.md", "today\n")?
+        std.sys.write_text("${r.dir}/Templates/Daily.md", "# {{title}}\n")?
+        r.a.s.clock = clock_at("2026-12-30T12:00:00Z", 0)?
+        r.a.s.disk_changed()
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.type("kept ")
+        r.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true })
+        // The edit made before is saved, not left waiting.
+        assert r.a.s.vault.read_only && !r.a.s.docs[0].dirty()
+        assert std.sys.Fs.read_text("${r.dir}/One.md")?.contains("kept ")
+        let before = all_files(r.dir)?
+        let text = r.text()
+        r.type("x")
+        assert r.text() == text && r.a.s.toast == READ_ONLY && !r.a.s.docs[0].dirty()
+        r.cmd('n')
+        assert r.a.s.panel is .None
+        r.a.s.create_note("New")
+        assert r.a.s.vault.find("New.md").is_none() && r.a.s.toast_bad
+        // Neither a template nor a settings file, even when asked past the commands.
+        r.key(.Char { ch: 'i' }, ui.Mods { cmd: true, shift: true })
+        assert r.a.s.panel is .None
+        r.a.s.toast = ""
+        r.a.s.show_panel(.Template)
+        r.apply(.Accept)
+        assert r.text() == text && r.a.s.toast == READ_ONLY
+        r.cmd(',')
+        r.key(.Enter, ui.Mods {})
+        assert !(std.sys.Fs.exists("${r.dir}/.noltz.json")?) && r.a.s.toast_bad
+        // Today's note opens if it exists, and is not made if it doesn't.
+        r.cmd('j')
+        assert r.a.s.docs[r.a.s.cur].path == "Daily/2026-12-30.md" && r.text() == "today\n"
+        r.cmd('w')
+        r.a.s.clock = clock_at("2026-12-31T12:00:00Z", 0)?
+        r.cmd('j')
+        assert r.a.s.docs.len() == 1 && r.a.s.toast_bad && !(std.sys.Fs.exists("${r.dir}/Daily/2026-12-31.md")?)
+        // The caret still moves, and text can still be selected.
+        r.cmd('a')
+        assert !r.a.s.docs[0].buf.selected_text().is_empty()
+        let seed: u64 = 0x9E3779B97F4A7C15
+        let keys: [ui.KeyIn; 12] = [.Left, .Right, .Up, .Down, .Home, .End, .Enter, .Enter, .Backspace, .Delete, .Tab, .Space]
+        for step in 0..900u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let dice = seed >> 24
+            let n = (dice >> 8) % 1000
+            match dice % 5 {
+                0 => r.send(.Commit { text: ["[[", "a", "ção", "Two"][n % 4].clone() })
+                1 | 2 => r.send(.Key { key: keys[n % keys.len()], mods: ui.Mods { cmd: dice % 7 == 0, shift: dice % 3 == 0, opt: dice % 11 == 0 } })
+                3 => r.click(280.0 + n.to_f32() * 0.85, 60.0 + ((dice >> 20) % 660).to_f32())
+                _ => {
+                    let c = COMMANDS[n % COMMANDS.len()].cmd
+                    // Read mode would stop the edits first; it has tests of its own.
+                    if !(c is .OpenVault | .ReadOnly | .ReadMode) { r.apply(.Run(c)) }
+                }
+            }
+            if step % 20 == 0 { r.frames(40) }
+            // The palette can turn it off, which is what it is for.
+            if !r.a.s.vault.read_only { r.a.s.set_read_only(true) }
+            if r.a.s.docs.len() == 0 { r.a.s.open_note("One.md", .None); r.send_tick() }
+            for d in r.a.s.docs { assert !d.dirty() }
+        }
+        r.a.s.panel = .None
+        r.frames(60)
+        assert all_files(r.dir)? == before
+        r.apply(.Run(.ReadOnly))
+        assert !r.a.s.vault.read_only
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.type("again ")
+        r.frames(60)
+        assert std.sys.Fs.read_text("${r.dir}/One.md")?.contains("again ")
+        r.sh.close()
+    }
+}
+
+test "read-only mode waits until every edit is safe" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.type("mine ")
+        std.sys.write_text("${r.dir}/Two.md", "theirs\n")?
+        r.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true })
+        assert !r.a.s.vault.read_only && r.a.s.docs[0].conflict && r.text().contains("mine ")
+        assert r.a.s.toast_bad
+        r.sh.close()
+    }
+}
+
+test "files that are not shown are listed with the reason, and an unfinished save comes back" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let row = ui.key("root").child("cols").child("tree").child("foot").child("bar").child("unseen")
+        assert r.w.rect_of(row) is .None
+        std.sys.Fs.write("${r.dir}/Latin.md", [99, 97, 102, 233])?
+        std.sys.Fs.symlink("${r.dir}/One.md", "${r.dir}/Pasta/Link.md")?
+        std.sys.write_text("${r.dir}/.noltz-1-1.tmp", "my edit")?
+        r.a.s.disk_changed()
+        r.send_tick()
+        let at = r.w.rect_of(row) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert at.w > 100.0
+        r.click(at.x + 40.0, at.y + at.h / 2.0)
+        assert r.a.s.panel is .Unseen && r.a.s.items.len() == 3
+        assert r.a.s.items[1].label == "Latin.md" && r.a.s.items[1].detail == "Not UTF-8 text"
+        assert r.a.s.items[2].label == "Pasta/Link.md" && r.a.s.items[2].detail == "Symbolic link"
+        r.type("noltz")
+        assert r.a.s.items.len() == 1 && r.a.s.items[0].label == "Recover .noltz-1-1.tmp"
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.panel is .None && r.a.s.docs[r.a.s.cur].path == "Recovered note.md" && r.text() == "my edit"
+        assert r.a.s.vault.skipped.len() == 2 && !(std.sys.Fs.exists("${r.dir}/.noltz-1-1.tmp")?)
+        r.sh.close()
+    }
+}
+
+test "opening every note, editing, undoing and saving leaves every file as it was" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let bom = std.text.from_utf8([239, 187, 191]) ?? ""
+        let texts = [
+            "", "\n", "\r\n", "no newline at the end", "a\r\nb\r\n", "a\r\nb", "${bom}# BOM\r\n\r\ntext\r\n", "$bom"
+            "mixed\r\nendings\nin\r\none\n\r\n", "lone\rcr\r", "  odd \t spaces  \n\n\n\n   ", "\u{a0}\u{3000}\u{200b}\n"
+            "e\u{301} \u{e9} 日本語 👩‍👩‍👧 ação\n", "---\na: b\n---\ntext", "---\r\na: b\r\n---\r\n", "```\ncode\r\n```", "| a |\n|---|\n| b |", "> [!Tip]-  Ação \r\n> a\n>> [!x]", "nul\u{0}byte\n"
+        ]
+        for i in 0..texts.len() { std.sys.write_text("${r.dir}/Pasta/Nota $i.md", texts[i])? }
+        r.a.s.disk_changed()
+        for i in 0..texts.len() {
+            r.a.s.open_note("Pasta/Nota $i.md", .None)
+            r.send_tick()
+            r.type("x")
+            r.key(.Enter, ui.Mods {})
+            r.cmd('z')
+            r.cmd('z')
+            assert r.a.s.docs[r.a.s.cur].dirty()
+            r.cmd('s')
+            assert !r.a.s.docs[r.a.s.cur].dirty() && !r.a.s.toast_bad
+            assert std.sys.Fs.read("${r.dir}/Pasta/Nota $i.md")? == std.bytes.of_str(texts[i])
+            r.cmd('w')
+        }
+        r.sh.close()
+    }
+}
+
+/// Another program that saves `Two.md` after Noltz last looked, right before the files change places.
+priv layer Sync: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        if to.ends_with("/Two.md") && !(std.sys.Fs.exists("$from.done")?) {
+            std.sys.write_text("$from.new", "theirs\n")?
+            std.sys.Fs.rename("$from.new", to)?
+            std.sys.write_text("$from.done", "")?
+        }
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+test "an edit here and one elsewhere at the same instant both survive" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.type("mine ")
+        provide { Sync } { r.frames(60) }
+        assert r.a.s.docs[0].conflict && r.text() == "mine Second note\n"
+        assert std.sys.Fs.read_text("${r.dir}/Two.md")? == "theirs\n"
+        // From ⌘P, as the buttons need the mouse.
+        r.cmd('p')
+        r.type("keep both")
+        r.key(.Enter, ui.Mods {})
+        assert std.sys.Fs.read_text("${r.dir}/Two.md")? == "theirs\n"
+        assert std.sys.Fs.read_text("${r.dir}/Two (my copy).md")? == "mine Second note\n"
+        assert r.a.s.docs.len() == 2 && !r.a.s.docs[0].conflict && r.a.s.docs[0].buf.text() == "theirs\n"
+        r.sh.close()
+    }
+}

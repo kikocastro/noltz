@@ -1,0 +1,378 @@
+namespace app
+
+// ---- Drawings
+
+priv const FLOW: str = "top\r\n\r\n```mermaid\r\nflowchart LR\r\n  A[Olá] --> B[Ação]\r\n```\r\n\r\nend\r\n"
+
+/// A block with `n` boxes in a chain, one per line.
+priv fn chain(n: u64) -> str {
+    let out = "```mermaid\nflowchart TD\n"
+    for i in 1..n { out.push("  N${i - 1} --> N$i\n") }
+    out.push("```\n")
+    out
+}
+
+priv fn boxed(body: str) -> str { "x\n```mermaid\n$body\n```\n" }
+
+/// What the block that opens on line `i` shows: its art, its reason, and the roles of its lines.
+fn Rig.block(r: Rig, i: u64) -> str {
+    let l = r.a.s.docs[r.a.s.cur].layout
+    let .Some(k) = l.framed_at(i) else { return "none" }
+    let out = ""
+    for n in l.framed[k].from..l.framed[k].to { out.push(match l.lines[n].role { .Plain => "p", .Shown => "D", .Hidden => ".", .Source => "s", .Foot => "F" }) }
+    if l.lines[l.framed[k].from].drawing.is_empty() { return "$out unmade" }
+    if l.drawing_on(i) is .Some(_) || l.drawing_on(l.framed[k].to - 1) is .Some(_) { out.push(" art") }
+    let why = l.lines[i].drawing[0].why
+    if !why.is_empty() { out.push(" $why") }
+    out
+}
+
+fn Rig.layout(r: Rig) -> view Layout from { r } { r.a.s.docs[r.a.s.cur].layout }
+
+/// Clicks at a point of line `i`, from the text column and the line's top.
+fn Rig.click_line(mut r: Rig, i: u64, x: f32, y: f32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let page = r.page()
+    let d = r.a.s.cur
+    r.click(page.x + r.a.s.text_x(r.a.s.focus) + x, page.y + PAGE_TOP + r.a.s.docs[d].layout.tops[i] - r.a.s.docs[d].scroll + y)
+}
+
+/// Clicks the middle of the drawing on line `i`.
+fn Rig.click_drawing(mut r: Rig, i: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let q = r.layout().drawing_box(i) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert q.w > 0.0
+    r.click_line(i, q.x + q.w / 2.0, q.y + q.h / 2.0)
+}
+
+/// Clicks a button of the larger view.
+priv fn Rig.click_viewer(mut r: Rig, name: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let q = r.w.rect_of(viewer_id().child("bar").child(name)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert q.w > 0.0
+    r.click(q.x + q.w / 2.0, q.y + q.h / 2.0)
+}
+
+test "a diagram stands in for its source until the caret goes in, by key or click" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(FLOW)?
+        assert r.block(2) == "D... art"
+        let shut = r.line(2).h
+        assert shut > 40.0 && r.line(3).h == 0.0 && r.line(5).h == 0.0
+        assert r.layout().tops[6] == r.layout().tops[2] + shut
+        // Down steps through every line, and so does Up.
+        r.caret(1, 0)
+        for n in 2..8u64 {
+            r.key(.Down, ui.Mods {})
+            assert r.head().line == n
+            assert r.block(2) == if n < 6 { "sssF art" } else { "D... art" }
+        }
+        for n in 0..6u64 {
+            r.key(.Up, ui.Mods {})
+            assert r.head().line == 6 - n
+            assert r.block(2) == if n > 0 && n < 5 { "sssF art" } else { "D... art" }
+        }
+        // The corner shows the source, and beside the open source the drawing is still there.
+        r.click_line(2, r.layout().width - 8.0, 14.0)
+        assert r.head() == core.buffer.Pos { line: 3, col: 0 } && r.block(2) == "sssF art" && r.a.s.panel is .None
+        assert r.line(5).h > shut && r.layout().panel_h(5) < 40.0
+        r.type("%% é\n")
+        assert r.text() == FLOW.replace("flowchart", "%% é\r\nflowchart") && r.block(2) == "ssssF art"
+        r.cmd('z')
+        assert r.text() == FLOW
+        r.frames(60)
+        assert std.sys.Fs.read_text("${r.dir}/Two.md")? == FLOW
+        r.sh.close()
+    }
+}
+
+test "a mistake keeps the last good diagram while typing, and shows the source and why after" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(FLOW)?
+        r.caret(4, 20)
+        r.key(.End, ui.Mods {})
+        let w = r.line(2).drawing[0].w
+        r.type(" --> C[Mais")
+        assert r.block(2).starts_with("sssF art Line 2: ")
+        assert r.line(2).drawing[0].w == w && r.line(2).drawing[0].fault
+        r.type("]")
+        assert r.block(2) == "sssF art" && r.line(2).drawing[0].w > w
+        r.key(.Backspace, ui.Mods {})
+        r.caret(0, 0)
+        assert r.block(2).starts_with("sssF Line 2: ")
+        // Mended, it closes again.
+        r.caret(4, 0)
+        r.key(.End, ui.Mods {})
+        r.type("]")
+        r.caret(0, 0)
+        assert r.block(2) == "D... art"
+        r.sh.close()
+    }
+}
+
+test "what can't be drawn stays as code and says so" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(boxed("gantt\n  title a"))?
+        assert r.block(1) == "sssF Diagrams of the kind “gantt” can’t be drawn yet" && !r.line(1).drawing[0].fault
+        r.with_note(boxed("flowhart LR"))?
+        assert r.block(1) == "ssF “flowhart” is not a kind of diagram" && r.line(1).drawing[0].fault
+        r.with_note(boxed(""))?
+        assert r.block(1) == "ssF There is nothing to draw yet"
+        r.with_note("x\n${chain(1000)}")?
+        assert r.block(1).ends_with(" This diagram is too large to draw")
+        r.with_note("x\n${chain(3000)}")?
+        assert r.block(1).ends_with(" This is too long to draw")
+        // Not closed, or another language: just code.
+        r.with_note("x\n```mermaid\nflowchart LR\n")?
+        assert r.block(1) == "none" && r.line(1).drawing.is_empty()
+        r.with_note("x\n```js\nlet a\n```\n")?
+        assert r.block(1) == "none"
+        // Closing it makes it one.
+        r.with_note("x\n```mermaid\nflowchart LR\nA-->B\n")?
+        r.caret(4, 0)
+        r.type("```\n")
+        assert r.block(1) == "D... art"
+        r.sh.close()
+    }
+}
+
+test "diagrams are drawn near the screen, and again only for a new text, width, size or theme" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "top\n"
+        for i in 0..30u64 { text.push("\n```mermaid\nflowchart TD\n  A$i --> B --> C\n```\n") }
+        r.open_text(text)?
+        let made: u64 = 0
+        for q in r.layout().framed { if !r.line(q.from).drawing.is_empty() { made += 1 } }
+        assert made > 1 && made < 10
+        // Marks a drawing, to see whether it is made again.
+        let c = r.a.s.cur
+        r.a.s.docs[c].layout.lines[2].drawing[0].w = 1.0
+        r.caret(0, 0)
+        r.type("above\n")
+        assert r.block(3) == "D... art" && r.line(3).drawing[0].w == 1.0
+        r.cmd('z')
+        r.caret(4, 0)
+        r.caret(0, 0)
+        assert r.line(2).drawing[0].w == 1.0
+        r.caret(4, 3)
+        r.type("x")
+        assert r.line(2).drawing[0].w != 1.0
+        r.a.s.docs[c].layout.lines[2].drawing[0].w = 1.0
+        r.caret(0, 0)
+        r.key(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true })
+        assert r.line(2).drawing[0].w != 1.0 && !r.line(2).drawing[0].brief.dark && r.block(2) == "D... art"
+        let w = r.line(2).drawing[0].w
+        r.cmd('=')
+        assert r.line(2).drawing[0].w > w
+        r.sh.close()
+    }
+}
+
+test "a long diagram waits for a pause in typing" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("x\n${chain(150)}")?
+        r.caret(3, 0)
+        r.type("Z --> N1\n")
+        assert !r.line(1).drawing[0].brief.text.contains("Z") && r.block(1).ends_with("F art")
+        r.frames(30)
+        assert r.line(1).drawing[0].brief.text.contains("Z --> N1") && r.block(1).ends_with("F art")
+        r.sh.close()
+    }
+}
+
+test "a wide diagram shrinks to the page" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "x\n```mermaid\nsequenceDiagram\n"
+        for i in 0..30u64 { text.push("  participant P$i as Someone $i\n") }
+        r.open_text("$text  P0->>P29: hi\n```\n")?
+        assert r.block(1).ends_with(" art")
+        assert r.line(1).drawing[0].w <= r.layout().width + 0.1
+        r.click_drawing(1)
+        assert r.a.s.panel is .Drawing
+        let .Some(v) = r.a.s.viewer else { return }
+        assert r.a.s.viewer_size(v).w > r.a.s.win_w
+        // It can be pushed around, and stops at its edges.
+        r.send(.Wheel { x: 500.0, y: 400.0, dx: 300.0, dy: 0.0 })
+        let at = if r.a.s.viewer is .Some(v) { v.x } else { 0.0 }
+        assert at > 0.0
+        r.send(.Move { x: 500.0, y: 400.0 })
+        r.send(.Down { x: 500.0, y: 400.0 })
+        r.send(.Move { x: 400.0, y: 400.0 })
+        r.send(.Up { x: 400.0, y: 400.0 })
+        assert r.a.s.viewer is .Some(v) && (v.x - at - 100.0).abs() < 1.0
+        r.send(.Wheel { x: 500.0, y: 400.0, dx: -9000.0, dy: 0.0 })
+        assert r.a.s.viewer is .Some(v) && v.x == 0.0
+        r.sh.close()
+    }
+}
+
+test "a click opens a diagram larger, where it is copied, and typing stays out of the note" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(FLOW)?
+        let before = all_files(r.dir)?
+        r.a.s.set_read_only(true)
+        r.click_drawing(2)
+        assert r.a.s.panel is .Drawing && r.head().line == 0
+        r.type("x")
+        r.key(.Backspace, ui.Mods {})
+        assert r.text() == FLOW && r.a.s.panel is .Drawing
+        r.click_viewer("svg")
+        assert r.a.s.held_text is .Some(svg) && svg.starts_with("<svg") && svg.contains("Ação")
+        r.click_viewer("image")
+        let pngs = ui.desktop.MemoryDesktopCtrl.clipboard_png_history()
+        assert pngs.len() == 1
+        let img = image.decode(pngs[0], image.Caps {})?
+        let one = if r.a.s.viewer is .Some(v) { v.art.extent(r.a.s.zoom) } else { ui.Size { w: 0.0, h: 0.0 } }
+        assert (img.w.to_f32() - one.w * 2.0).abs() < 3.0 && (img.h.to_f32() - one.h * 2.0).abs() < 3.0
+        r.cmd('c')
+        assert ui.desktop.MemoryDesktopCtrl.clipboard_png_history().len() == 2
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.panel is .None && r.a.s.viewer is .None
+        // The keyboard is back in the page.
+        r.key(.Down, ui.Mods {})
+        assert r.head().line == 1
+        r.click_drawing(2)
+        r.click_viewer("edit")
+        assert r.a.s.panel is .None && r.head().line == 3 && r.block(2) == "sssF art"
+        r.frames(60)
+        assert all_files(r.dir)? == before
+        r.a.s.set_read_only(false)
+        r.type("%")
+        assert r.text() == FLOW.replace("flowchart", "%flowchart")
+        r.sh.close()
+    }
+}
+
+test "what is on screen stays still when diagrams scroll in, open and close" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = ""
+        for i in 0..40u64 { text.push("line $i\n${chain(i % 5 + 2)}") }
+        r.open_text("${text}end\n")?
+        let c = r.a.s.cur
+        r.key(.Down, ui.Mods { cmd: true })
+        for _ in 0..80u64 {
+            let d = r.a.s.docs[c].scroll
+            let n = r.layout().line_at(d) + 1
+            let was = r.layout().tops[n] - d
+            r.send(.Wheel { x: 700.0, y: 400.0, dy: -90.0 })
+            if r.a.s.docs[c].scroll < 1.0 { break }
+            assert (r.layout().tops[n] - r.a.s.docs[c].scroll - was - 90.0).abs() < 1.0
+        }
+        // A block opened by its corner keeps its top, and the line after it stays when it closes.
+        let top = r.layout().line_at(r.a.s.docs[c].scroll) + 1
+        while r.line(top).role != .Shown { top += 1 }
+        let y = r.layout().tops[top] - r.a.s.docs[c].scroll
+        r.click_line(top, r.layout().width - 8.0, 14.0)
+        assert r.line(top).role is .Source && (r.layout().tops[top] - r.a.s.docs[c].scroll - y).abs() < 1.0
+        let end = top
+        while r.line(end).role != .Foot { end += 1 }
+        r.caret(end, 0)
+        r.a.s.docs[c].scroll = r.layout().tops[end + 1] - 400.0
+        r.frames(1)
+        let y = r.layout().tops[end + 1] - r.a.s.docs[c].scroll
+        r.key(.Down, ui.Mods {})
+        assert r.head().line == end + 1 && r.line(top).role is .Shown
+        assert (r.layout().tops[end + 1] - r.a.s.docs[c].scroll - y).abs() < 1.0
+        r.sh.close()
+    }
+}
+
+test "a diagram in a folded section is gone, and comes back whole" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("# A\n${chain(3)}# B\nend\n")?
+        let h = r.line(1).h
+        r.fold(0)
+        assert r.line(1).away && r.line(1).h == 0.0 && r.layout().drawing_box(1) is .None
+        r.key(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true })
+        r.click_line(1, r.layout().width / 2.0, 30.0)
+        assert r.a.s.panel is .None
+        r.a.s.toggle_fold(0)
+        r.caret(6, 0)
+        assert r.block(1) == "D.... art" && r.line(1).h == h && r.line(2).h == 0.0
+        assert r.layout().tops[6] == r.layout().tops[1] + h
+        r.sh.close()
+    }
+}
+
+test "diagrams in embedded notes are drawn, follow the theme, and a click opens the note" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        std.sys.write_text("${t.path()}/Src.md", FLOW)?
+        std.sys.write_text("${t.path()}/Page.md", "x\n![[Src]]\nend\n")?
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Page.md", .None)
+        r.send_tick()
+        let l = r.line(1).embeds[0].layout
+        assert l.lines[2].role is .Shown && l.drawing_on(2) is .Some(_) && l.lines[2].drawing[0].brief.dark
+        assert l.lines[2].drawing[0].w <= l.width
+        let y = l.tops[2] + l.lines[2].h / 2.0
+        r.key(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true })
+        r.frames(20)
+        assert !r.line(1).embeds[0].layout.lines[2].drawing[0].brief.dark
+        r.click_embed(1, head_h(16.0) + y)
+        assert r.a.s.docs[r.a.s.cur].path == "Src.md" && r.a.s.panel is .None
+        r.sh.close()
+    }
+}
+
+test "a right-click on a diagram copies it, opens it larger or shows its source" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(FLOW)?
+        let before = all_files(r.dir)?
+        let page = r.page()
+        let q = r.layout().drawing_box(2) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let x = page.x + r.a.s.text_x(r.a.s.focus) + q.x + q.w / 2.0
+        let y = page.y + PAGE_TOP + r.layout().tops[2] - r.a.s.docs[r.a.s.cur].scroll + q.y + q.h / 2.0
+        r.a.s.set_read_only(true)
+        r.right(x, y)
+        assert r.menu() == "Open larger, Edit source, Copy as image, Copy as SVG"
+        assert r.head().line == 0 && r.block(2) == "D... art"
+        r.choose("Copy as SVG")
+        assert r.clip().starts_with("<svg") && r.clip().contains("Ação")
+        r.right(x, y)
+        r.choose("Copy as image")
+        assert ui.desktop.MemoryDesktopCtrl.clipboard_png_history().len() == 1 && !r.a.s.toast_bad
+        r.right(x, y)
+        r.choose("Open larger")
+        assert r.a.s.panel is .Drawing && r.a.s.context is .None
+        // The keyboard is in the larger view.
+        r.send(.Key { key: .Down, mods: ui.Mods {} })
+        assert r.head().line == 0
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.panel is .None
+        r.right(x, y)
+        r.choose("Edit source")
+        assert r.head() == core.buffer.Pos { line: 3, col: 0 } && r.block(2) == "sssF art"
+        r.frames(60)
+        assert all_files(r.dir)? == before
+        r.sh.close()
+    }
+}

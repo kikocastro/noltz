@@ -1,0 +1,375 @@
+/// Navigation refers to a path. Numeric note ids only belong to the snapshot that produced a row.
+namespace app
+
+fn Item.destination(i: Item) -> (str, u64) {
+    (i.path.clone(), if i.to is .Line { line, .. } { line } else { 0 })
+}
+
+/// Keep the selection on the same note after another writer or Quick Capture changes the index.
+/// If the result disappeared, Return must not operate on a different note.
+fn State.refresh_results(mut s: State) {
+    if !(s.panel is .Files | .Search | .Template | .Links | .Unseen | .SearchFolders) { return }
+    let was = if s.pick < s.items.len() { s.items[s.pick].destination() } else { ("", 0u64) }
+    s.fill_items()
+    s.position_result(was)
+}
+
+/// Only the query, folder and selected place survive a restart. No excerpts or note text in sessions.
+@derive(Eq, std.Json)
+pub struct SavedSearch { pub query: str = "", pub folder: str = "", pub omit: bool = true }
+
+@derive(Eq, std.Json)
+pub struct Research {
+    pub search: SavedSearch = SavedSearch {}
+    pub path: str = ""
+    pub line: u64 = 0
+    pub limit: u64 = 200
+}
+
+@derive(Eq)
+priv struct PreviewKey { path: str, line: Option<u64>, revision: u64, width: f32, excerpt: str }
+
+pub struct PreviewRow { pub text: str, pub heading: bool, pub active: bool }
+
+pub struct Discovery {
+    pub saved: Vec<SavedSearch> = []
+    pub excluded: Vec<str> = []
+    pub last: Research = Research {}
+    pub quick: SavedSearch = SavedSearch {}
+    pub quick_limit: u64 = 60
+    pub more: bool = false
+    pub preview: core.vault.Preview = core.vault.Preview {}
+    pub rows: Vec<PreviewRow> = []
+    pub first_active: Option<u64> = .None
+    priv wheel: f32 = 0.0
+    priv rendered: Option<PreviewKey> = .None
+}
+
+pub enum DiscoveryMsg { Choose, ShowOnly(str), Wheel(f32), All, Folder(str), Include, Exclude(str), More, Save, Load(u64), Beside, Clear, Switch }
+
+/// Folder scope always includes every note under that folder. Exclusions only apply at vault level.
+fn State.search_area(s: State) -> core.vault.SearchArea {
+    let area = if s.panel is .Files { s.discovery.quick } else { s.discovery.last.search }
+    core.vault.SearchArea {
+        folder: area.folder.clone()
+        excluded: if area.omit && area.folder.is_empty() { s.discovery.excluded.clone() } else { [] }
+    }
+}
+
+fn State.active_scope(s: State) -> SavedSearch {
+    let area = if s.panel is .Files { s.discovery.quick } else { s.discovery.last.search }
+    SavedSearch { query: s.query.clone(), ..area.clone() }
+}
+
+/// Use the folder on top of the tree, then the open note's folder. If neither exists,
+/// the currently selected result can also narrow a search to its own folder.
+fn State.local_scope(s: State) -> str {
+    let scope = s.active_scope()
+    if !scope.folder.is_empty() { return scope.folder.clone() }
+    if s.panel is .Files && s.pick < s.items.len() && s.items[s.pick].to is .SearchIn { return s.items[s.pick].path.clone() }
+    if !s.top.is_empty() { return s.top.clone() }
+    if s.has_doc() && s.docs[s.cur].path.contains("/") { return "${std.path.parent(s.docs[s.cur].path) ?? ""}/" }
+    if s.pick < s.items.len() && s.items[s.pick].path.contains("/") { return "${std.path.parent(s.items[s.pick].path) ?? ""}/" }
+    ""
+}
+
+fn State.reset_page(mut s: State) {
+    if s.panel is .Files { s.discovery.quick_limit = 60 }
+    if s.panel is .Search { s.discovery.last.limit = 200 }
+}
+
+fn State.offer_research(mut s: State, mut out: Vec<Item>) {
+    s.discovery.more = false
+    if s.query.trim().is_empty() {
+        for k in 0..s.discovery.saved.len() {
+            let item = s.discovery.saved[k]
+            let scope = if !item.folder.is_empty() { item.folder.clone() }
+                else if item.omit && !s.discovery.excluded.is_empty() { "Everyday" } else { "All folders" }
+            out.push(Item { label: item.query.clone(), detail: scope, to: .Saved(k) })
+        }
+        return
+    }
+    if s.query.trim().len() < 2 { return }
+    let area = s.search_area()
+    let page = s.vault.search_in(s.query, s.discovery.last.limit, area)
+    s.discovery.more = page.more
+    for h in page.hits {
+        let path = s.vault.notes[h.note.to_u64()].path.clone()
+        let part = h.excerpt()
+        let label = if part.word.is_empty() && h.in_title { s.vault.notes[h.note.to_u64()].title.clone() } else { "${part.before}${part.word}${part.after}" }
+        out.push(Item { label, detail: path.clone(), path, excerpt: move part, to: .Line { note: h.note, line: h.line.to_u64() } })
+    }
+}
+
+/// A larger page may have more lines per note, so the picked row follows path and line.
+fn State.position_result(mut s: State, at: (str, u64)) {
+    if at.0.is_empty() || s.items.is_empty() { return }
+    for k in 0..s.items.len() {
+        if s.items[k].destination() == at { s.pick = k; return }
+    }
+    let _ = (try s.items.insert(0, Item { label: "That result changed. Pick another.", detail: "", to: .Info })).ok()
+    s.pick = 0
+}
+
+fn State.indexed_folder(s: State, path: str) -> bool {
+    !path.is_empty() && path.ends_with("/") && s.catalog.generation == s.vault.generation &&
+        (s.catalog.files.contains(path) || s.catalog.children.contains(path))
+}
+
+fn State.restore_research(mut s: State, r: Research) {
+    s.panel = .Search
+    s.complete = .None
+    s.discovery.last = r.clone()
+    s.query = r.search.query.clone()
+    s.fill_items()
+    s.position_result((r.path.clone(), r.line))
+}
+
+fn State.research(s: State) -> Research {
+    let at = if s.pick < s.items.len() { s.items[s.pick].destination() } else { ("", 0u64) }
+    Research { search: s.active_scope(), path: at.0.clone(), line: at.1, limit: s.discovery.last.limit }
+}
+
+fn State.discover(mut s: State, move m: DiscoveryMsg) needs { ui.WindowHost, std.sys.Fs } {
+    if m is .Load(i) {
+        if i < s.discovery.saved.len() {
+            let search = s.discovery.saved[i].clone()
+            s.restore_research(Research { search })
+        }
+        return
+    }
+    if !(s.panel is .Search | .Files) { return }
+    if m is .Wheel(dy) {
+        s.discovery.wheel += dy
+        let amount = s.discovery.wheel / s.discovery_row()
+        if amount >= 1.0 || amount <= -1.0 {
+            let steps = amount.to_i64()
+            s.discovery.wheel -= steps.to_f32() * s.discovery_row()
+            if !s.items.is_empty() { s.pick = std.num.clamp(s.pick.to_i64() + steps, 0, s.items.len().to_i64() - 1).to_u64() }
+        }
+        return
+    }
+    let scope = s.active_scope()
+    match move m {
+        .Choose => return s.show_panel(.SearchFolders)
+        .ShowOnly(path) => return s.focus_folder(path)
+        .Wheel(_) => {}
+        .Beside => return s.open_result(true)
+        .More => {
+            if !s.discovery.more { return }
+            if s.panel is .Files { s.discovery.quick_limit *= 2 } else { s.discovery.last.limit *= 2 }
+            return s.refresh_results()
+        }
+        .Save => {
+            if scope.query.trim().is_empty() { return }
+            if s.discovery.saved.contains(scope) { s.discovery.saved.retain { v => v != scope } } else {
+                let _ = (try s.discovery.saved.insert(0, scope.clone())).ok()
+            }
+            s.spaces.changes += 1
+            return
+        }
+        .Clear => scope.query = ""
+        .Switch => {
+            if s.panel is .Files { return s.restore_research(Research { search: scope }) }
+            s.panel = .Files
+        }
+        .All => { scope.folder = ""; scope.omit = true }
+        .Folder(path) => {
+            if path.is_empty() || !path.ends_with("/") { return }
+            scope.folder = move path
+            scope.omit = true
+        }
+        .Include => { scope.folder = ""; scope.omit = false }
+        .Exclude(folder) => {
+            if folder.is_empty() || !folder.ends_with("/") { return }
+            if s.discovery.excluded.contains(folder) { s.discovery.excluded.retain { p => p != folder } }
+            else { s.discovery.excluded.push(move folder) }
+            s.spaces.changes += 1
+        }
+        .Load(_) => {}
+    }
+    s.query = scope.query.clone()
+    if s.panel is .Files { s.discovery.quick = move scope } else { s.discovery.last.search = move scope }
+    s.discovery.rendered = .None
+    s.reset_page()
+    s.fill_items()
+}
+
+/// The row carries the vault-relative path. Do not resolve a stale numeric row
+/// against a newly sorted result set when it was clicked with the mouse.
+priv fn State.focus_folder(mut s: State, path: str) {
+    if !(s.panel is .Files) || path.is_empty() || !path.ends_with("/") { return }
+    if !s.indexed_folder(path) {
+        return s.say("That folder changed. Pick another.", false)
+    }
+    if s.top != path || !s.sidebar { s.spaces.changes += 1 }
+    s.panel = .None
+    s.show_only(path)
+    s.go_beside(.Files)
+}
+
+fn State.open_result(mut s: State, beside: bool) needs { ui.WindowHost, std.sys.Fs } {
+    if s.pick >= s.items.len() { return }
+    if s.items[s.pick].to is .Saved(k) {
+        if k < s.discovery.saved.len() {
+            let search = s.discovery.saved[k].clone()
+            s.restore_research(Research { search })
+        }
+        return
+    }
+    let path = s.items[s.pick].path.clone()
+    if path.is_empty() { return }
+    if s.items[s.pick].to is .SearchIn { return s.focus_folder(path) }
+    if s.vault.find(path) is .None { return s.refresh_results() }
+    let at: Option<Research> = if s.panel is .Search { .Some(s.research()) } else { .None }
+    let line: Option<u64> = if s.items[s.pick].to is .Line { line, .. } { .Some(line) } else { .None }
+    if beside { s.open_beside(path, line) } else { s.visit(path, line) }
+    if s.has_doc() && s.docs[s.cur].path == path && at is .Some(r) {
+        if s.back.len() >= HISTORY_LIMIT { let _ = (try s.back.remove(0)).ok() }
+        s.back.push(Visit { path: "", line: 0, research: .Some(r.clone()) })
+    }
+}
+
+/// Build one preview when the selection or note changes. Arrowing through a list never
+/// opens another tab, changes history, reads from disk or saves an in-progress edit.
+fn State.settle_discovery(mut s: State) needs { ui.WindowHost } {
+    if !(s.panel is .Files | .Search) || s.pick >= s.items.len() {
+        if s.discovery.rendered is .Some(_) { s.discovery.preview = core.vault.Preview {}; s.discovery.rows.clear(); s.discovery.rendered = .None }
+        return
+    }
+    let path = s.items[s.pick].path.clone()
+    let item = s.items[s.pick]
+    let line: Option<u64> = if item.to is .Line { line, .. } && !item.excerpt.word.is_empty() { .Some(line) } else { .None }
+    let width = s.discovery_width()
+    // Changing the query can move the excerpt inside the same long line.
+    let key = PreviewKey { path: path.clone(), line, revision: s.news, width, excerpt: item.label.clone() }
+    if s.discovery.rendered == .Some(key.clone()) { return }
+    s.discovery.rendered = .Some(move key)
+    if item.to is .SearchIn {
+        s.discovery.preview = core.vault.Preview {}
+        s.discovery.rows.clear()
+        s.discovery.first_active = .None
+        if width < DISCOVERY_SIDE { return }
+        let area = s.search_area()
+        if s.catalog.children.get_view(path) is .Some(children) {
+            for child in children {
+                if !area.includes(child) { continue }
+                s.discovery.rows.push(PreviewRow { text: child[path.len()..child.len()-1].clone(), heading: true, active: false })
+                if s.discovery.rows.len() == 10 { return }
+            }
+        }
+        if s.catalog.files.get_view(path) is .Some(notes) {
+            for id in notes {
+                s.discovery.rows.push(PreviewRow { text: s.vault.notes[id.to_u64()].title.clone(), heading: false, active: false })
+                if s.discovery.rows.len() == 10 { return }
+            }
+        }
+        return
+    }
+    let tab = s.tab_at(path)
+    s.discovery.preview = if tab is .Some(i) && s.docs[i].dirty() {
+        core.vault.note_preview(s.docs[i].buf.text(), line)
+    } else { s.vault.preview(path, line) }
+    s.discovery.rows.clear()
+    s.discovery.first_active = .None
+    if width < DISCOVERY_SIDE { return }
+    for i in 0..s.discovery.preview.lines.len() {
+        let active = s.discovery.preview.active == .Some(i)
+        if active { s.discovery.first_active = .Some(s.discovery.rows.len()) }
+        let block = s.discovery.preview.blocks[i]
+        let heading = block is .Heading(_)
+        let prefix = match block {
+            .Task(c) => if s.tasks.settings.status(c).kind is .Done { "☑  " } else { "☐  " }
+            .Bullet | .Ordered => "•  "
+            .Quote(_) => "│  "
+            _ => ""
+        }
+        let source = if active && s.discovery.preview.lines[i].len() > 270 { s.items[s.pick].label.clone() } else { "$prefix${s.discovery.preview.lines[i]}" }
+        let face = if heading { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+        let rows = wrap(source, width - discovery_left(width) - 48.0, face, 14.0, mut s.ruler)
+        for row in rows { s.discovery.rows.push(PreviewRow { text: row.clone(), heading, active }) }
+    }
+}
+
+/// Names first, then paths. A `/` asks for folders, so then
+/// only whole paths count: `proj/gar` finds `Projects/Garden plan`.
+priv fn rank_catalog(names: [str], paths: [str], query: str, limit: u64) -> Vec<u32> {
+    let m = fuzzy.Matcher.new(.Smart)
+    let q = core.vault.bare(query)
+    let out: Vec<u32> = []
+    if !q.contains("/") { for r in m.rank_lines(q, names, limit, .Fuzzy) { out.push(r.index.to_u32()) } }
+    if out.len() == limit { return out }
+    let named: Set<u32> = Set.new()
+    for id in out { let _ = named.insert(id) }
+    for r in m.rank_lines(q, paths, limit, .Fuzzy) {
+        if out.len() < limit && !named.contains(r.index.to_u32()) { out.push(r.index.to_u32()) }
+    }
+    out
+}
+
+fn State.match_notes(s: State, query: str, limit: u64) -> Vec<u32> {
+    let n = s.catalog.note_count
+    rank_catalog(s.catalog.names.view_of()[..n], s.catalog.paths.view_of()[..n], query, limit)
+}
+
+fn State.note_item(s: State, id: u32) -> Item {
+    let path = s.vault.notes[id.to_u64()].path
+    let folder = (try std.path.parent(path)).ok() ?? ""
+    Item { label: s.vault.notes[id.to_u64()].title.clone(), detail: folder, path: path.clone(), to: .Note(id) }
+}
+
+/// Rank a bounded page after filtering. Keep explicit link completions independent of picker scopes.
+priv fn State.quick_matches(s: State, area: core.vault.SearchArea, limit: u64) -> Vec<u32> {
+    let count = s.catalog.note_count
+    let n = if s.query.trim().is_empty() { count } else { s.catalog.names.len() }
+    if area.folder.is_empty() && area.excluded.is_empty() {
+        return rank_catalog(s.catalog.names.view_of()[..n], s.catalog.paths.view_of()[..n], s.query, limit)
+    }
+    let ids = [i for i in 0..count if area.includes(s.vault.notes[i].path)]
+    for i in count..n {
+        let path = "${s.catalog.folders[i-count]}/"
+        if area.includes(path) { ids.push(i) }
+    }
+    let names = [s.catalog.names[i].clone() for i in ids]
+    let paths = [s.catalog.paths[i].clone() for i in ids]
+    let hits = rank_catalog(names, paths, s.query, limit)
+    [ids[h.to_u64()].to_u32() for h in hits]
+}
+
+fn State.offer_quick(mut s: State, mut out: Vec<Item>) {
+    let area = s.search_area()
+    let limit = s.discovery.quick_limit
+    let seen: Set<u32> = Set.new()
+    s.discovery.more = false
+    if s.query.trim().is_empty() {
+        for visit in s.places.recent {
+            let path = visit.path
+            if path == s.here() { continue }
+            if area.includes(path) && s.vault.find(path) is .Some(id) && seen.insert(id) {
+                if out.len() >= limit { s.discovery.more = true; return }
+                out.push(s.note_item(id))
+            }
+        }
+    }
+    for id in s.quick_matches(area, limit + 1) {
+        if !seen.insert(id) { continue }
+        if out.len() >= limit { s.discovery.more = true; break }
+        if id.to_u64() >= s.catalog.note_count {
+            let folder = s.catalog.folders[id.to_u64() - s.catalog.note_count]
+            let name = std.path.file_name(folder) ?? folder
+            out.push(Item { label: name.clone(), path: "$folder/", detail: std.path.parent(folder) ?? "", to: .SearchIn })
+        } else { out.push(s.note_item(id)) }
+    }
+}
+
+fn State.offer_scopes(s: State, mut out: Vec<Item>) {
+    let folders = s.folders()
+    let names = [core.vault.bare(f) for f in folders]
+    let q = core.vault.bare(s.query)
+    let m = fuzzy.Matcher.new(.Smart)
+    for r in m.rank_lines(q, names, names.len(), .Fuzzy) {
+        let path = folders[r.index].clone()
+        let label = if s.discovery.excluded.contains("$path/") { "Hidden from everyday" } else { "" }
+        out.push(Item { label: path.clone(), path: "$path/", detail: label, to: .SearchIn })
+    }
+}

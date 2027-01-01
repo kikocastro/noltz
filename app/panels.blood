@@ -1,0 +1,257 @@
+namespace app
+
+// ---- Panels
+
+pub fn State.show_panel(mut s: State, p: Panel) {
+    if s.panel == p { s.panel = .None; return }
+    if p is .Search { let was = s.discovery.last.clone(); return s.restore_research(was) }
+    if p is .Files { s.discovery.quick = SavedSearch {}; s.discovery.quick_limit = 60 }
+    s.panel = p
+    s.complete = .None
+    s.query = if p is .Find { s.find.clone() } else { "" }
+    s.fill_items()
+}
+
+pub fn State.fill_items(mut s: State) {
+    s.pick = 0
+    s.pick_scroll = 0.0
+    let out: Vec<Item> = []
+    match s.panel {
+        .Files => s.offer_quick(mut out)
+        .SearchFolders => s.offer_scopes(mut out)
+        .Commands => s.offer_commands(mut out)
+        .Shortcuts => s.offer_shortcuts(mut out)
+        .TaskList => s.offer_tasks(mut out)
+        .Links => {
+            let q = core.vault.bare(s.query.trim())
+            for l in s.links {
+                let title = s.vault.notes[l.note.to_u64()].title
+                if core.vault.bare("$title ${l.text}").contains(q) { out.push(Item { label: l.text.trim().clone(), detail: s.vault.notes[l.note.to_u64()].path.clone(), path: s.vault.notes[l.note.to_u64()].path.clone(), to: .Line { note: l.note, line: l.line.to_u64() } }) }
+            }
+        }
+        .Search => s.offer_research(mut out)
+        .NewNote => { if s.query.trim().ends_with("/") { out.push(Item { label: "Type a name for the note in ${s.query.trim()}", detail: "", to: .Info }) } else if !s.query.trim().is_empty() { let q = s.query.trim().clone(); out.push(Item { label: "Create “$q”", detail: "", to: .Create }) } }
+        .Rename => {
+            let q = s.query.trim().clone()
+            if q.contains("/") {
+                out.push(Item { label: "A name cannot hold “/”. To change folder, use Move note to folder.", detail: "", to: .Info })
+            } else if !q.is_empty() {
+                out.push(Item { label: "Rename to “$q”", detail: folder_of(s.subject), to: .Rename })
+            }
+        }
+        .MoveTo => {
+            let here = folder_of(s.subject)
+            let folders = s.folders()
+            let q = typed_folder(s.query)
+            if q.is_empty() && !here.is_empty() { out.push(Item { label: "Top of the vault", detail: "", to: .IntoTop }) }
+            let m = fuzzy.Matcher.new(.Smart)
+            let names = [core.vault.bare(f) for f in folders]
+            let order: Vec<u64> = if q.is_empty() { [i for i in 0..folders.len()] } else { [r.index for r in m.rank_lines(core.vault.bare(q), names, 60, .Fuzzy)] }
+            for k in order { if folders[k] != here { out.push(Item { label: folders[k].clone(), detail: "", to: .Into }) } }
+            if !q.is_empty() && !folders.contains(q) { out.push(Item { label: "New folder “$q”", detail: "", to: .IntoNew }) }
+        }
+        .Unseen => {
+            let q = core.vault.bare(s.query.trim())
+            for k in 0..s.vault.skipped.len() {
+                let path = s.vault.skipped[k].path
+                if !core.vault.bare(path).contains(q) { continue }
+                let label = if s.vault.skipped[k].why is .Unfinished { "Recover $path" } else { path.clone() }
+                out.push(Item { label, detail: s.vault.skipped[k].why.text(), to: .Unseen(k) })
+            }
+        }
+        .Template => {
+            let ids = s.daily.template_notes(s.vault)
+            let m = fuzzy.Matcher.new(.Smart)
+            let names = [s.catalog.names[id.to_u64()].clone() for id in ids]
+            let order: Vec<u64> = if s.query.trim().is_empty() { [i for i in 0..ids.len()] } else { [r.index for r in m.rank_lines(core.vault.bare(s.query), names, 60, .Fuzzy)] }
+            for k in order {
+                let n = ids[k].to_u64()
+                out.push(Item { label: s.vault.notes[n].title.clone(), detail: folder_of(s.vault.notes[n].path), path: s.vault.notes[n].path.clone(), to: .Template(ids[k]) })
+            }
+            if ids.is_empty() { out.push(Item { label: "No notes in the template folder “${s.daily.templates}”", detail: "", to: .Info }) }
+        }
+        .AddProp => s.offer_prop(mut out)
+        .Spaces | .WhichSpace | .NameSpace | .DropSpace | .FindSpace => s.offer_spaces(mut out)
+        .Outline => s.offer_headings(mut out)
+        .Safety => out = s.safety.rows.clone()
+        .Settings => {
+            let d = s.daily
+            let ours = d.from == core.daily.FILE || s.daily_bad.contains(core.daily.FILE)
+            out.push(Item { label: if ours { "Edit ${core.daily.FILE}" } else { "Create ${core.daily.FILE} in this folder to change these" }, detail: "", to: .Confirm })
+            if !s.daily_bad.is_empty() {
+                out.push(Item { label: s.daily_bad.clone(), detail: "", to: .Info })
+            } else {
+                out.push(Item { label: "Daily notes folder", detail: or_none(d.folder, "Top of the vault"), to: .Info })
+                out.push(Item { label: "Daily note name", detail: d.format.clone(), to: .Info })
+                out.push(Item { label: "Daily note template", detail: or_none(d.template, "None"), to: .Info })
+                out.push(Item { label: "Template folder", detail: or_none(d.templates, "Top of the vault"), to: .Info })
+            }
+        }
+        .Review => { if s.plan is .Some(plan) { s.list_changes(plan, mut out) } }
+        .Trash => {
+            let title = s.title_of(s.subject)
+            let links = if s.vault.find(s.subject) is .Some(id) { s.vault.backlinks(id) } else { [] }
+            // Its links to itself go with it.
+            links.retain { l => s.vault.notes[l.note.to_u64()].path != s.subject }
+            let detail = if links.is_empty() { "" } else { "Breaks links on ${count(links.len(), "line")}" }
+            out.push(Item { label: "Move “$title” to Trash", detail, to: .Confirm })
+            for l in links {
+                out.push(Item { label: l.text.trim().clone(), detail: "${s.vault.notes[l.note.to_u64()].title}, line ${l.line + 1}", to: .Info })
+            }
+        }
+        _ => {}
+    }
+    s.items = move out
+}
+
+/// What confirming `plan` does, then each link as it is and as it will be.
+priv fn State.list_changes(s: State, plan: core.vault.MovePlan, mut out: Vec<Item>) {
+    let notes: Set<str> = Set.new()
+    for e in plan.links { let _ = notes.insert(e.path.clone()) }
+    out.push(Item { label: "Move to ${plan.to}", detail: "${count(plan.links.len(), "link")} in ${count(notes.len(), "note")}", to: .Confirm })
+    for e in plan.links {
+        out.push(Item { label: "${e.before}  →  ${e.after}", detail: "${s.title_of(e.path)}, line ${e.line + 1}", to: .Info })
+    }
+}
+
+priv fn or_none(text: str, none: str) -> str { if text.is_empty() { none.clone() } else { text.clone() } }
+
+fn State.accept(mut s: State) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    if s.panel is .Files | .Search { return s.open_result(false) }
+    if s.panel is .Find { s.find_step(true); return }
+    if s.pick >= s.items.len() { return }
+    let to = s.items[s.pick].to
+    if to is .Info { return }
+    let dest = s.items[s.pick].path.clone()
+    if to is .Note(_) | .Line { .. } | .Template(_) && s.vault.find(dest) is .None { s.refresh_results(); return }
+    let label = s.items[s.pick].label.clone()
+    let query = s.query.trim().clone()
+    let was = s.panel
+    s.panel = .None
+    match to {
+        .Note(_) => s.visit(dest, .None)
+        .Line { line, .. } => s.visit(dest, .Some(line))
+        .Heading(line) => s.go_to_heading(line)
+        .Cmd(c) => {
+            s.note_recent(c)
+            let at = s.on_note.clone()
+            // Only the ⌘/ sheet lists those too.
+            if at is .None && !s.has_doc() && c.needs_note() { s.say("No note is open", false) } else { s.run_at(c, at) }
+        }
+        .Create => s.create_note(query)
+        .Rename => s.rename_to(query)
+        .Into => s.start_move(in_folder(label, s.subject))
+        .IntoNew => s.start_move(in_folder(typed_folder(query), s.subject))
+        .IntoTop => s.start_move(in_folder("", s.subject))
+        .AddProp => s.add_prop(query)
+        .Unseen(k) => s.open_unseen(k)
+        .Safety(choice) => s.pick_safety(choice)
+        .Space(row) => s.pick_space(row, query)
+        .Task(k) => { let spot = s.tasks.picks[k].clone(); s.visit(spot.path, .Some(spot.line)) }
+        .Template(_) => s.insert_template(dest)
+        .Confirm => match was {
+            .Trash => s.trash_note()
+            .Settings => s.edit_settings()
+            _ => s.finish_move()
+        }
+        .SearchIn => {
+            s.step_back()
+            s.discover(.Folder("$label/"))
+        }
+        .Info | .Block(_) | .Saved(_) => {}
+    }
+}
+
+/// Finds every match of `find` in the open note, ignoring case and accents.
+pub fn State.find_all(mut s: State) {
+    s.found.clear()
+    if !s.has_doc() || s.find.is_empty() { return }
+    let want = core.vault.bare(s.find)
+    for n in 0..s.docs[s.cur].buf.line_count() {
+        if !s.markdown { let found = std.mem.take(mut s.found); s.find_seen(n, want, mut found); s.found = move found; continue }
+        for (a, z) in core.vault.find_bare(s.docs[s.cur].buf.line(n).to_owned(), want) {
+            s.found.push(core.buffer.Sel { anchor: core.buffer.Pos { line: n, col: a }, head: core.buffer.Pos { line: n, col: z } })
+        }
+    }
+}
+
+fn State.find_step(mut s: State, forward: bool) needs { ui.WindowHost } {
+    if s.find.is_empty() { if !(s.panel is .Find) { s.show_panel(.Find) }; return }
+    // Only the open field keeps the matches current.
+    if !(s.panel is .Find) { s.find_all() }
+    if s.found.len() == 0 { return s.say("“${s.find}” is not in this note", false) }
+    let here = s.docs[s.cur].buf.sel.head
+    let n = s.found.len()
+    let k: u64 = if forward { 0 } else { n - 1 }
+    if forward {
+        while k < n && s.found[k].head <= here { k += 1 }
+        if k == n { k = 0 }
+    } else {
+        while k > 0 && s.found[k].head >= here { k -= 1 }
+        if s.found[k].head >= here { k = n - 1 }
+    }
+    let f = s.found[k]
+    s.unfold_for(f.head.line)
+    s.docs[s.cur].buf.set_caret(f.anchor, false)
+    s.docs[s.cur].buf.set_caret(f.head, true)
+    s.reveal(false)
+}
+
+/// Which match is selected, counted from 1.
+pub fn State.found_at(s: State) -> Option<u64> {
+    if !s.has_doc() { return .None }
+    for k in 0..s.found.len() { if s.found[k] == s.docs[s.cur].buf.sel { return .Some(k + 1) } }
+    .None
+}
+
+/// Opens or updates the `/` menu, or the picker for notes while the caret is inside an unfinished `[[`;
+/// after `![[` it has images first, then notes to embed. `typed` is what just went in.
+pub fn State.suggest(mut s: State, typed: str) {
+    if s.vault.read_only || s.offer_blocks(typed) || s.offer_languages(false) { return }
+    let p = s.docs[s.cur].buf.sel.head
+    let line = s.docs[s.cur].buf.line(p.line)
+    let before = line[..p.col]
+    let at = std.u64.MAX
+    let from: u64 = 0
+    loop {
+        let hit = before.find_from("[[", from) catch { std.NotFound {} => std.u64.MAX }
+        if hit == std.u64.MAX { break }
+        at = hit + 2
+        from = hit + 2
+    }
+    if at == std.u64.MAX || before[at..].contains("]]") || before[at..].contains("|") { s.complete = .None; return }
+    let q = before[at..].clone()
+    let image = at > 2 && before.byte(at - 3) == '!'
+    let notes = s.match_notes(q, 7)
+    // Both kinds have room, however many images there are.
+    let items: Vec<Item> = if image { s.match_pictures(q, 7 - std.num.min(notes.len(), 3)) } else { [] }
+    for id in notes { if items.len() < 7 { items.push(s.note_item(id)) } }
+    s.complete = if items.is_empty() { .None } else { .Some(Complete { from: at, items: move items }) }
+}
+
+fn State.take_suggestion(mut s: State) needs { ui.WindowHost } {
+    let .Some(c) = s.complete.clone() else { return }
+    s.complete = .None
+    if c.menu { if c.items[c.pick].to is .Block(k) { s.take_row(k) }; return }
+    if c.language { return s.take_language(c.items[c.pick].label) }
+    let i = s.cur
+    let p = s.docs[i].buf.sel.head
+    let line = s.docs[i].buf.line(p.line)
+    if p.col > line.len() || c.from < 2 || c.from > p.col || line[c.from - 2..c.from] != "[[" { return }
+    let image = c.from >= 3 && line.byte(c.from - 3) == '!'
+    let until = if line[p.col..].starts_with("]]") { p.col + 2 } else { p.col }
+    let path = c.items[c.pick].path.clone()
+    let link = ""
+    if c.items[c.pick].to is .Note(_) {
+        let .Some(id) = s.vault.find(path) else { return s.say("The note moved. Pick it again.", true) }
+        link = s.vault.link_to(id, "")
+        if image { link = "!$link" }
+    } else {
+        if !image || !s.vault.pictures.contains(path) { return s.say("The image moved. Pick it again.", true) }
+        link = s.vault.embed(path, s.docs[i].path)
+    }
+    let start = core.buffer.Pos { line: p.line, col: c.from - (if image { 3 } else { 2 }) }
+    let end = core.buffer.Pos { line: p.line, col: until }
+    // A literal splice keeps already formatted Markdown intact in rich mode.
+    s.edited(s.docs[i].buf.splice(start, end, link))
+}

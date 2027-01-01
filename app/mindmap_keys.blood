@@ -1,0 +1,532 @@
+/// The keyboard on a mind map that fills the window. On the page the keyboard stays in the text; ⇧⌘↩ opens the
+/// map of the caret, and Escape goes back there.
+///
+/// It is in one of three parts: the cards, the panel at the left, and the list of what the chosen card is linked
+/// to. ⇥ goes round them. In each, the arrows move, Enter opens or does what is marked, typing searches the
+/// cards, and Escape goes back one step. The larger view has the keyboard all the while, but for the two text
+/// fields of the panel.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum MapPart { Cards, Panel, Links }
+
+pub struct MapKeys {
+    pub part: MapPart = .Cards
+    /// Keys were used last, and not the mouse, so what they are on is marked.
+    pub on: bool = false
+    /// What is marked in the panel: its place in `rail_items`, and its text, since places change.
+    item: u64 = 0, text: str = ""
+    /// What is marked in the list of links: its two buttons, then the rows of `link_rows`.
+    pub link: u64 = 0
+    /// The card that was chosen last, from where the arrows go on.
+    pub last: str = ""
+    /// The panel was closed before the keyboard went there, and closes again after.
+    lent: bool = false
+    /// The search was typed here, so Escape clears it before it closes the map.
+    typed: bool = false
+    /// The search field has the keyboard, or is about to.
+    pub seek: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Way { Left, Right, Up, Down, First, Last, PageUp, PageDown }
+
+@derive(Eq)
+pub enum MapKey {
+    Go(Way), Press
+    /// Closes or opens the branch of the card.
+    Turn
+    /// To the next part, or the one before.
+    Round(bool)
+    Type(str)
+    /// From a text field: to the first card found, to what is below it, or back to the cards.
+    Found, Below, Back
+    /// Shows or hides the panel.
+    Panel
+    Zoom(bool)
+}
+
+/// Room kept around the chosen card.
+priv const NEAR: f32 = 12.0
+
+// ---- Input
+
+fn wide_key(id: u64, key: ui.KeyIn, mods: ui.Mods) -> ui.Reply<Msg> {
+    if key is .Escape { return .Send(.Dismiss) }
+    if mods.cmd || mods.ctrl || mods.opt { return .Pass }
+    let act: MapMsg = if mods.shift {
+        match key {
+            .Left => .Pan { dx: 60.0, dy: 0.0 }, .Right => .Pan { dx: -60.0, dy: 0.0 }, .Up => .Pan { dx: 0.0, dy: 60.0 }, .Down => .Pan { dx: 0.0, dy: -60.0 }
+            .Tab => .Key(.Round(false))
+            _ => return .Take
+        }
+    } else {
+        match key {
+            .Left => .Key(.Go(.Left)), .Right => .Key(.Go(.Right)), .Up => .Key(.Go(.Up)), .Down => .Key(.Go(.Down))
+            .Home => .Key(.Go(.First)), .End => .Key(.Go(.Last)), .PageUp => .Key(.Go(.PageUp)), .PageDown => .Key(.Go(.PageDown))
+            .Enter => .Key(.Press), .Space => .Key(.Turn), .Tab => .Key(.Round(true))
+            _ => return .Take
+        }
+    }
+    .Send(.Map { id, cam: 1, act: move act })
+}
+
+/// Shortcuts of the larger view.
+fn wide_keys(mut v: ui.View<Msg>, id: u64) {
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: '0' }, cmd, .Map { id, cam: 1, act: .Fit })
+    v.key(.Char { ch: '=' }, cmd, .Map { id, cam: 1, act: .Key(.Zoom(true)) })
+    v.key(.Char { ch: '+' }, ui.Mods { cmd: true, shift: true }, .Map { id, cam: 1, act: .Key(.Zoom(true)) })
+    v.key(.Char { ch: '-' }, cmd, .Map { id, cam: 1, act: .Key(.Zoom(false)) })
+    v.key(.Char { ch: '\\' }, cmd, .Map { id, cam: 1, act: .Key(.Panel) })
+    let menu = parse_keys(Cmd.ShowMenu.keys())
+    v.key(menu.key(), menu.mods, .Run(.ShowMenu))
+}
+
+/// What leaves a text field of the panel, besides Enter and Escape.
+fn field_keys(mut v: ui.View<Msg>, id: u64) {
+    for k in [ui.KeyIn.Down, .Tab] { v.on_key(k, ui.Mods {}, .Map { id, cam: 1, act: .Key(.Below) }) }
+    v.on_key(.Up, ui.Mods {}, .Map { id, cam: 1, act: .Key(.Back) })
+    v.on_key(.Tab, ui.Mods { shift: true }, .Map { id, cam: 1, act: .Key(.Back) })
+}
+
+/// The shortcut to show with the name of a button of a map.
+fn keys_for(m: Msg) -> str {
+    match m {
+        .Dismiss => "esc", .Graph(.Fit) => "⌘0"
+        .Map { cam: 1, act: .Fit, .. } => "⌘0"
+        .Map { cam: 1, act: .Rail, .. } => "⌘\\"
+        .Map { act: .Enlarge, .. } => Cmd.Enlarge.keys()
+        _ => ""
+    }
+}
+
+/// The mouse takes over: nothing is marked, and Escape means what it does for the mouse.
+fn MapView.by_mouse(mut v: MapView, cam: u64, m: MapMsg) {
+    if cam != 1 { return }
+    if m is .Find(_) { v.keys.typed = true; return }
+    if m is .Hover { .. } | .Up | .Leave | .Zoom { .. } | .Pan { .. } | .Fit | .ScrollList(_) | .ScrollRail(_) | .Name(_) | .NameDone | .NameStop { return }
+    v.keys.on = false
+    v.keys.part = .Cards
+    v.keys.seek = false
+    v.keys.lent = false
+}
+
+// ---- What is marked
+
+fn MapView.lit_card(v: MapView, i: u64) -> bool { v.keys.on && v.keys.part is .Cards && v.graph.nodes[i].path == v.chosen }
+
+fn MapView.lit_item(v: MapView, items: Vec<RailItem>) -> Option<u64> { if v.keys.on && v.keys.part is .Panel { v.item_at(items) } else { .None } }
+
+fn MapView.lit_link(v: MapView, rows: Vec<LinkRow>) -> Option<u64> { if v.keys.on && v.keys.part is .Links { .Some(std.num.min(v.keys.link, rows.len() + 1)) } else { .None } }
+
+fn ring(r: ui.Rect, radius: f32, p: Palette, mut v: ui.View<Msg>) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: r.x - 4.0, y: r.y - 4.0, w: r.w + 8.0, h: r.h + 8.0 }, fill: ui.Color.clear(), radius: radius + 4.0, border_w: 2.0, border_color: p.accent })
+}
+
+/// `button` that can be marked.
+fn ringed_button(p: Palette, key: str, text: str, lit: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.active), hover_bg: .Some(p.select), radius: 7.0, pad: ui.Insets.xy(12.0, 6.0), color: .Some(p.text), font: font(12.5, ui.FACE_MEDIUM), border_w: if lit { 1.5 } else { 0.0 }, border: .Some(p.accent) })
+    v.button_styled(key, text, st, move msg)
+}
+
+// ---- Cards
+
+/// The cards that the arrows go to, from top to bottom in each column: those found, if something is searched for.
+priv fn MapView.stops(v: MapView) -> Vec<u64> {
+    if v.find.trim().is_empty() { return v.placed.shown.clone() }
+    let .Some(on) = v.lit else { return v.placed.shown.clone() }
+    [i for i in v.placed.shown if on[i]]
+}
+
+/// Whether node `i` has a branch to close or open.
+priv fn MapView.can_turn(v: MapView, i: u64) -> bool {
+    if v.chart is .Some(c) { for r in c.rows { if r.node == i { return r.has_kids } } }
+    !v.graph.nodes[i].kids.is_empty()
+}
+
+priv fn MapView.choose(mut v: MapView, i: u64) {
+    v.chosen = v.graph.nodes[i].path.clone()
+    v.keys.last = v.chosen.clone()
+    v.keys.link = 0
+    v.list_y = 0.0
+    v.light()
+    v.bring_card()
+}
+
+/// The chosen card, if it shows; else the one that was, or the first, which gets chosen. `.None` if there are none.
+/// The flag says whether it was chosen already.
+priv fn MapView.start_card(mut v: MapView) -> Option<(u64, bool)> {
+    let all = v.stops()
+    if all.is_empty() { return .None }
+    if v.graph.find(v.chosen) is .Some(i) && all.contains(i) { return .Some((i, true)) }
+    let to = if v.graph.find(v.keys.last) is .Some(i) && all.contains(i) { i } else { all[0] }
+    v.choose(to)
+    .Some((to, false))
+}
+
+/// To the card next to the chosen one. A chart is a list, where ← and → close and open.
+priv fn MapView.step_card(mut v: MapView, w: Way, still: bool, now_ns: u64) {
+    let .Some((i, chosen)) = v.start_card() else { return }
+    if !chosen { return }
+    let all = v.stops()
+    let here = v.placed.spots[i]
+    let free = v.mode is .Causal
+    if free && v.find.trim().is_empty() && w is .Left | .Right | .Up | .Down {
+        if v.toward(i, w) is .Some(k) { v.choose(k) }
+        return
+    }
+    if w is .Left | .Right {
+        let right = w is .Right
+        let shut = v.closed.contains(v.graph.nodes[i].path)
+        let list = v.mode is .Gantt
+        if v.can_turn(i) && shut == right && (list || right && v.mode is .Map) { v.toggle(i, still, now_ns); return v.bring_card() }
+        if v.beside_card(i, right, all) is .Some(k) { v.choose(k) }
+        return
+    }
+    // Of its column, or all that were found.
+    let row: Vec<u64> = if !free && v.find.trim().is_empty() { [k for k in all if (v.placed.spots[k].x - here.x).abs() < 1.0] } else { all.clone() }
+    let n = row.len()
+    let at: u64 = 0
+    while at + 1 < n && row[at] != i { at += 1 }
+    v.choose(row[match w {
+        .Up => (at + n - 1) % n, .Down => (at + 1) % n
+        .PageUp => at - std.num.min(at, PAGE_ROWS), .PageDown => std.num.min(at + PAGE_ROWS, n - 1)
+        .Last => n - 1, _ => 0
+    }])
+}
+
+/// The card that → or ← goes to: one it is linked to, else the nearest in the next column.
+priv fn MapView.beside_card(v: MapView, i: u64, right: bool, all: Vec<u64>) -> Option<u64> {
+    let n = v.graph.nodes[i]
+    if v.mode is .Gantt {
+        if !right { return if n.parent is .Some(p) && all.contains(p) { .Some(p) } else { .None } }
+        for k in all { if v.graph.nodes[k].parent == .Some(i) { return .Some(k) } }
+        return .None
+    }
+    let here = v.placed.spots[i]
+    let best: Option<u64> = .None
+    let least: f64 = 0.0
+    for k in all {
+        let q = v.placed.spots[k]
+        let dx = if right { q.x - here.x } else { here.x - q.x }
+        if dx < 1.0 { continue }
+        let linked = v.mode is .Map && for w in v.placed.wires { if w.from == i && w.to == k || w.from == k && w.to == i { break true } } else { false }
+        // Columns count before rows, and links before both.
+        let far = dx * 1.0e6 + (q.y + q.h / 2.0 - here.y - here.h / 2.0).abs() + (if linked { 0.0 } else { 1.0e12 })
+        if best is .None || far < least { best = .Some(k); least = far }
+    }
+    best
+}
+
+/// Moves the map just enough to show the chosen card between the panel and the list of its links.
+fn MapView.bring_card(mut v: MapView) {
+    let .Some(i) = v.graph.find(v.chosen) else { return }
+    if !v.placed.shown.contains(i) { return }
+    let c = v.cams[1]
+    if c.w <= 0.0 { return }
+    let q = v.placed.spots[i]
+    let left = v.rail_w(1) + NEAR
+    let right = c.w - LIST_W_MAP - 8.0 - NEAR
+    if right - left < 120.0 { right = c.w - NEAR }
+    // A row of a chart is as wide as the chart.
+    let dx = if v.chart is .Some(_) { 0.0 } else { into(c.x + q.x.to_f32() * c.k, q.w.to_f32() * c.k, left, right) }
+    let dy = into(c.y + q.y.to_f32() * c.k, q.h.to_f32() * c.k, NEAR, c.h - 44.0)
+    if dx == 0.0 && dy == 0.0 { return }
+    v.pan(1, dx, dy)
+    // Not by hand: the map still fits itself to the window.
+    v.cams[1].moved = c.moved
+}
+
+/// How far to move what is at `at`, `size` long, to have it between `lo` and `hi`; its start, if it is longer.
+priv fn into(at: f32, size: f32, lo: f32, hi: f32) -> f32 { if at < lo || size > hi - lo { lo - at } else if at + size > hi { hi - at - size } else { 0.0 } }
+
+// ---- The panel
+
+/// Opens or closes it. The map only moves if nobody moved it before.
+priv fn MapView.set_panel(mut v: MapView, on: bool) {
+    if v.has_rail(1) == on { return }
+    v.rail[1] = .Some(on)
+    if !v.cams[1].moved { v.cams[1].refit = true }
+}
+
+/// From the panel or its search field to the cards.
+priv fn MapView.leave_panel(mut v: MapView) {
+    if v.keys.lent && v.find.trim().is_empty() { v.set_panel(false); v.keys.lent = false }
+    v.keys.part = .Cards
+    v.keys.seek = false
+    v.asking = false
+    v.bring_card()
+}
+
+priv fn RailItem.can_press(t: RailItem) -> bool { t.what is .Do { .. } | .Name }
+priv fn RailItem.text(t: RailItem) -> str { match t.what { .Do { text, .. } => text.clone(), _ => "" } }
+
+/// The marked item: the one at the same place, else the nearest with the same text, else the nearest.
+priv fn MapView.item_at(v: MapView, items: Vec<RailItem>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: u64 = 0
+    for k in 0..items.len() {
+        if !items[k].can_press() { continue }
+        let far = (if k > v.keys.item { k - v.keys.item } else { v.keys.item - k }) + (if items[k].text() == v.keys.text { 0 } else { 100_000 })
+        if best is .None || far < least { best = .Some(k); least = far }
+    }
+    best
+}
+
+priv fn MapView.mark_item(mut v: MapView, items: Vec<RailItem>, k: u64) {
+    v.keys.item = k
+    v.keys.text = items[k].text()
+    // Whole, and with the heading above it.
+    let room = v.cams[1].h - 16.0 - RAIL_TOP - 10.0
+    let full = items[items.len() - 1].y + CHIP_H + 2.0
+    let y = items[k].y
+    v.rail_y = std.num.min(v.rail_y, std.num.max(0.0, full - room))
+    if y + items[k].h > v.rail_y + room { v.rail_y = y + items[k].h - room }
+    if y - 20.0 < v.rail_y { v.rail_y = std.num.max(0.0, y - 20.0) }
+}
+
+/// The item that `w` goes to from `at`. `.None`: up from the first line, to the search field.
+priv fn item_from(items: Vec<RailItem>, at: u64, w: Way) -> Option<u64> {
+    let all = [k for k in 0..items.len() if items[k].can_press()]
+    let n = all.len()
+    let i: u64 = 0
+    while i + 1 < n && all[i] != at { i += 1 }
+    match w {
+        .Left => .Some(all[i - std.num.min(i, 1)]), .Right => .Some(all[std.num.min(i + 1, n - 1)])
+        .First => .Some(all[0]), .Last => .Some(all[n - 1])
+        .PageUp => .Some(all[i - std.num.min(i, PAGE_ROWS)]), .PageDown => .Some(all[std.num.min(i + PAGE_ROWS, n - 1)])
+        .Up | .Down => {
+            // The nearest line that way, and there what is nearest across.
+            let down = w is .Down
+            let best: Option<u64> = .None
+            let least: f32 = 0.0
+            for k in all {
+                let dy = if down { items[k].y - items[at].y } else { items[at].y - items[k].y }
+                if dy < 1.0 { continue }
+                let far = dy * 1000.0 + (items[k].x - items[at].x).abs()
+                if best is .None || far < least { best = .Some(k); least = far }
+            }
+            if best is .None && down { .Some(all[0]) } else { best }
+        }
+    }
+}
+
+// ---- The list of links
+
+/// Whether the keyboard stops at row `k` of the list. At a heading it does not.
+priv fn LinkRow.is_stop(r: LinkRow) -> bool { r.node is .Some(_) || !r.note.is_empty() }
+
+priv fn MapView.step_link(mut v: MapView, w: Way) {
+    let .Some(i) = v.graph.find(v.chosen) else { return }
+    let rows = link_rows(v, i)
+    let all: Vec<u64> = if v.can_focus() { [0, 1] } else { [0] }
+    for k in 0..rows.len() { if rows[k].is_stop() { all.push(k + 2) } }
+    let n = all.len()
+    let at: u64 = 0
+    while at + 1 < n && all[at] != v.keys.link { at += 1 }
+    let to = all[match w {
+        .Up | .Left => (at + n - 1) % n, .Down | .Right => (at + 1) % n
+        .PageUp => at - std.num.min(at, PAGE_ROWS), .PageDown => std.num.min(at + PAGE_ROWS, n - 1)
+        .First => 0, .Last => n - 1
+    }]
+    v.keys.link = to
+    if to < 2 { v.list_y = 0.0; return }
+    // Whole rows, with the heading above.
+    let k = to - 2
+    let fits = std.num.max(1, (links_room(rows.len().to_f32() * LIST_ROW, v.cams[1].h) / LIST_ROW).to_u64())
+    let first = std.num.min((v.list_y / LIST_ROW).to_u64(), rows.len() - std.num.min(rows.len(), fits))
+    if k >= first + fits { first = k + 1 - fits }
+    let top = if k > 0 && !rows[k - 1].is_stop() && fits > 1 { k - 1 } else { k }
+    if top < first { first = top }
+    v.list_y = first.to_f32() * LIST_ROW
+}
+
+// ---- Messages
+
+fn State.map_key(mut s: State, m: u64, move k: MapKey) needs { ui.WindowHost, std.sys.Fs } {
+    // What the mouse rests on would stay lit instead.
+    if s.maps[m].hover is .Some(_) { s.maps[m].hover = .None; s.maps[m].light() }
+    // Keys that a text field has no use for come here too.
+    if (k is .Go(_) | .Press | .Turn | .Round(_)) && s.maps[m].keys.seek { return }
+    s.maps[m].keys.on = true
+    match move k {
+        .Go(w) => {
+            s.maps[m].asking = false
+            match s.maps[m].keys.part {
+                .Cards => s.maps[m].step_card(w, s.still, s.now_ns)
+                .Links => s.maps[m].step_link(w)
+                .Panel => {
+                    let items = s.maps[m].rail_items(s.map_shut(m))
+                    let .Some(at) = s.maps[m].item_at(items) else { return }
+                    if item_from(items, at, w) is .Some(to) { s.maps[m].mark_item(items, to) } else { s.seek_card(m) }
+                }
+            }
+        }
+        .Press => s.press_marked(m)
+        .Turn => {
+            if !(s.maps[m].keys.part is .Cards) { return s.press_marked(m) }
+            let .Some((i, chosen)) = s.maps[m].start_card() else { return }
+            if chosen && s.maps[m].can_turn(i) { s.maps[m].toggle(i, s.still, s.now_ns); s.maps[m].bring_card() }
+        }
+        .Round(on) => s.next_part(m, on)
+        .Type(t) => {
+            if t.trim().is_empty() && s.maps[m].find.is_empty() { return }
+            s.maps[m].find.push(t)
+            s.maps[m].keys.typed = true
+            s.maps[m].light()
+            s.seek_card(m)
+        }
+        .Found => {
+            if s.maps[m].find.trim().is_empty() { return s.back_to_cards(m) }
+            if s.maps[m].stops().is_empty() { return s.say("No card has “${s.maps[m].find.trim()}”", false) }
+            s.back_to_cards(m)
+            let _ = s.maps[m].start_card()
+        }
+        .Below => {
+            let naming = s.maps[m].naming is .Some(_) && !s.maps[m].keys.seek
+            let items = s.maps[m].rail_items(s.map_shut(m))
+            s.maps[m].keys.part = .Panel
+            s.maps[m].keys.seek = false
+            s.want_viewer = true
+            for n in 0..items.len() { if if naming { items[n].text() == "Save" } else { items[n].can_press() } { return s.maps[m].mark_item(items, n) } }
+        }
+        .Back => s.back_to_cards(m)
+        .Panel => {
+            let on = !s.maps[m].has_rail(1)
+            s.maps[m].keys.lent = false
+            if on { s.enter_panel(m) } else { s.maps[m].set_panel(false); s.back_to_cards(m) }
+        }
+        .Zoom(more) => {
+            let c = s.maps[m].cams[1]
+            let (x, y) = (c.w / 2.0, c.h / 2.0)
+            if s.maps[m].graph.find(s.maps[m].chosen) is .Some(i) && s.maps[m].placed.shown.contains(i) && s.maps[m].chart is .None {
+                let q = s.maps[m].placed.spots[i]
+                x = c.x + (q.x + q.w / 2.0).to_f32() * c.k
+                y = c.y + (q.y + q.h / 2.0).to_f32() * c.k
+            }
+            s.maps[m].zoom_at(1, x, y, if more { 1.25 } else { 0.8 })
+            s.maps[m].bring_card()
+        }
+    }
+}
+
+priv fn State.back_to_cards(mut s: State, m: u64) {
+    s.maps[m].leave_panel()
+    s.want_viewer = true
+}
+
+/// Puts the keyboard in the search field, opening the panel if need be.
+priv fn State.seek_card(mut s: State, m: u64) {
+    if !s.maps[m].has_rail(1) { s.maps[m].keys.lent = true; s.maps[m].set_panel(true) }
+    s.maps[m].asking = false
+    s.maps[m].keys.part = .Cards
+    s.maps[m].keys.seek = true
+    s.want_name = .Some((s.maps[m].id, 1))
+}
+
+priv fn State.enter_panel(mut s: State, m: u64) {
+    if !s.maps[m].has_rail(1) { s.maps[m].set_panel(true) }
+    s.maps[m].keys.part = .Panel
+    s.maps[m].keys.seek = false
+    s.want_viewer = true
+    let items = s.maps[m].rail_items(s.map_shut(m))
+    if s.maps[m].item_at(items) is .Some(k) { s.maps[m].mark_item(items, k) }
+}
+
+/// ⇥: the cards, the panel, the links of the chosen card, and round again.
+priv fn State.next_part(mut s: State, m: u64, on: bool) {
+    let linked = s.maps[m].graph.find(s.maps[m].chosen) is .Some(_)
+    let was = s.maps[m].keys.part
+    let to: MapPart = match was {
+        .Cards => if on || !linked { .Panel } else { .Links }
+        .Panel => if on && linked { .Links } else { .Cards }
+        .Links => if on { .Cards } else { .Panel }
+    }
+    if was is .Panel { s.maps[m].leave_panel() }
+    if to is .Panel {
+        s.maps[m].keys.lent = !s.maps[m].has_rail(1) || s.maps[m].keys.lent
+        return s.enter_panel(m)
+    }
+    s.maps[m].keys.part = to
+    if to is .Cards { s.maps[m].bring_card() }
+}
+
+/// Enter: does what a click on what is marked would, and leaves the keyboard there.
+priv fn State.press_marked(mut s: State, m: u64) needs { ui.WindowHost, std.sys.Fs } {
+    let id = s.maps[m].id
+    match s.maps[m].keys.part {
+        .Cards => if s.maps[m].start_card() is .Some((i, true)) { s.map_msg(id, 1, .OpenNote(s.maps[m].graph.nodes[i].path.clone())) }
+        .Links => {
+            let .Some(i) = s.maps[m].graph.find(s.maps[m].chosen) else { return }
+            let path = s.maps[m].graph.nodes[i].path.clone()
+            let k = s.maps[m].keys.link
+            if k == 0 { return s.map_msg(id, 1, .OpenNote(path)) }
+            if k == 1 {
+                s.map_msg(id, 1, .Focus(if s.maps[m].focus == path { "" } else { path.clone() }))
+                s.maps[m].choose(i)
+                s.maps[m].keys.on = true
+                s.maps[m].keys.part = .Links
+                s.maps[m].keys.link = 1
+                return
+            }
+            let rows = link_rows(s.maps[m], i)
+            if k - 2 < rows.len() && rows[k - 2].node is .Some(to) { s.maps[m].keys.part = .Cards; s.maps[m].choose(to) }
+        }
+        .Panel => {
+            let items = s.maps[m].rail_items(s.map_shut(m))
+            let .Some(k) = s.maps[m].item_at(items) else { return }
+            s.maps[m].mark_item(items, k)
+            if items[k].what is .Name { s.want_name = .Some((id, 1)); return }
+            let .Do { act, .. } = items[k].what else { return }
+            let keys = s.maps[m].keys.clone()
+            s.map_msg(id, 1, act.clone())
+            s.maps[m].keys = move keys
+            if s.maps[m].naming is .Some(_) {
+                // The field shows only where there is room for all of it.
+                let new = s.maps[m].rail_items(s.map_shut(m))
+                for n in 0..new.len() { if new[n].what is .Name { let y = new[n].y; let keep = s.maps[m].keys.clone(); s.maps[m].mark_item(new, std.num.min(n + 1, new.len() - 1)); s.maps[m].keys = move keep; if s.maps[m].rail_y > y - 20.0 { s.maps[m].rail_y = std.num.max(0.0, y - 20.0) }; break } }
+            }
+        }
+    }
+}
+
+/// Escape in the whole window: one step back. False if the map is to close.
+fn State.map_back(mut s: State, m: u64) -> bool {
+    if s.maps[m].keys.part is .Panel && s.maps[m].naming is .Some(_) { s.maps[m].naming = .None; return true }
+    if s.maps[m].keys.part is .Panel { s.back_to_cards(m); return true }
+    if s.maps[m].keys.part is .Links { s.maps[m].keys.part = .Cards; return true }
+    if !s.maps[m].chosen.is_empty() { s.choose_card(m, ""); return true }
+    if s.maps[m].keys.typed && !s.maps[m].find.is_empty() {
+        s.maps[m].find = ""
+        s.maps[m].keys.typed = false
+        s.back_to_cards(m)
+        s.maps[m].light()
+        return true
+    }
+    false
+}
+
+/// ⌥⌘↩ in the larger view: the menu of the chosen card, or of the map.
+fn State.open_map_menu(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    let id = if s.viewer is .Some(w) { w.map } else { 0 }
+    let .Some(m) = s.map_at(id) else { return }
+    let c = s.maps[m].cams[1]
+    let .Some(i) = s.maps[m].graph.find(s.maps[m].chosen) else { return s.open_context(.Map { id, cam: 1, x: -1.0e6, y: -1.0e6 }, c.w / 2.0, c.h / 3.0) }
+    if !s.maps[m].placed.shown.contains(i) { return s.open_context(.Map { id, cam: 1, x: -1.0e6, y: -1.0e6 }, c.w / 2.0, c.h / 3.0) }
+    s.maps[m].bring_card()
+    let at = s.maps[m].cams[1]
+    let q = s.maps[m].placed.spots[i]
+    let x = at.x + (if s.maps[m].chart is .Some(_) { 60.0 } else { (q.x + q.w / 2.0).to_f32() * at.k })
+    let y = at.y + (q.y + q.h / 2.0).to_f32() * at.k
+    s.open_context(.Map { id, cam: 1, x, y }, x, y)
+}
+
+/// Marks the first card, a filter or a link, for a picture.
+pub fn MapView.show_mark(mut v: MapView, what: str) {
+    if v.placed.shown.is_empty() { return }
+    v.keys.on = true
+    v.choose(v.placed.shown[0])
+    if what == "mappanel" { v.set_panel(true); v.keys.part = .Panel }
+    if what == "maplist" { v.keys.part = .Links; v.step_link(.Down); v.step_link(.Down) }
+}

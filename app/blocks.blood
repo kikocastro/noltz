@@ -1,0 +1,57 @@
+/// The shapes behind blocks that span lines: code panels, table frames and quote bars. Each is painted
+/// as one, so its corners are round and no seam shows between lines, as with callouts.
+namespace app
+
+/// Lines `from..to` of one block, and where it is in the note. It goes on past the page where the block does.
+@derive(Copy)
+struct Stretch { from: u64, to: u64, y: f32, end: f32 }
+
+/// Whether line `i` starts a block of code right below another one.
+pub fn Layout.is_joined(l: Layout, i: u64) -> bool { i > 0 && l.lines[i].kind.starts && l.lines[i - 1].kind.block is .Fence }
+
+/// The stretches of lines that `has` holds for among `from..end`.
+fn Layout.stretches(l: Layout, from: u64, end: u64, has: |LineBox| -> bool) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    let past: f32 = 40.0
+    let n = from
+    while n < end {
+        if l.lines[n].away || !has(l.lines[n]) { n += 1; continue }
+        let start = n
+        while n < end && !l.lines[n].away && has(l.lines[n]) && (n == start || !l.is_joined(n)) { n += 1; if l.lines[n - 1].role is .Foot { break } }
+        let joined = l.is_joined(start)
+        let opens = joined || start == 0 || l.lines[start - 1].away || !has(l.lines[start - 1]) || l.lines[start - 1].role is .Foot
+        let ends = n == l.lines.len() || l.lines[n].away || !has(l.lines[n]) || l.is_joined(n)
+        // A drawing below the text is not on the panel.
+        let foot = l.lines[n - 1].role is .Foot
+        let bottom = if foot { l.tops[n - 1] + l.panel_h(n - 1) } else { l.tops[n] + (if ends { 0.0 } else { past }) }
+        out.push(Stretch { from: start, to: n, y: l.tops[start] + (if joined { l.size * CODE_GAP } else if opens { 0.0 } else { 0.0 - past }), end: bottom })
+    }
+    out
+}
+
+/// Everything behind the words of lines `from..end`, callouts included. `cut`: nothing goes below line `end`.
+pub fn paint_blocks(p: Palette, lay: Layout, from: u64, end: u64, cut: bool, x0: f32, y0: f32, mut v: ui.View<Msg>) {
+    paint_callouts(p, lay, from, end, cut, x0, y0, mut v)
+    let last = if cut { lay.tops[end] } else { std.f32.MAX }
+    for q in lay.stretches(from, end, { b => b.kind.block is .Code | .Fence && !(b.role is .Shown | .Hidden) }) {
+        mark(mut v, x0, y0 + q.y, lay.width, std.num.min(q.end, last) - q.y, p.code_bg, RADIUS)
+    }
+    for q in lay.stretches(from, end, { b => b.kind.block is .Table }) {
+        // A line that shows its Markdown can be wider than the columns.
+        let w: f32 = 0.0
+        for n in q.from..q.to { w = std.num.max(w, if lay.lines[n].source { lay.width } else { lay.lines[n].wide }) }
+        let at = ui.Rect { x: x0, y: y0 + q.y, w, h: std.num.min(q.end, last) - q.y }
+        let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), radius: RADIUS, border_w: 1.0, border_color: p.line })
+        for n in q.from + 1..q.to { if !lay.is_rule_row(n - 1) { mark(mut v, x0, y0 + lay.tops[n], w, 1.0, p.line, 0.0) } }
+        for n in q.from..q.to { for c in lay.lines[n].cells { if c.x > 0.0 { mark(mut v, x0 + c.x, y0 + lay.tops[n], 1.0, lay.lines[n].h, p.line, 0.0) } } }
+    }
+    for d in 0..3u8 {
+        let step = d.to_f32() * INSET * lay.size
+        for q in lay.stretches(from, end, { b => b.kind.block is .Quote(n) && n > d && callout_at(b.kind, d.to_u64()) is .None }) {
+            mark(mut v, x0 + step, y0 + q.y + 2.0, 3.0, std.num.min(q.end, last) - q.y - 4.0, p.bar, 1.5)
+        }
+    }
+}
+
+/// The `|---|` line of a table, which only shows as the line under the header.
+pub fn Layout.is_rule_row(l: Layout, n: u64) -> bool { l.lines[n].kind.block is .Table && !l.lines[n].source && l.lines[n].h <= TABLE_RULE_H }

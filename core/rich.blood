@@ -1,0 +1,1023 @@
+/// A line of a note as it shows, without the Markdown that is out of sight: where the caret can rest, and
+/// edits of what shows that keep the hidden marks right. Pure functions of one line; `core.buffer` and the
+/// app put them together. See `docs/architecture.md`.
+///
+/// Two places in the bytes can be one place on the page: on either side of a `**`. All of those are one
+/// `Stop`. Which side the caret is on says what is typed next, so nothing else has to remember it.
+namespace core.rich
+
+/// The bytes of a line that someone can type in. In `Plain` all of them show, as in code. In `Rich` marks
+/// are hidden, and so are they in a `Cell` of a table, with the `\` that a `|` needs there.
+@derive(Copy, Eq, Show)
+pub enum How { Plain, Rich, Cell }
+
+@derive(Copy, Eq, Show)
+pub struct Area { pub how: How, pub from: u64, pub to: u64 }
+
+/// Where to type in a line that is not a row of a table. The text of a fence that starts code is its
+/// language. A rule and the end of code have one place, their end.
+pub fn area(line: str, k: core.md.Line) -> Area {
+    let to = line.len()
+    match k.block {
+        .Code | .Front | .Table => Area { how: .Plain, from: 0, to }
+        .Rule => Area { how: .Plain, from: to, to }
+        .Fence => Area { how: .Plain, from: if k.starts { language_at(line) } else { to }, to }
+        _ => {
+            let from = if k.opens && core.md.callout_head(line, k.content) is .Some(h) { h.title } else { k.content }
+            Area { how: .Rich, from: from.to_u64(), to }
+        }
+    }
+}
+
+/// The same for an edit at `col`. Blanks at the start of a text belong to the marker before it, so they don't
+/// show. When the first word is deleted its blank becomes one of them, and the caret stays before it: what
+/// is typed there next must not be joined to the word after.
+pub fn area_at(line: str, k: core.md.Line, col: u64) -> Area {
+    let a = area(line, k)
+    if !(a.how is .Rich) || col >= a.from || !is_blank(line[col..a.from]) { return a }
+    let b: [u8] = line
+    if col > 0 && b[col - 1] != ' ' && b[col - 1] != '\t' { return a }
+    Area { from: col, ..a }
+}
+
+/// Where the language is in a line that starts code.
+pub fn language_at(line: str) -> u64 {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    let mark: u8 = if i < b.len() { b[i] } else { 0 }
+    while i < b.len() && b[i] == mark { i += 1 }
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    i
+}
+
+/// What text can be, as bits.
+pub const BOLD: u8 = 1
+pub const ITALIC: u8 = 2
+pub const STRIKE: u8 = 4
+pub const HIGH: u8 = 8
+pub const CODE: u8 = 16
+priv const MATH: u8 = 32
+priv const LINK: u8 = 64
+priv const WIKI: u8 = 128
+/// Those that a key or a button turns on and off, the outermost first.
+priv const STYLES: [u8; 5] = [HIGH, STRIKE, BOLD, ITALIC, CODE]
+priv const STYLED: u8 = 31
+/// Their marks mean nothing beside a blank on the inside.
+priv const TIGHT: u8 = 47
+priv const NOWHERE: u64 = 0xFFFFFFFFFFFFFFFF
+/// Stands in `Face.seen` for an image or an embed.
+priv const ATOM: str = "\u{FFFC}"
+
+/// The style that `mark` makes, 0 if it is none.
+pub fn style_of(mark: str) -> u8 {
+    match mark { "**" => BOLD, "*" => ITALIC, "~~" => STRIKE, "==" => HIGH, "`" => CODE, _ => 0 }
+}
+
+/// `a` without the styles of `b`.
+priv fn less(a: u8, b: u8) -> u8 { a & (b ^ 255) }
+
+priv fn mark_of(kind: u8) -> str {
+    if kind == BOLD { "**" } else if kind == ITALIC { "*" } else if kind == STRIKE { "~~" } else if kind == HIGH { "==" } else { "`" }
+}
+
+/// `Skip` is a `\`, which goes with the character after it. An `Atom` is all of an image or embed.
+@derive(Copy, Eq, Show)
+priv enum What { Text, Open(u32), Close(u32), Skip, Atom, Caret }
+
+@derive(Copy)
+priv struct Tok { from: u64, to: u64, what: What }
+
+/// `bare`: its text is also its address, as in `[[Note]]`.
+@derive(Copy)
+priv struct Pair { kind: u8, bare: bool = false }
+
+/// A place between two characters that show, bytes `lo..=hi`. The caret goes to `rest`: where typing goes on
+/// in the style of the character before it, but outside a link that ends there. `at` counts the bytes of
+/// `Face.seen` before it.
+@derive(Copy, Eq, Show)
+pub struct Stop { pub lo: u64, pub hi: u64, pub rest: u64, pub at: u64 }
+
+pub struct Face {
+    pub area: Area
+    /// Never empty.
+    pub stops: Vec<Stop> = []
+    /// The text that shows.
+    pub seen: str = ""
+    priv toks: Vec<Tok> = []
+    priv pairs: Vec<Pair> = []
+}
+
+// ---- Reading a line
+
+pub fn read(line: str, area: Area) -> Face {
+    let f = Face { area }
+    if area.how is .Plain {
+        if area.to > area.from { f.toks.push(Tok { from: area.from, to: area.to, what: .Text }) }
+    } else { read_toks(line, area, mut f.toks, mut f.pairs) }
+    find_stops(line, mut f)
+    f
+}
+
+/// An opening run, of which `from..to` is not matched yet.
+@derive(Copy)
+priv struct Opened { from: u64, to: u64 }
+
+priv fn read_toks(line: str, area: Area, mut toks: Vec<Tok>, mut pairs: Vec<Pair>) {
+    let out: Vec<core.md.Span> = []
+    let d: u64 = 0
+    if area.how is .Cell {
+        let text = line[area.from..area.to].clone()
+        core.md.spans(text, 0, mut out)
+        d = area.from
+    } else { core.md.spans(line, area.from.to_u32(), mut out) }
+    let links: Vec<u32> = []
+    let opened: Vec<Opened> = []
+    let found: Vec<Tok> = []
+    let k: u64 = 0
+    while k < out.len() {
+        let q = out[k]
+        let from = q.start.to_u64() + d
+        let to = q.end.to_u64() + d
+        k += 1
+        if q.kind != .Syntax { add_text(line, area, from, to, mut found); continue }
+        let c = line.byte(from)
+        let id = pairs.len().to_u32()
+        if c == '!' {
+            let last = image_end(out, k - 1)
+            found.push(Tok { from, to: out[last].end.to_u64() + d, what: .Atom })
+            k = last + 1
+        } else if c == '\\' {
+            found.push(Tok { from, to, what: .Skip })
+        } else if (c == '`' || c == '$' || (c == '[' && to - from > 1)) && k + 1 < out.len() {
+            // Marks, text, marks.
+            let wiki = c == '[' && line.byte(from + 1) == '['
+            pairs.push(Pair { kind: if c == '`' { CODE } else if c == '$' { MATH } else if wiki { WIKI } else { LINK }, bare: c == '[' && out[k].target_start == out[k].start })
+            found.push(Tok { from, to, what: .Open(id) })
+            add_text(line, area, out[k].start.to_u64() + d, out[k].end.to_u64() + d, mut found)
+            found.push(Tok { from: out[k + 1].start.to_u64() + d, to: out[k + 1].end.to_u64() + d, what: .Close(id) })
+            k += 2
+        } else if c == '[' {
+            pairs.push(Pair { kind: LINK })
+            links.push(id)
+            found.push(Tok { from, to, what: .Open(id) })
+        } else if c == ']' && links.try_pop() is .Some(p) {
+            found.push(Tok { from, to, what: .Close(p) })
+        } else if q.opens {
+            opened.push(Opened { from, to })
+        } else {
+            close_runs(c, from, to, mut opened, mut pairs, mut found)
+        }
+    }
+    found.sort_by { (a: Tok, b: Tok) -> Ordering => a.from.cmp(b.from) }
+    for t in found {
+        let n = toks.len()
+        if n > 0 && t.what is .Text && toks[n - 1].what is .Text && toks[n - 1].to == t.from { toks[n - 1].to = t.to } else { toks.push(t) }
+    }
+}
+
+/// Matches the marks `from..to` with the nearest open ones, as `core.md` did.
+priv fn close_runs(c: u8, from: u64, to: u64, mut opened: Vec<Opened>, mut pairs: Vec<Pair>, mut found: Vec<Tok>) {
+    let at = from
+    while at < to {
+        while opened.len() > 0 && opened[opened.len() - 1].from == opened[opened.len() - 1].to { let _ = opened.try_pop() }
+        if opened.is_empty() { found.push(Tok { from: at, to, what: .Skip }); return }
+        let top = opened.len() - 1
+        let spare = opened[top].to - opened[top].from
+        let two = c == '~' || c == '=' || (to - at >= 2 && spare >= 2)
+        let n: u64 = if two { 2 } else { 1 }
+        let id = pairs.len().to_u32()
+        pairs.push(Pair { kind: if c == '~' { STRIKE } else if c == '=' { HIGH } else if two { BOLD } else { ITALIC } })
+        // The innermost pair has the marks nearest to the text.
+        found.push(Tok { from: opened[top].to - n, to: opened[top].to, what: .Open(id) })
+        opened[top].to = opened[top].to - n
+        found.push(Tok { from: at, to: at + n, what: .Close(id) })
+        at += n
+    }
+}
+
+priv fn add_text(line: str, area: Area, from: u64, to: u64, mut toks: Vec<Tok>) {
+    let at = from
+    if area.how is .Cell {
+        for n in from..to {
+            if line.byte(n) != '\\' || n + 1 >= area.to || line.byte(n + 1) != '|' { continue }
+            if n > at { toks.push(Tok { from: at, to: n, what: .Text }) }
+            toks.push(Tok { from: n, to: n + 1, what: .Skip })
+            at = n + 1
+        }
+    }
+    if to > at { toks.push(Tok { from: at, to, what: .Text }) }
+}
+
+/// The span that ends the image which the one at `k` starts.
+priv fn image_end(out: Vec<core.md.Span>, k: u64) -> u64 {
+    let q = out[k]
+    let m = k + 1
+    while m < out.len() && out[m].target_end == out[m].target_start { m += 1 }
+    if m == out.len() { return k }
+    let t = out[m]
+    let own = t.target_start == t.start || (t.target_start >= q.start && t.target_end <= q.end)
+    for n in m + 1..out.len() {
+        if out[n].kind is .Syntax && (own || (out[n].start <= t.target_start && out[n].end >= t.target_end)) { return n }
+    }
+    m
+}
+
+/// Whether the caret can be at `col`: not between a letter and an accent that joins it. Only what is next
+/// to marks can be.
+priv fn good(line: str, col: u64) -> bool {
+    if col == 0 || col >= line.len() || line.byte(col) < 128 || line.byte(col - 1) >= 128 { return true }
+    std.text.next_grapheme(line, col - 1) == col
+}
+
+priv fn find_stops(line: str, mut f: Face) {
+    let lo = f.area.from
+    let first: u64 = 0
+    for t in 0..f.toks.len() + 1 {
+        let last = t == f.toks.len()
+        if !last && !(f.toks[t].what is .Text | .Atom) { continue }
+        add_stop(line, lo, if last { f.area.to } else { f.toks[t].from }, first, t, mut f)
+        if last { break }
+        first = t + 1
+        lo = f.toks[t].to
+        if f.toks[t].what is .Atom { f.seen.push(ATOM); continue }
+        let at = f.toks[t].from
+        let base = f.seen.len()
+        f.seen.push(line[at..lo])
+        loop {
+            let next = std.num.min(std.text.next_grapheme(line, at), lo)
+            if next >= lo { break }
+            f.stops.push(Stop { lo: next, hi: next, rest: next, at: base + next - f.toks[t].from })
+            at = next
+        }
+    }
+}
+
+/// The stop over the marks `first..end`.
+priv fn add_stop(line: str, lo: u64, hi: u64, first: u64, end: u64, mut f: Face) {
+    let rest = lo
+    if f.stops.is_empty() {
+        for g in first..end {
+            if f.toks[g].what is .Open(p) && f.pairs[p.to_u64()].kind & (LINK | WIKI) == 0 { rest = f.toks[g].to } else { break }
+        }
+    } else {
+        for g in first..end { if f.toks[g].what is .Close(p) && f.pairs[p.to_u64()].kind & (LINK | WIKI) != 0 { rest = f.toks[g].to } }
+    }
+    if !good(line, rest) {
+        rest = if good(line, lo) { lo } else { NOWHERE }
+        for g in first..end { if rest == NOWHERE && !(f.toks[g].what is .Skip) && good(line, f.toks[g].to) { rest = f.toks[g].to } }
+        if rest == NOWHERE { if end < f.toks.len() { return }; rest = hi }
+    }
+    f.stops.push(Stop { lo, hi, rest, at: f.seen.len() })
+}
+
+// ---- Places
+
+/// The stop that `col` is in, or else the one before it.
+pub fn Face.index(f: Face, col: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = f.stops.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if f.stops[mid].lo <= col { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The last stop with at most `at` bytes of `seen` before it.
+pub fn Face.index_seen(f: Face, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = f.stops.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if f.stops[mid].at <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Face.last(f: Face) -> u64 { f.stops.len() - 1 }
+pub fn Face.rest(f: Face, col: u64) -> u64 { f.stops[f.index(col)].rest }
+
+/// Whether the caret can stay at `col`: the end of a run of marks or its start, but not inside a mark.
+pub fn Face.holds(f: Face, line: str, col: u64) -> bool {
+    let s = f.stops[f.index(col)]
+    if col == s.rest { return true }
+    if col < s.lo || col > s.hi || !good(line, col) { return false }
+    if col == s.lo { return true }
+    for t in f.toks { if t.to == col { return t.what is .Open(_) | .Close(_) } }
+    false
+}
+
+/// The styles of what is typed at `col`.
+pub fn Face.look(f: Face, col: u64) -> u8 { f.around(col) & STYLED }
+
+priv fn Face.around(f: Face, col: u64) -> u8 {
+    let open: Vec<u32> = []
+    for t in f.toks {
+        if t.to > col { break }
+        match t.what { .Open(p) => open.push(p), .Close(_) => { let _ = open.try_pop() }, _ => {} }
+    }
+    let out: u8 = 0
+    for p in open { out = out | f.pairs[p.to_u64()].kind }
+    out
+}
+
+/// A place in the stop of `col` where what is typed looks like `want`, if there is one.
+pub fn Face.beside(f: Face, line: str, col: u64, want: u8) -> Option<u64> {
+    let s = f.stops[f.index(col)]
+    let links = f.around(col) & (LINK | WIKI | MATH)
+    let out: Option<u64> = .None
+    if good(line, s.lo) && f.around(s.lo) == want | links { out = .Some(s.lo) }
+    for t in f.toks {
+        if t.to <= s.lo || t.to > s.hi || t.what is .Skip | .Text | .Atom { continue }
+        if out is .None && good(line, t.to) && f.around(t.to) == want | links { out = .Some(t.to) }
+    }
+    out
+}
+
+/// The bytes from stop `i` to stop `j` with both or neither marks of every pair; `.None` if that can't be.
+pub fn Face.balanced(f: Face, i: u64, j: u64) -> Option<(u64, u64)> {
+    let lo = f.stops[i].hi
+    let hi = f.stops[j].lo
+    if lo >= hi { return .None }
+    let open: Vec<u32> = []
+    for t in f.toks {
+        if t.from < lo || t.to > hi { continue }
+        match t.what {
+            .Open(p) => open.push(p)
+            // It opened before: all of it if it starts here.
+            .Close(p) => if open.try_pop() is .None {
+                let from = f.edge(p, true)
+                if from < f.stops[i].lo { return .None }
+                lo = std.num.min(lo, from)
+            }
+            _ => {}
+        }
+    }
+    for p in open {
+        let to = f.edge(p, false)
+        if to > f.stops[j].hi { return .None }
+        hi = std.num.max(hi, to)
+    }
+    .Some((lo, hi))
+}
+
+priv fn Face.edge(f: Face, p: u32, open: bool) -> u64 {
+    for t in f.toks { if open && t.what == .Open(p) { return t.from } else if !open && t.what == .Close(p) { return t.to } }
+    0
+}
+
+/// `i`, or the end of the `[[Note]]` or bare address that it is inside of, which can't be cut in two.
+pub fn Face.uncut(f: Face, i: u64) -> u64 {
+    let col = f.stops[i].lo
+    let out = i
+    for t in f.toks {
+        if t.what is .Open(p) && t.to <= col && (f.pairs[p.to_u64()].bare || f.pairs[p.to_u64()].kind == WIKI) {
+            let to = f.edge(p, false)
+            if to > f.stops[i].hi && f.stops[i].hi > t.to { out = f.index(to) }
+        }
+    }
+    out
+}
+
+/// Whether all that shows from stop `i` to stop `j` has the style `kind`; `.None` if there are only blanks.
+pub fn Face.has(f: Face, line: str, i: u64, j: u64, kind: u8) -> Option<bool> {
+    let lo = f.stops[i].hi
+    let hi = f.stops[j].lo
+    let open: Vec<u32> = []
+    let any = false
+    for t in f.toks {
+        match t.what {
+            .Open(p) => open.push(p)
+            .Close(_) => { let _ = open.try_pop() }
+            .Text | .Atom => {
+                let a = std.num.max(t.from, lo)
+                let z = std.num.min(t.to, hi)
+                if a >= z || is_blank(line[a..z]) || (kind == CODE && t.what is .Atom) { continue }
+                any = true
+                let on = false
+                for p in open { if f.pairs[p.to_u64()].kind == kind { on = true } }
+                if !on { return .Some(false) }
+            }
+            _ => {}
+        }
+    }
+    if any { .Some(true) } else { .None }
+}
+
+// ---- Changing a line
+
+/// A line with a change, the caret in it, and what to type next if that is not what the caret's place says.
+@derive(Eq, Show)
+pub struct Out { pub line: str, pub col: u64, pub look: Option<u8> = .None }
+
+/// A piece of a line. `on`: in the part that is changed.
+priv struct Bit { what: What, text: str, on: bool = false }
+
+/// The marks of a pair. `from` and `to` are where it was, if it was there before.
+priv struct Ends { kind: u8, open: str, close: str, bare: bool = false, from: u64 = NOWHERE, to: u64 = NOWHERE, fresh: bool = false }
+
+priv struct Draft { ends: Vec<Ends> = [], bits: Vec<Bit> = [] }
+
+priv fn is_blank(s: str) -> bool {
+    for c in s.chars() { if !std.text.is_whitespace(c) { return false } }
+    true
+}
+
+/// Where the blanks at the end of `s` start, and where those at its start end.
+priv fn blank_tail(s: str) -> u64 {
+    let at = s.len()
+    while at > 0 {
+        let prev = at - 1
+        while prev > 0 && !s.is_char_boundary(prev) { prev -= 1 }
+        if !std.text.is_whitespace(std.text.decode_char(s, prev).c) { break }
+        at = prev
+    }
+    at
+}
+
+priv fn blank_head(s: str) -> u64 {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(d.c) { break }
+        at += d.len
+    }
+    at
+}
+
+/// Whether `text` has characters that can be Markdown. Those go in as they are: they may be half of a mark.
+pub fn is_markup(text: str) -> bool {
+    let b: [u8] = text
+    for c in b {
+        match c { '*' | '_' | '`' | '[' | ']' | '(' | ')' | '!' | '#' | '$' | ':' | '=' | '~' | '\\' | '<' | '>' | '|' => return true, _ => {} }
+    }
+    false
+}
+
+/// The pieces of the line, cut at `a`, `z` and `caret`.
+priv fn draft(line: str, f: Face, a: u64, z: u64, caret: u64) -> Draft {
+    let d = Draft {}
+    for p in f.pairs { d.ends.push(Ends { kind: p.kind, open: "", close: "", bare: p.bare }) }
+    let put = caret == NOWHERE
+    for t in f.toks {
+        if !put && t.from >= caret { d.bits.push(Bit { what: .Caret, text: "" }); put = true }
+        match t.what {
+            .Text => {
+                let at = t.from
+                while at < t.to {
+                    let end = t.to
+                    for cut in [a, z, caret] { if cut > at && cut < end { end = cut } }
+                    if !put && at >= caret { d.bits.push(Bit { what: .Caret, text: "" }); put = true }
+                    d.bits.push(Bit { what: .Text, text: line[at..end].clone(), on: at >= a && end <= z })
+                    at = end
+                }
+            }
+            .Open(p) => { d.ends[p.to_u64()].open = line[t.from..t.to].clone(); d.ends[p.to_u64()].from = t.from; d.bits.push(Bit { what: t.what, text: "" }) }
+            .Close(p) => { d.ends[p.to_u64()].close = line[t.from..t.to].clone(); d.ends[p.to_u64()].to = t.to; d.bits.push(Bit { what: t.what, text: "" }) }
+            .Skip => d.bits.push(Bit { what: .Skip, text: line[t.from..t.to].clone(), on: a < z && t.to >= a && t.to <= z })
+            _ => d.bits.push(Bit { what: .Atom, text: line[t.from..t.to].clone(), on: a < z && t.from >= a && t.to <= z })
+        }
+    }
+    if !put { d.bits.push(Bit { what: .Caret, text: "" }) }
+    d
+}
+
+priv fn caret_of(d: Draft) -> u64 {
+    for i in 0..d.bits.len() { if d.bits[i].what is .Caret { return i } }
+    d.bits.len()
+}
+
+/// The pairs around piece `at`, the outermost first.
+priv fn open_at(d: Draft, at: u64) -> Vec<u32> {
+    let open: Vec<u32> = []
+    for i in 0..at { match d.bits[i].what { .Open(p) => open.push(p), .Close(_) => { let _ = open.try_pop() }, _ => {} } }
+    open
+}
+
+priv fn kinds(d: Draft, open: Vec<u32>) -> u8 {
+    let out: u8 = 0
+    for p in open { out = out | d.ends[p.to_u64()].kind }
+    out
+}
+
+priv fn new_pair(mut d: Draft, kind: u8) -> u32 {
+    let m = mark_of(kind)
+    d.ends.push(Ends { kind, open: m.clone(), close: move m, fresh: true })
+    d.ends.len().to_u32() - 1
+}
+
+/// Puts `text` before the caret so that it looks like `want`, as far as that can be. Blanks have no look.
+priv fn put(mut d: Draft, text: str, want: u8) {
+    if text.is_empty() { return }
+    let c = caret_of(d)
+    let around = open_at(d, c)
+    let now = kinds(d, around) & STYLED
+    let fits = is_blank(text) || want == now || (want & CODE != 0 && text.contains("`"))
+    let miss = less(want, now)
+    // Nothing can be styled in code: other styles go around it.
+    let over = less(now, want) | (if miss != 0 { now & CODE } else { 0 })
+    if kinds(d, around) & (WIKI | MATH) != 0 { fits = true }
+    let out: Vec<Bit> = []
+    let word = Bit { what: .Text, text: text.clone() }
+    if !fits && over == 0 {
+        // Marks that end before the caret, with only blanks between, move to its other side.
+        let e = c
+        while e > 0 && d.bits[e - 1].what is .Text && is_blank(d.bits[e - 1].text) { e -= 1 }
+        let r = e
+        while r > 0 && d.bits[r - 1].what is .Close(p) && d.ends[p.to_u64()].kind & miss != 0 { miss = less(miss, d.ends[p.to_u64()].kind); r -= 1 }
+        for i in 0..r { out.push(d.bits[i].clone()) }
+        for i in e..c { out.push(d.bits[i].clone()) }
+        let fresh: Vec<u32> = []
+        for k in STYLES { if miss & k != 0 { fresh.push(new_pair(mut d, k)) } }
+        for p in fresh { out.push(Bit { what: .Open(p), text: "" }) }
+        out.push(move word)
+        out.push(Bit { what: .Caret, text: "" })
+        for i in 0..fresh.len() { out.push(Bit { what: .Close(fresh[fresh.len() - 1 - i]), text: "" }) }
+        for i in r..e { out.push(d.bits[i].clone()) }
+        for i in c + 1..d.bits.len() { out.push(d.bits[i].clone()) }
+        d.bits = move out
+        return
+    }
+    // What has to end before the text and start again after it.
+    let keep: u64 = 0
+    while keep < around.len() && d.ends[around[keep].to_u64()].kind & over == 0 { keep += 1 }
+    for i in keep..around.len() { if d.ends[around[i].to_u64()].kind & STYLED == 0 { fits = true } }
+    for i in 0..c { out.push(d.bits[i].clone()) }
+    if fits {
+        out.push(move word)
+        for i in c..d.bits.len() { out.push(d.bits[i].clone()) }
+        d.bits = move out
+        return
+    }
+    let kept: Vec<u32> = [around[i] for i in 0..keep]
+    let need = less(want, kinds(d, kept))
+    let again: Vec<u32> = []
+    for i in keep..around.len() {
+        let old = d.ends[around[i].to_u64()].clone()
+        d.ends.push(Ends { from: NOWHERE, to: NOWHERE, ..old })
+        again.push(d.ends.len().to_u32() - 1)
+    }
+    for i in 0..around.len() - keep { out.push(Bit { what: .Close(around[around.len() - 1 - i]), text: "" }) }
+    let fresh: Vec<u32> = []
+    for k in STYLES { if need & k != 0 { fresh.push(new_pair(mut d, k)) } }
+    for p in fresh { out.push(Bit { what: .Open(p), text: "" }) }
+    out.push(move word)
+    out.push(Bit { what: .Caret, text: "" })
+    for i in 0..fresh.len() { out.push(Bit { what: .Close(fresh[fresh.len() - 1 - i]), text: "" }) }
+    for p in again { out.push(Bit { what: .Open(p), text: "" }) }
+    for i in c + 1..d.bits.len() {
+        let b = d.bits[i].clone()
+        if b.what is .Close(p) { for k in keep..around.len() { if around[k] == p { b.what = .Close(again[k - keep]) } } }
+        out.push(move b)
+    }
+    d.bits = move out
+}
+
+/// Takes out pairs with nothing between their marks, and links to a note without a name.
+priv fn drop_empty(mut d: Draft) {
+    let out: Vec<Bit> = []
+    for b in move std.mem.replace(mut d.bits, []) {
+        if b.what is .Close(p) {
+            let k = out.len()
+            while k > 0 && out[k - 1].what is .Caret { k -= 1 }
+            if d.ends[p.to_u64()].kind == WIKI { while k > 0 && (out[k - 1].what is .Caret || (out[k - 1].what is .Text && is_blank(out[k - 1].text))) { k -= 1 } }
+            if k > 0 && out[k - 1].what == .Open(p) { let _ = out.try_remove(k - 1); continue }
+        }
+        if b.what is .Text && b.text.is_empty() { continue }
+        out.push(move b)
+    }
+    d.bits = move out
+}
+
+/// Moves marks past the blanks inside them, beside which they would mean nothing.
+priv fn tighten(mut d: Draft) {
+    let out: Vec<Bit> = []
+    for b in move std.mem.replace(mut d.bits, []) {
+        let held: Vec<Bit> = []
+        if b.what is .Close(p) && d.ends[p.to_u64()].kind & TIGHT != 0 {
+            while out.len() > 0 {
+                let n = out.len() - 1
+                if out[n].what is .Caret && n > 0 && out[n - 1].what is .Text && blank_tail(out[n - 1].text) < out[n - 1].text.len() {
+                    if out.try_pop() is .Some(x) { held.push(move x) }
+                    continue
+                }
+                if !(out[n].what is .Text) { break }
+                let at = blank_tail(out[n].text)
+                if at == out[n].text.len() { break }
+                held.push(Bit { what: .Text, text: out[n].text[at..].clone() })
+                let left = out[n].text[..at].clone()
+                out[n].text = move left
+                if at > 0 { break }
+                let _ = out.try_pop()
+            }
+        }
+        out.push(move b)
+        while held.try_pop() is .Some(x) { out.push(move x) }
+    }
+    // The same from the other end, for opening marks. `back` is in reverse.
+    let back: Vec<Bit> = []
+    while out.try_pop() is .Some(b) {
+        let held: Vec<Bit> = []
+        if b.what is .Open(p) && d.ends[p.to_u64()].kind & TIGHT != 0 {
+            while back.len() > 0 {
+                let n = back.len() - 1
+                if back[n].what is .Caret && n > 0 && back[n - 1].what is .Text && blank_head(back[n - 1].text) > 0 {
+                    if back.try_pop() is .Some(x) { held.push(move x) }
+                    continue
+                }
+                if !(back[n].what is .Text) { break }
+                let at = blank_head(back[n].text)
+                if at == 0 { break }
+                held.push(Bit { what: .Text, text: back[n].text[..at].clone() })
+                let right = back[n].text[at..].clone()
+                let whole = right.is_empty()
+                back[n].text = move right
+                if !whole { break }
+                let _ = back.try_pop()
+            }
+        }
+        back.push(move b)
+        while held.try_pop() is .Some(x) { back.push(move x) }
+    }
+    while back.try_pop() is .Some(b) { d.bits.push(move b) }
+}
+
+/// Makes one pair of two that now touch, such as `**a****b**`. Those that did before stay.
+priv fn merge(mut d: Draft) {
+    let i: u64 = 0
+    while i + 1 < d.bits.len() {
+        let j = i + 1
+        while j < d.bits.len() && d.bits[j].what is .Caret { j += 1 }
+        let p: u64 = if d.bits[i].what is .Close(x) { x.to_u64() } else { NOWHERE }
+        let q: u64 = if j < d.bits.len() && d.bits[j].what is .Open(x) { x.to_u64() } else { NOWHERE }
+        let same = p != NOWHERE && q != NOWHERE && d.ends[p].kind == d.ends[q].kind && d.ends[p].kind & STYLED != 0 && d.ends[p].open == d.ends[q].open && (d.ends[p].to != d.ends[q].from || d.ends[p].to == NOWHERE)
+        if !same { i += 1; continue }
+        let _ = d.bits.try_remove(j)
+        let _ = d.bits.try_remove(i)
+        for k in i..d.bits.len() { if d.bits[k].what == .Close(q.to_u32()) { d.bits[k].what = .Close(p.to_u32()) } }
+        // What is around them may touch now.
+        i = if i > 0 { i - 1 } else { 0 }
+    }
+}
+
+priv fn render(d: Draft) -> (str, u64) {
+    let out = ""
+    let col: u64 = 0
+    for b in d.bits {
+        match b.what {
+            .Caret => col = out.len()
+            .Open(p) => out.push(d.ends[p.to_u64()].open)
+            .Close(p) => out.push(d.ends[p.to_u64()].close)
+            _ => out.push(b.text)
+        }
+    }
+    (out, col)
+}
+
+priv fn write(d: Draft, head: str, tail: str) -> (str, u64) {
+    let (mid, col) = render(d)
+    ("$head$mid$tail", head.len() + col)
+}
+
+/// What a line shows, with the look of each byte that is not blank.
+@derive(Eq)
+priv struct Trace { seen: str = "", looks: Vec<u8> = [] }
+
+priv fn Trace.add(mut t: Trace, text: str, look: u8) {
+    t.seen.push(text)
+    let b: [u8] = text
+    for c in b { t.looks.push(if c <= ' ' { 0 } else { look }) }
+}
+
+priv fn planned(d: Draft) -> Trace {
+    let t = Trace {}
+    let open: Vec<u32> = []
+    for b in d.bits {
+        match b.what {
+            .Open(p) => open.push(p)
+            .Close(_) => { let _ = open.try_pop() }
+            .Text => t.add(b.text, kinds(d, open))
+            .Atom => t.add(ATOM, 0)
+            _ => {}
+        }
+    }
+    t
+}
+
+priv fn shown(line: str, f: Face) -> Trace {
+    let t = Trace {}
+    let open: Vec<u32> = []
+    for q in f.toks {
+        match q.what {
+            .Open(p) => open.push(p)
+            .Close(_) => { let _ = open.try_pop() }
+            .Text => { let look: u8 = 0; for p in open { look = look | f.pairs[p.to_u64()].kind }; t.add(line[q.from..q.to], look) }
+            .Atom => t.add(ATOM, 0)
+            _ => {}
+        }
+    }
+    t
+}
+
+/// What kind of line it is and where its text starts, on its own.
+priv fn shape(line: str) -> (core.md.Block, u32) {
+    let carry: core.md.Carry = .Body
+    let k = core.md.scan_line(line, mut carry)
+    (k.block, k.content)
+}
+
+/// Writes the line with `d` between `head` and `tail`. Tries other marks if those would not read as planned;
+/// `ok` says whether it does in the end. `loose`: what was typed may be a mark. `fix`: `_` may become `*`.
+/// `soft`: characters that were no marks may become some, as in `* a*` without the blank.
+priv fn finish(mut d: Draft, was: str, head: str, tail: str, area: Area, loose: bool, fix: bool, soft: bool) -> (str, u64, bool) {
+    drop_empty(mut d)
+    if !loose {
+        loop {
+            tighten(mut d)
+            let n = d.bits.len()
+            drop_empty(mut d)
+            if d.bits.len() == n { break }
+        }
+        merge(mut d)
+    }
+    let (first, first_col) = write(d, head, tail)
+    if area.how is .Plain { return (first, first_col, true) }
+    let want = planned(d)
+    let fresh = false
+    let low = false
+    for e in d.ends {
+        if e.fresh && e.kind & (BOLD | ITALIC) != 0 { fresh = true }
+        if e.open.starts_with("_") { low = true }
+    }
+    for pass in 0..2u64 {
+        if pass == 1 {
+            if !fix || !low { break }
+            for k in 0..d.ends.len() {
+                if !d.ends[k].open.starts_with("_") { continue }
+                let m = "*".repeat(d.ends[k].open.len())
+                d.ends[k].open = m.clone()
+                d.ends[k].close = move m
+            }
+        }
+        for v in 0..(if fresh { 4u64 } else { 1 }) {
+            if fresh {
+                for k in 0..d.ends.len() {
+                    if !d.ends[k].fresh || d.ends[k].kind & (BOLD | ITALIC) == 0 { continue }
+                    let m = if d.ends[k].kind == BOLD { if v < 2 { "**" } else { "__" } } else if v % 2 == 0 { "*" } else { "_" }
+                    d.ends[k].open = m.clone()
+                    d.ends[k].close = move m
+                }
+            }
+            let (line, col) = write(d, head, tail)
+            // It became a list, a heading or the like, or stopped being one.
+            if soft && area.how is .Rich && shape(line) != shape(was) { return (line, col, true) }
+            let now = Area { how: area.how, from: head.len(), to: line.len() - tail.len() }
+            if shown(line, read(line, now)) == want { return (line, col, true) }
+        }
+    }
+    if loose || (soft && marks_went(shown(first, read(first, Area { how: area.how, from: head.len(), to: first.len() - tail.len() })).seen, want.seen)) {
+        return (first, first_col, true)
+    }
+    escape(mut d)
+    let (line, col) = write(d, head, tail)
+    if shown(line, read(line, Area { how: area.how, from: head.len(), to: line.len() - tail.len() })) == want { return (line, col, true) }
+    (first, first_col, false)
+}
+
+/// Whether `now` is `was` without some characters that can be marks.
+priv fn marks_went(now: str, was: str) -> bool {
+    let a: [u8] = now
+    let b: [u8] = was
+    let i: u64 = 0
+    for c in b {
+        if i < a.len() && a[i] == c { i += 1 } else if !is_mark(c) { return false }
+    }
+    i == a.len()
+}
+
+priv fn is_mark(c: u8) -> bool { match c { '*' | '_' | '~' | '=' | '`' | '$' | '[' | ']' | '\\' | '!' | '#' => true, _ => false } }
+
+/// Puts a `\` before every character that could be a mark but is text.
+priv fn escape(mut d: Draft) {
+    let out: Vec<Bit> = []
+    let open: Vec<u32> = []
+    for b in d.bits {
+        match b.what { .Open(p) => open.push(p), .Close(_) => { let _ = open.try_pop() }, _ => {} }
+        if !(b.what is .Text) || kinds(d, open) & (CODE | MATH | WIKI) != 0 { out.push(b.clone()); continue }
+        let bytes: [u8] = b.text
+        let done: u64 = 0
+        for n in 0..bytes.len() {
+            if !is_mark(bytes[n]) { continue }
+            if n > done { out.push(Bit { what: .Text, text: b.text[done..n].clone() }) }
+            if n > 0 || out.is_empty() || !(out[out.len() - 1].what is .Skip) { out.push(Bit { what: .Skip, text: "\\" }) }
+            done = n
+        }
+        out.push(Bit { what: .Text, text: b.text[done..].clone() })
+    }
+    d.bits = move out
+}
+
+/// Puts `text`, which has no line break, in place of what shows from stop `i` to stop `j`, or at `caret` if
+/// they are the same. `want` is the look it gets, by default that of its place. Marks with nothing left
+/// between them go.
+pub fn replace(line: str, area: Area, i: u64, j: u64, caret: u64, text: str, want: Option<u8>) -> Out {
+    let f = read(line, area)
+    let some = i < j
+    // A blank at the start would only make the marker longer, out of sight.
+    if area.how is .Rich && i == 0 && !text.is_empty() && is_blank(text) {
+        // But the one after a `>` that was just typed belongs to it.
+        if !some && area.from > 0 && line.byte(area.from - 1) == '>' { return Out { line: "${line[..area.from]} ${line[area.from..]}", col: area.from + 1, look: want } }
+        return if some { replace(line, area, i, j, caret, "", want) } else { Out { line: line.clone(), col: caret, look: want } }
+    }
+    let a = f.stops[i].hi
+    let z = f.stops[j].lo
+    let at = if !some { caret } else if text.is_empty() { f.stops[i].rest } else { a }
+    if area.how is .Plain { return Out { line: "${line[..at]}$text${line[if some { z } else { at }..]}", col: at + text.len() } }
+    let d = draft(line, f, if some { a } else { NOWHERE }, z, at)
+    let look = want ?? f.look(at)
+    let stays: Vec<u32> = open_at(d, caret_of(d))
+    if some { d.bits.retain { b => !b.on } }
+    let loose = is_markup(text)
+    put(mut d, text, look)
+    let head = line[..area.from].clone()
+    let tail = line[area.to..].clone()
+    // The title of a callout needs a blank before it.
+    if !text.is_empty() && area.how is .Rich && area.from > 0 && area.from == line.len() {
+        let c = line.byte(area.from - 1)
+        if c == ']' || c == '-' || c == '+' { head.push(" ") }
+    }
+    let (new, col, ok) = finish(mut d, line, head, tail, area, loose, some || want is .Some(_), true)
+    if !ok && !some || (loose && want is .Some(w) && w != f.look(at) && !reads(new, area, tail, d)) {
+        return Out { line: "${line[..at]}$text${line[at..]}", col: at + text.len() }
+    }
+    if text.is_empty() {
+        // The look of what was deleted goes on as long as something with it is left.
+        look = 0
+        for p in stays { for b in d.bits { if b.what == .Close(p) { look = look | d.ends[p.to_u64()].kind } } }
+        look = look & STYLED
+    }
+    let now = read(new, Area { how: area.how, from: std.num.min(head.len(), new.len()), to: new.len() - tail.len() }).look(col)
+    Out { line: move new, col, look: if now != look && (!loose || want is .Some(_)) { .Some(look) } else { .None } }
+}
+
+/// Whether `line` shows what `d` planned.
+priv fn reads(line: str, area: Area, tail: str, d: Draft) -> bool {
+    shown(line, read(line, Area { how: area.how, from: area.from, to: line.len() - tail.len() })) == planned(d)
+}
+
+/// The line up to stop `i`, with every mark that is open there closed.
+pub fn left_of(line: str, area: Area, i: u64) -> str {
+    let f = read(line, area)
+    let d = draft(line, f, f.stops[i].hi, NOWHERE, NOWHERE)
+    d.bits.retain { b => !(b.on || b.what is .Caret) }
+    let (out, _, _) = finish(mut d, line, line[..area.from].clone(), "", Area { how: area.how, from: area.from, to: area.to }, false, true, false)
+    out
+}
+
+/// What is after stop `j`, with every mark that is open there opened again. Without the marker of the line.
+pub fn right_of(line: str, area: Area, j: u64) -> str {
+    let f = read(line, area)
+    let z = f.stops[j].lo
+    if z <= area.from { return line[area.from..area.to].clone() }
+    let d = draft(line, f, area.from, z, NOWHERE)
+    d.bits.retain { b => !(b.on || b.what is .Caret) }
+    let (out, _, _) = finish(mut d, "", "", "", Area { how: area.how, from: 0, to: 0 }, false, true, false)
+    out
+}
+
+/// One line of the start of `la` up to stop `i`, `text`, and what is after stop `j` of `lz`.
+pub fn join(la: str, aa: Area, i: u64, text: str, lz: str, az: Area, j: u64) -> Out {
+    let f = read(la, aa)
+    let last = i == f.last()
+    let at = if last || text.is_empty() { f.stops[i].rest } else { f.stops[i].hi }
+    let look = f.look(at)
+    let d = draft(la, f, f.stops[i].hi, NOWHERE, at)
+    d.bits.retain { b => !b.on }
+    let g = read(lz, az)
+    let more = draft(lz, g, az.from, g.stops[j].lo, NOWHERE)
+    let n = d.ends.len().to_u32()
+    for e in more.ends { d.ends.push(Ends { from: NOWHERE, to: NOWHERE, ..e.clone() }) }
+    for b in more.bits {
+        if b.on || b.what is .Caret { continue }
+        let c = b.clone()
+        match b.what { .Open(p) => c.what = .Open(p + n), .Close(p) => c.what = .Close(p + n), _ => {} }
+        d.bits.push(move c)
+    }
+    let loose = is_markup(text)
+    put(mut d, text, look)
+    let (line, col, _) = finish(mut d, la, la[..aa.from].clone(), "", aa, loose, true, false)
+    Out { line, col }
+}
+
+/// What shows from stop `i` to stop `j`, as Markdown of its own.
+pub fn copy(line: str, area: Area, i: u64, j: u64) -> str {
+    let f = read(line, area)
+    if i >= j { return "" }
+    let d = draft(line, f, f.stops[i].hi, f.stops[j].lo, NOWHERE)
+    // Half the name of a note is no link.
+    for p in 0..d.ends.len() {
+        if !d.ends[p].bare { continue }
+        let inside = false
+        let part = false
+        for b in d.bits {
+            if b.what == .Open(p.to_u32()) { inside = true }
+            if b.what == .Close(p.to_u32()) { inside = false }
+            if inside && b.what is .Text && !b.on { part = true }
+        }
+        if part { d.bits.retain { b => b.what != .Open(p.to_u32()) && b.what != .Close(p.to_u32()) } }
+    }
+    d.bits.retain { b => b.on || b.what is .Open(_) | .Close(_) }
+    drop_empty(mut d)
+    let (out, _) = render(d)
+    out
+}
+
+/// Gives what shows from stop `i` to stop `j` the style `kind`, or takes it off. What shows stays the same;
+/// so does the line if Markdown can't do it.
+pub fn paint(line: str, area: Area, i: u64, j: u64, kind: u8, on: bool) -> str {
+    let f = read(line, area)
+    if i >= j || area.how is .Plain { return line.clone() }
+    let d = draft(line, f, f.stops[i].hi, f.stops[j].lo, NOWHERE)
+    d.bits.retain { b => !(b.what is .Caret) }
+    // Pairs of this kind that the change touches are made again.
+    let old: Vec<u32> = []
+    let open: Vec<u32> = []
+    for b in d.bits {
+        match b.what {
+            .Open(p) => open.push(p)
+            .Close(_) => { let _ = open.try_pop() }
+            _ => if b.on { for p in open { if d.ends[p.to_u64()].kind == kind && !old.contains(p) { old.push(p) } } }
+        }
+    }
+    // Which pieces are to have it.
+    let has: Vec<bool> = []
+    open.clear()
+    for b in d.bits {
+        let within = false
+        for p in open { if old.contains(p) { within = true } }
+        match b.what {
+            .Open(p) => { open.push(p); has.push(false) }
+            .Close(_) => { let _ = open.try_pop(); has.push(false) }
+            _ => has.push(if b.on { on } else { within })
+        }
+    }
+    let bits: Vec<Bit> = []
+    let wants: Vec<bool> = []
+    for n in 0..d.bits.len() {
+        let b = d.bits[n].clone()
+        if b.what is .Open(p) | .Close(p) && old.contains(p) { continue }
+        // In code a `\` shows.
+        if kind == CODE && has[n] && b.what is .Skip { continue }
+        if kind == CODE && b.what is .Atom { has[n] = false }
+        bits.push(move b)
+        wants.push(has[n])
+    }
+    d.bits = wrapped(mut d, bits, wants, kind)
+    let (out, _, ok) = finish(mut d, line, line[..area.from].clone(), line[area.to..].clone(), area, false, true, false)
+    if ok && (area.how is .Cell || shape(out) == shape(line)) { out } else { line.clone() }
+}
+
+/// Puts pairs of `kind` around the pieces that want it, each around as much as it can without cutting
+/// another pair in two.
+priv fn wrapped(mut d: Draft, bits: Vec<Bit>, wants: Vec<bool>, kind: u8) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    let n: u64 = 0
+    while n < bits.len() {
+        if !wants[n] { out.push(bits[n].clone()); n += 1; continue }
+        let end = n + 1
+        while end < bits.len() {
+            if wants[end] { end += 1; continue }
+            // A pair goes along if all in it does.
+            let .Open(p) = bits[end].what else { break }
+            if kind == CODE { break }
+            let to = end + 1
+            let all = true
+            while to < bits.len() && bits[to].what != .Close(p) { if !wants[to] && !(bits[to].what is .Open(_) | .Close(_)) { all = false }; to += 1 }
+            if !all || to == bits.len() { break }
+            end = to + 1
+        }
+        let id = new_pair(mut d, kind)
+        out.push(Bit { what: .Open(id), text: "" })
+        for k in n..end { out.push(bits[k].clone()) }
+        out.push(Bit { what: .Close(id), text: "" })
+        n = end
+    }
+    out
+}
+
+// ---- Boxes
+
+/// `[] ` just typed at the start of a line or a bullet is a task: the line with `- [ ] `, and the caret after it.
+pub fn boxed(line: str, col: u64) -> Option<(str, u64)> {
+    let b: [u8] = line
+    if col < 3 || col > b.len() || b[col - 1] != ' ' || b[col - 2] != ']' { return .None }
+    let open = if b[col - 3] == '[' { col - 3 } else if col >= 4 && b[col - 4] == '[' && (b[col - 3] == ' ' || b[col - 3] == 'x' || b[col - 3] == 'X') { col - 4 } else { return .None }
+    let (block, content) = shape(line)
+    if content.to_u64() != open || !(block is .Para | .Bullet) { return .None }
+    // It has its bullet already, or gets one.
+    let mark = if block is .Bullet { "" } else { "- " }
+    let tick = if col - open == 4 { line[open + 1..open + 2].clone() } else { " " }
+    let head = "${line[..open]}$mark[$tick] "
+    .Some(("$head${line[col..]}", head.len()))
+}

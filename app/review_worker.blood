@@ -1,0 +1,99 @@
+/// One outstanding read plus a replaceable request in the window. A late reply cannot
+/// cross a workspace, file, refresh or mode change. No global cache of historical text.
+namespace app
+
+pub enum ReviewTask {
+    List(ReviewQuery, str)
+    Read(ReviewFile, Option<str>, ReviewView)
+    Project(ReviewView)
+    Check(ReviewFile)
+    Choices(str)
+    Visit(ReviewChoice, str)
+}
+
+pub struct ReviewJob { pub token: u64, pub task: ReviewTask }
+pub enum ReviewResult { Listed(ReviewList), Loaded(ReviewBook, Option<ReviewSpread>), Projected(ReviewSpread), Current(bool), Choices(Vec<ReviewChoice>), Visited(str, Option<core.vault.Vault>, str) }
+pub struct ReviewReply { pub token: u64, pub result: ReviewResult }
+
+fn review_work(program: Option<str>, move job: ReviewJob, mut book: ReviewBook) -> ReviewReply needs { std.sys.Fs, std.sys.Process } {
+    let result: ReviewResult = match move job.task {
+        .List(q, phrase) => {
+            book = ReviewBook {}
+            .Listed(if phrase.is_empty() { review_list(program, q) } else { review_trace(program, q, phrase) })
+        }
+        .Read(row, buffer, options) => {
+            let pair = review_pair(program, row)
+            if buffer is .Some(text) {
+                if !row.other.is_empty() { pair.before = text.clone() }
+                else { pair.before = move pair.after; pair.after = text.clone() }
+            }
+            book = ReviewBook.read(move pair)
+            if row.disk && row.category() == 1 { book.check_links(row) }
+            let spread: Option<ReviewSpread> = if book.error.is_empty() { .Some(book.project(options)) } else { .None }
+            .Loaded(book.clone(), move spread)
+        }
+        .Project(options) => .Projected(book.project(options))
+        .Check(row) => .Current(review_current(row))
+        .Choices(root) => .Choices(review_choices(program, root))
+        .Visit(choice, support) => {
+            let (path, error) = review_visit(program, choice, support)
+            let vault: Option<core.vault.Vault> = if path.is_empty() { .None } else { (try core.vault.Vault.open(path)).ok() }
+            .Visited(choice.name.clone(), move vault, error.clone())
+        }
+    }
+    ReviewReply { token: job.token, result: move result }
+}
+
+fn review_worker(jobs: std.sync.Channel<ReviewJob>, replies: std.sync.Channel<ReviewReply>) needs { std.sys.Fs, std.sys.Process } {
+    let program = find_git()
+    let book = ReviewBook {}
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
+        if jobs.is_closed() { return }
+        let _ = replies.send(review_work(program, move job, mut book))
+    }
+}
+
+fn trade_review(mut s: State, jobs: std.sync.Channel<ReviewJob>, replies: std.sync.Channel<ReviewReply>, mut waiting: bool) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let redraw = false
+    while replies.try_recv().ok() is .Some(reply) {
+        waiting = false
+        if s.panel is .Worktrees && s.review.active && reply.token == s.review.token {
+            s.receive_review(move reply.result)
+            redraw = true
+        }
+    }
+    if s.panel is .Worktrees && s.review.active && !waiting {
+        if std.mem.replace(mut s.review.pending, .None) is .Some(job) {
+            waiting = jobs.try_send(move job).is_ok()
+        } else if s.now_ns > s.review.check_at && !s.review.stale && s.review.spread.is_some() && s.review.current() is .Some(row) {
+            waiting = jobs.try_send(ReviewJob { token: s.review.token, task: .Check(row.to_owned()) }).is_ok()
+            s.review.check_at = s.now_ns + 3_000_000_000
+        }
+    }
+    redraw
+}
+
+/// Check only changed explicit links in a disk snapshot. Never resolve a historical
+/// destination against a different version or open an external URL.
+priv fn ReviewBook.check_links(mut b: ReviewBook, file: ReviewFile) needs { std.sys.Fs } {
+    let budget: u64 = 128
+    for i in b.steps {
+        if b.diff.rows[i].code || b.diff.rows[i].b.is_none() { continue }
+        let previous = core.review.local_targets(b.original(i, true))
+        let targets = core.review.local_targets(b.original(i, false))
+        for t in targets {
+            if previous.contains(t) { continue }
+            if budget == 0 { return }
+            budget -= 1
+            let paths = core.vault.preview_links(t, file.path)
+            let exists = for path in paths {
+                if review_safe(file.root, path) && (try std.sys.Fs.lstat("${file.root}/$path")).ok() is .Some(st) && st.kind is .File { break true }
+            } else { false }
+            if !exists {
+                b.diff.rows[i].note = "Check local link · ${clip(t, 38)}"
+                break
+            }
+        }
+    }
+}

@@ -1,0 +1,178 @@
+/// Links on one line of a note: where they are, and changing or making one without touching the rest
+/// of the line. See `docs/architecture.md`.
+namespace core.link
+
+@derive(Copy, Eq, Show)
+pub enum Form { Inline, Wiki, Bare, Image }
+
+/// `from..to` is all of it. `text` is what shows, which in `[[Note]]` and a bare address is the
+/// address itself.
+@derive(Copy, Eq, Show)
+pub struct Link {
+    pub form: Form
+    pub from: u64, pub to: u64
+    pub text_from: u64, pub text_to: u64
+    pub url_from: u64, pub url_to: u64
+}
+
+/// Puts `text` in place of the bytes `from..to` of the line.
+@derive(Eq, Show)
+pub struct Edit { pub from: u64, pub to: u64, pub text: str }
+
+/// The first link that the selection `lo..hi` reaches into, or that the caret touches if they are
+/// equal. `content` is where the line's text starts.
+pub fn find(line: str, content: u64, lo: u64, hi: u64) -> Option<Link> {
+    let out: Vec<core.md.Span> = []
+    core.md.spans(line, content.to_u32(), mut out)
+    let k: u64 = 0
+    while k < out.len() {
+        let q = out[k]
+        if q.target_end == q.target_start { k += 1; continue }
+        // Text with styles is several spans with one target.
+        let last = k
+        for n in k + 1..out.len() {
+            if out[n].target_start == q.target_start && out[n].target_end == q.target_end { last = n } else if !(out[n].kind is .Syntax) { break }
+        }
+        if whole(line, out, k, last) is .Some(l) {
+            if if lo == hi { l.from <= lo && lo <= l.to } else { l.from < hi && lo < l.to } { return .Some(l) }
+        }
+        k = last + 1
+    }
+    .None
+}
+
+/// The link whose text is the spans `k..=last`.
+priv fn whole(line: str, out: Vec<core.md.Span>, k: u64, last: u64) -> Option<Link> {
+    let q = out[k]
+    let url_from = q.target_start.to_u64()
+    let url_to = q.target_end.to_u64()
+    let l = Link { form: .Bare, from: q.start.to_u64(), to: out[last].end.to_u64(), text_from: q.start.to_u64(), text_to: out[last].end.to_u64(), url_from, url_to }
+    if q.kind is .Url { return .Some(l) }
+    if k == 0 || last + 1 >= out.len() { return .None }
+    if q.kind is .Wiki | .Image {
+        l.form = if q.kind is .Wiki { .Wiki } else { .Image }
+        l.from = out[k - 1].start.to_u64()
+        l.to = out[last + 1].end.to_u64()
+        return .Some(l)
+    }
+    l.form = .Inline
+    if l.from == url_from {
+        // `[](address)`, which shows the address.
+        l.from = out[k - 1].start.to_u64()
+        l.to = out[last + 1].end.to_u64()
+        l.text_from = l.from + 1
+        l.text_to = l.text_from
+        return .Some(l)
+    }
+    let end = last + 1
+    while end < out.len() && !(out[end].start <= q.target_start && out[end].end >= q.target_end) { end += 1 }
+    let open = k - 1
+    while open > 0 && !(out[open].kind is .Syntax && line.byte(out[open].start.to_u64()) == '[') { open -= 1 }
+    if end == out.len() || line.byte(out[open].start.to_u64()) != '[' { return .None }
+    l.from = out[open].start.to_u64()
+    l.to = out[end].end.to_u64()
+    l.text_from = l.from + 1
+    l.text_to = out[end].start.to_u64()
+    .Some(l)
+}
+
+/// How to write a link: as `[[url|text]]` if `wiki`; in a `table`, `|` is escaped.
+@derive(Copy)
+pub struct Style { pub wiki: bool = false, pub table: bool = false }
+
+/// What to write for a link to `url` that shows `text`. Without a `url` it is only the text.
+pub fn compose(text: str, url: str, style: Style) -> str {
+    let table = style.table
+    if url.is_empty() { return if table { piped(text) } else { text.clone() } }
+    if style.wiki && fits_wiki(url) && fits_wiki(text) {
+        if text.is_empty() || text == url { return "[[$url]]" }
+        return if table { "[[$url\\|$text]]" } else { "[[$url|$text]]" }
+    }
+    let shown = if text.is_empty() { url } else { text }
+    "[${label_of(shown, table)}](${address_of(url)})"
+}
+
+/// The smallest edit that makes `l` show `text` and lead to `url`; `.None` if it does already. An
+/// empty `url` leaves only the text. A title after the address stays.
+pub fn change(line: str, l: Link, text: str, url: str, style: Style) -> Option<Edit> {
+    let table = style.table
+    let old_text: str = line[l.text_from..l.text_to].clone()
+    let old_url: str = line[l.url_from..l.url_to].clone()
+    if text == old_text && url == old_url { return .None }
+    if url.is_empty() || !(l.form is .Inline) {
+        // A bare address that stays one.
+        if l.form is .Bare && text == old_url && !url.is_empty() && !style.wiki { return .Some(Edit { from: l.from, to: l.to, text: bare_or_link(url, table) }) }
+        // `[[Note]]` that shows its name goes on showing it.
+        let shown = if style.wiki && l.form is .Wiki && text == old_text && old_text == old_url && !url.is_empty() { "" } else { text }
+        return .Some(Edit { from: l.from, to: l.to, text: compose(shown, url, style) })
+    }
+    let angled = l.url_from > 0 && line.byte(l.url_from - 1) == '<'
+    let to = if angled { l.url_to + 1 } else { l.url_to }
+    let kept = if angled { l.url_from - 1 } else { l.url_from }
+    let shown = if text == old_text { text.clone() } else { label_of(if text.is_empty() { url } else { text }, table) }
+    let address = if url == old_url { line[kept..to].clone() } else { address_of(url) }
+    // Between them is `](`, with any spaces it has.
+    .Some(Edit { from: l.text_from, to, text: "$shown${line[l.text_to..kept]}$address" })
+}
+
+priv fn bare_or_link(url: str, table: bool) -> str {
+    let out: Vec<core.md.Span> = []
+    core.md.spans(url, 0, mut out)
+    if out.len() == 1 && out[0].kind is .Url { url.clone() } else { compose(url, url, Style { table }) }
+}
+
+priv fn fits_wiki(s: str) -> bool { !s.contains("|") && !s.contains("[") && !s.contains("]") }
+
+priv fn piped(s: str) -> str { escaped(s, false, true) }
+
+/// `text` as the text of a link: brackets that would end it are escaped.
+priv fn label_of(text: str, table: bool) -> str {
+    let b: [u8] = text
+    let depth: u64 = 0
+    let safe = !text.contains("](") && !text.contains("[[")
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' { i += 2; continue }
+        if b[i] == '[' { depth += 1 }
+        if b[i] == ']' { if depth == 0 { safe = false; break }; depth -= 1 }
+        i += 1
+    }
+    escaped(text, !safe || depth > 0, table)
+}
+
+/// Escapes brackets, `|`, and a lone `\` at the end, except where they are escaped already.
+priv fn escaped(s: str, brackets: bool, bars: bool) -> str {
+    let b: [u8] = s
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' {
+            if i + 1 == b.len() { out.push(s[start..]); out.push("\\"); return out }
+            i += 2
+            continue
+        }
+        if (brackets && (b[i] == '[' || b[i] == ']')) || (bars && b[i] == '|') {
+            out.push(s[start..i])
+            out.push("\\")
+            start = i
+        }
+        i += 1
+    }
+    out.push(s[start..])
+    out
+}
+
+/// `url` as the address of a link, in `<>` if it has spaces or parentheses that do not match.
+priv fn address_of(url: str) -> str {
+    let clean = url.replace("<", "%3C").replace(">", "%3E").replace("|", "%7C")
+    let depth: u64 = 0
+    let plain = !clean.contains(" ") && !clean.contains("\t") && !clean.contains("\\")
+    let b: [u8] = clean
+    for c in b {
+        if c == '(' { depth += 1 }
+        if c == ')' { if depth == 0 { plain = false; break }; depth -= 1 }
+    }
+    if plain && depth == 0 { return clean }
+    "<${clean.replace("\\", "%5C")}>"
+}

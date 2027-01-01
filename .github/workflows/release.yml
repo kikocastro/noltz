@@ -1,0 +1,97 @@
+# Signs and notarises a version tag and puts it in a draft release. See docs/releasing.md.
+# It runs only for tags pushed to this repository, so pull requests, also those from forks, never get the secrets.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: check
+    runs-on: macos-26
+    timeout-minutes: 90
+    permissions:
+      contents: write # to create the draft release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The tag is the version, and is on main
+        run: |
+          version=$(scripts/version.sh)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but core/core.blood has version $version"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main"
+            exit 1
+          fi
+
+      - name: Install Blood
+        run: scripts/install-blood.sh
+
+      - name: Put the certificate in a keychain of its own
+        env:
+          CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          for name in CERTIFICATE_P12 CERTIFICATE_PASSWORD NOTARY_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::The secret for $name is missing. See docs/releasing.md"
+              exit 1
+            fi
+          done
+          umask 077
+          keychain=$RUNNER_TEMP/noltz.keychain-db
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          printf '%s' "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -f pkcs12 -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          # codesign looks only in keychains on this list.
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application: /{print $2}')
+          if [ "$(printf '%s' "$identity" | grep -c .)" -ne 1 ]; then
+            echo "::error::MACOS_CERTIFICATE_P12 must hold one valid Developer ID Application certificate with its key"
+            exit 1
+          fi
+          echo "NOLTZ_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Build, sign and notarise
+        env:
+          NOLTZ_NOTARY_KEY: ${{ runner.temp }}/notary.p8
+          NOLTZ_NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOLTZ_NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: scripts/package-mac.sh
+
+      - name: Remove the keychain and keys
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+          if [ -e "$RUNNER_TEMP/noltz.keychain-db" ]; then security delete-keychain "$RUNNER_TEMP/noltz.keychain-db"; fi
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --title "Noltz ${GITHUB_REF_NAME#v}" target/Noltz-*.zip target/Noltz-*.zip.sha256

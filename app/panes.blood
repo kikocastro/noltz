@@ -1,0 +1,242 @@
+/// Columns of panes, each pane with its own tabs. A note is open in at most one pane.
+namespace app
+
+/// `front` is the `id` of the tab it shows; 0 when it has none.
+@derive(Copy)
+pub struct Pane { pub id: u64, pub front: u64 = 0, pub weight: f32 = 1.0 }
+
+pub struct Column { pub id: u64, pub panes: Vec<Pane>, pub weight: f32 = 1.0 }
+
+priv const LINE_W: f32 = 1.0
+pub const MIN_PANE_W: f32 = 260.0
+const MIN_PANE_H: f32 = 180.0
+
+pub fn State.fresh_id(mut s: State) -> u64 {
+    s.last_id += 1
+    s.last_id
+}
+
+/// Column and row of a pane.
+pub fn State.spot(s: State, pane: u64) -> (u64, u64) {
+    for c in 0..s.cols.len() {
+        for r in 0..s.cols[c].panes.len() { if s.cols[c].panes[r].id == pane { return (c, r) } }
+    }
+    (0, 0)
+}
+
+pub fn State.pane_ids(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in 0..s.cols.len() { for r in 0..s.cols[c].panes.len() { out.push(s.cols[c].panes[r].id) } }
+    out
+}
+
+/// Where a pane is, tabs included, from the top left of the area beside the file list.
+pub fn State.pane_box(s: State, pane: u64) -> ui.Rect {
+    let (c, r) = s.spot(pane)
+    let (x, w) = s.pane_extent(.None, c)
+    let (y, h) = s.pane_extent(.Some(c), r)
+    ui.Rect { x, y, w, h }
+}
+
+/// Average column width for checking whether there is room when the panel takes `aside`.
+pub fn State.col_w(s: State, aside: f32) -> f32 { share(s.win_w - s.side_w() - aside, s.cols.len()) }
+
+priv fn share(room: f32, n: u64) -> f32 { (room - (n - 1).to_f32() * LINE_W) / n.to_f32() }
+
+/// The tabs of a pane, as places in `docs`.
+pub fn State.tabs(s: State, pane: u64) -> Vec<u64> { [i for i in 0..s.docs.len() if s.docs[i].pane == pane] }
+
+/// The tab a pane shows, as its place in `docs`.
+pub fn State.front(s: State, pane: u64) -> Option<u64> {
+    let (c, r) = s.spot(pane)
+    let id = s.cols[c].panes[r].front
+    for i in 0..s.docs.len() { if s.docs[i].id == id && s.docs[i].pane == pane { return .Some(i) } }
+    .None
+}
+
+pub fn State.set_front(mut s: State, pane: u64, doc: u64) {
+    let (c, r) = s.spot(pane)
+    s.cols[c].panes[r].front = doc
+}
+
+/// Brings tab `i` to the front of its pane and the keyboard to that pane.
+pub fn State.show(mut s: State, i: u64) {
+    if s.cur != i { s.remember_here() }
+    let pane = s.docs[i].pane
+    s.set_front(pane, s.docs[i].id)
+    s.focus = pane
+    s.cur = i
+}
+
+/// Moves the keyboard to a pane, which may be empty.
+pub fn State.focus_pane(mut s: State, pane: u64) {
+    s.focus = pane
+    s.cur = s.front(pane) ?? s.docs.len()
+    s.after_switch()
+}
+
+/// Whether another pane beside or below `pane` would be big enough to read.
+pub fn State.has_room(s: State, pane: u64, down: bool) -> bool {
+    let (c, _) = s.spot(pane)
+    if down { return share(s.win_h - STATUS_H, s.cols[c].panes.len() + 1) >= MIN_PANE_H }
+    share(s.win_w - s.side_w() - s.links_w(), s.cols.len() + 1) >= MIN_PANE_W
+}
+
+/// Adds an empty pane beside or below the one in use. False if it would be too small to read.
+pub fn State.split(mut s: State, down: bool) -> bool {
+    let (c, r) = s.spot(s.focus)
+    if !s.has_room(s.focus, down) { s.say("There is no room for another pane", true); return false }
+    let id = s.fresh_id()
+    if down { s.insert_pane(c, r + 1, id) } else {
+        let col = s.fresh_id()
+        let old = std.mem.replace(mut s.cols, [])
+        let k: u64 = 0
+        for x in move old {
+            s.cols.push(move x)
+            if k == c { s.cols.push(Column { id: col, panes: [Pane { id }] }) }
+            k += 1
+        }
+    }
+    s.focus_pane(id)
+    true
+}
+
+priv fn State.insert_pane(mut s: State, c: u64, at: u64, id: u64) {
+    let out: Vec<Pane> = []
+    for r in 0..s.cols[c].panes.len() {
+        if r == at { out.push(Pane { id }) }
+        out.push(s.cols[c].panes[r])
+    }
+    if at >= s.cols[c].panes.len() { out.push(Pane { id }) }
+    s.cols[c].panes = move out
+}
+
+/// Takes away a pane without tabs, unless it is the only one.
+pub fn State.drop_pane(mut s: State, pane: u64) {
+    let ids = s.pane_ids()
+    if ids.len() < 2 || !ids.contains(pane) { return }
+    let (c, r) = s.spot(pane)
+    if s.cols[c].panes.len() > 1 {
+        if (try s.cols[c].panes.remove(r)).is_err() { return }
+        if s.cols[c].panes.len() == 1 { s.cols[c].panes[0].weight = 1.0 }
+    } else {
+        if (try s.cols.remove(c)).is_err() { return }
+        if s.cols.len() == 1 { s.cols[0].weight = 1.0 }
+    }
+    if s.focus != pane { return }
+    let k: u64 = 0
+    while k < ids.len() && ids[k] != pane { k += 1 }
+    s.focus = if k > 0 { ids[k - 1] } else { ids[1] }
+}
+
+/// Takes tab `i` off the front of its pane, showing the tab beside it instead.
+pub fn State.step_aside(mut s: State, i: u64) {
+    let pane = s.docs[i].pane
+    if s.front(pane) != .Some(i) { return }
+    let tabs = s.tabs(pane)
+    let k: u64 = 0
+    while tabs[k] != i { k += 1 }
+    let next = if k > 0 { s.docs[tabs[k - 1]].id } else if tabs.len() > 1 { s.docs[tabs[1]].id } else { 0 }
+    s.set_front(pane, next)
+}
+
+/// Removes tab `i`, and its pane if that was the last tab there.
+pub fn State.drop_tab(mut s: State, i: u64) {
+    let pane = s.docs[i].pane
+    s.step_aside(i)
+    if (try s.docs.remove(i)).is_err() { return }
+    if s.tabs(pane).is_empty() { s.drop_pane(pane) }
+    s.focus_pane(s.focus)
+}
+
+pub fn State.step_pane(mut s: State, forward: bool) {
+    let ids = s.pane_ids()
+    let n = ids.len()
+    if n < 2 { return }
+    let k: u64 = 0
+    while ids[k] != s.focus { k += 1 }
+    s.focus_pane(ids[if forward { (k + 1) % n } else { (k + n - 1) % n }])
+}
+
+/// Moves the tab in front to the next pane, making one if there is only this one.
+pub fn State.move_tab(mut s: State) {
+    let i = s.cur
+    let from = s.docs[i].pane
+    if s.pane_ids().len() == 1 {
+        if s.tabs(from).len() < 2 { s.say("Open another note first, or split the window", false); return }
+        if !s.split(false) { return }
+    } else {
+        s.step_pane(true)
+    }
+    let to = s.focus
+    s.step_aside(i)
+    s.docs[i].pane = to
+    if s.tabs(from).is_empty() { s.drop_pane(from) }
+    s.show(i)
+    s.after_switch()
+}
+
+/// Opens the tabs of a session in the panes they were in, each at its caret and scroll. Notes that are gone are left out.
+pub fn State.restore(mut s: State, was: Session) needs { ui.WindowHost, std.sys.Fs } {
+    s.restoring = true
+    s.places = was.places.clone()
+    s.places.recent.retain { v => s.vault.find(v.path).is_some() }
+    for i in 0..std.num.min(3, s.places.recent.len()) {
+        if s.vault.find(s.places.recent[i].path) is .Some(id) && s.vault.notes[id.to_u64()].size <= 524288 {
+            s.places.recent[i].section = clip(core.sections.around(s.vault.text(id), s.places.recent[i].line), 70)
+        }
+    }
+    s.back = was.back.clone()
+    s.forward = was.forward.clone()
+    s.folds = was.folds.clone()
+    let last: Option<(u64, u64)> = .None
+    let fronts: Vec<u64> = []
+    let cur: u64 = 0
+    for k in 0..was.tabs.len() {
+        let t = was.tabs[k].clone()
+        if s.vault.find(t.path).is_none() { continue }
+        if last is .Some(at) && at != (t.col, t.row) {
+            if !s.split(at.0 == t.col) { s.toast = "" }
+        }
+        last = .Some((t.col, t.row))
+        s.open_note(t.path, .None)
+        if !s.has_doc() || s.docs[s.cur].path != t.path { continue }
+        let (c, r) = s.spot(s.focus)
+        s.cols[c].weight = t.col_weight
+        s.cols[c].panes[r].weight = t.pane_weight
+        if t.caret is .Some((line, col)) { s.docs[s.cur].buf.set_caret(core.buffer.Pos { line, col }, false) }
+        s.docs[s.cur].back_at = t.view
+        s.docs[s.cur].reading = t.reading
+        s.docs[s.cur].tucked = t.tucked
+        if t.front { fronts.push(s.docs[s.cur].id) }
+        if k == was.cur { cur = s.docs[s.cur].id }
+    }
+    // A pane whose only note failed to open is of no use.
+    for id in s.pane_ids() { if s.tabs(id).is_empty() { s.drop_pane(id) } }
+    fronts.push(cur)
+    for id in fronts { for i in 0..s.docs.len() { if s.docs[i].id == id { s.show(i) } } }
+    s.focus_pane(s.focus)
+    s.restoring = false
+}
+
+pub fn State.session(s: State) -> Session {
+    let out = Session { capture_route: s.capture_route.clone(), capture_meta: s.capture_meta.clone(), places: s.places.clone(), back: s.back.clone(), forward: s.forward.clone(), root: s.vault.root.clone(), look: s.look, zoom: s.zoom, width: s.page_width, font: s.font, props: s.show_props, read_only: s.vault.read_only, follow: s.follow, markdown: s.markdown, aside: s.aside, aside_tab: s.aside_tab, sidebar: s.sidebar, unfolded: s.unfolded(), top: s.top.clone(), folds: s.all_folds(), recent: [c.name() for c in s.recent] }
+    out.sticky_headings = s.sticky_headings
+    out.aside_width = s.aside_width
+    out.sidebar_width = s.sidebar_width
+    out.research = if s.panel is .Search { s.research() } else { s.discovery.last.clone() }
+    out.saved_queries = s.discovery.saved.clone()
+    out.excluded = s.discovery.excluded.clone()
+    out.handoffs = s.drafts.handoffs.clone()
+    for c in 0..s.cols.len() {
+        for r in 0..s.cols[c].panes.len() {
+            let pane = s.cols[c].panes[r]
+            for i in s.tabs(pane.id) {
+                if i == s.cur { out.cur = out.tabs.len() }
+                let head = s.docs[i].buf.sel.head
+                out.tabs.push(SavedTab { path: s.docs[i].path.clone(), col: c, row: r, col_weight: s.cols[c].weight, pane_weight: pane.weight, front: s.docs[i].id == pane.front, caret: .Some((head.line, head.col)), view: s.view_of(i), reading: s.docs[i].reading, tucked: s.docs[i].tucked })
+            }
+        }
+    }
+    out
+}

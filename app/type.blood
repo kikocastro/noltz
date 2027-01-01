@@ -1,0 +1,40 @@
+/// Text measurement. The toolkit's own cache holds 1,024 strings, too few to wrap a long note, so
+/// this keeps one map per face and size and only asks the system about words it has not seen.
+namespace app
+
+priv const MAX_WORDS: u64 = 60_000
+
+priv struct Sheet { face: u8, size: f32, at: Map<Vec<u8>, u32>, widths: Vec<f32> }
+
+pub struct Ruler { pub host: u64 = 0, priv sheets: Vec<Sheet> = [] }
+
+pub fn Ruler.width(mut r: Ruler, text: [u8], face: u8, size: f32) -> f32 needs { ui.WindowHost } {
+    if text.len() == 0 { return 0.0 }
+    let k: u64 = 0
+    while k < r.sheets.len() && !(r.sheets[k].face == face && r.sheets[k].size == size) { k += 1 }
+    if k == r.sheets.len() { r.sheets.push(Sheet { face, size, at: Map.new(), widths: [] }) }
+    // Looking up a slice allocates nothing; only a word seen for the first time is copied.
+    let slot = r.sheets[k].at.index_of_slice(text) catch { std.NotFound {} => std.u64.MAX }
+    if slot != std.u64.MAX { return r.sheets[k].widths[slot] }
+    let w: f32 = if r.host == 0 {
+        text.len().to_f32() * size * 0.5
+    } else {
+        ui.WindowHost.measure_text(r.host, text, size, face.to_u64(), "")
+    }
+    if r.sheets[k].widths.len() >= MAX_WORDS {
+        r.sheets[k].at = Map.new()
+        r.sheets[k].widths.clear()
+    }
+    // Entries are never removed one by one, so a key's index in the map is its index in `widths`.
+    r.sheets[k].at.insert(text.to_vec(), r.sheets[k].widths.len().to_u32())
+    r.sheets[k].widths.push(w)
+    w
+}
+
+/// Measures with the fonts of window `host` from now on. True if that makes earlier widths wrong.
+pub fn Ruler.use_host(mut r: Ruler, host: u64) -> bool {
+    if r.host == host { return false }
+    r.host = host
+    r.sheets.clear()
+    true
+}

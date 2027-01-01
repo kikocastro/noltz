@@ -1,0 +1,245 @@
+/// How a workspace was left, as lines of text. `workspaces.blood` keeps one of these for each of them, in a file
+/// outside the vault.
+///
+/// A new thing to remember needs a field here, a line in `encode` and in `decode`, and its place in
+/// `State.session` and `State.put_on`. A line that is missing or makes no sense leaves the field as it is.
+namespace app
+
+/// A tab and the pane it was in. `front`: it was the one showing. `caret`: its line and place in it.
+/// `view`: a line, and how far below the top of the page it was; `.None` at the top of the note. `reading`: it was open
+/// for reading.
+pub struct SavedTab { pub path: str, pub col: u64 = 0, pub row: u64 = 0, pub col_weight: f32 = 1.0, pub pane_weight: f32 = 1.0, pub front: bool = false, pub caret: Option<(u64, u64)> = .None, pub view: Option<(u64, f32)> = .None, pub reading: bool = false, pub tucked: bool = false }
+
+pub struct Session {
+    pub places: Places = Places {}
+    pub back: Vec<Visit> = []
+    pub forward: Vec<Visit> = []
+    pub root: str = ""
+    pub capture_route: Option<str> = .None
+    pub capture_meta: Vec<str> = []
+    pub look: Look = .System
+    pub zoom: f32 = 16.0
+    pub width: Option<u64> = .None
+    pub font: Font = .Sans
+    /// Whether properties start unfolded. `folds` has the notes where someone chose.
+    pub props: bool = true
+    pub read_only: bool = false
+    /// Whether the file list goes to each note that comes to the front.
+    pub follow: bool = true
+    /// Whether the line with the caret shows its Markdown.
+    pub markdown: bool = false
+    /// Whether the panel beside the page is open, and on which tab.
+    pub aside: bool = false
+    pub aside_tab: Aside = .Contents
+    /// Whether the file list shows, and which of its folders are open.
+    pub sidebar: bool = true
+    pub sticky_headings: bool = true
+    pub aside_width: f32 = LINKS_W
+    pub sidebar_width: f32 = SIDEBAR_W
+    pub unfolded: Vec<str> = []
+    /// The only folder it shows, if not all.
+    pub top: str = ""
+    pub tabs: Vec<SavedTab> = []
+    pub cur: u64 = 0
+    pub handoffs: Vec<DraftRef> = []
+    pub folds: Vec<NoteFolds> = []
+    /// Names of commands, the last used first.
+    pub recent: Vec<str> = []
+    pub saved_queries: Vec<SavedSearch> = []
+    pub excluded: Vec<str> = []
+    pub research: Research = Research {}
+}
+
+pub fn Session.encode(s: Session) -> str {
+    let out = "format 2\nroot ${std.json.encode(s.root)}\nlook ${match s.look { .System => "system", .Dark => "dark", .Light => "light" }}\nzoom ${s.zoom.to_u64()}\nfont ${s.font.name()}\nprops ${if s.props { "open" } else { "folded" }}\nmode ${if s.read_only { "read-only" } else { "edit" }}\nlist ${if s.follow { "follows" } else { "stays" }}\nside ${if s.aside_tab is .Links { "backlinks" } else { "contents" }} ${if s.aside { "open" } else { "closed" }}\ncur ${s.cur}\n"
+    if s.capture_route is .Some(folder) { out.push("capture-route ${std.json.encode(folder)}\n") }
+    for field in s.capture_meta { out.push("capture-field ${std.json.encode(field)}\n") }
+    if !s.research.search.query.is_empty() { out.push("research ${std.json.encode(s.research)}\n") }
+    for search in s.saved_queries { out.push("saved-search ${std.json.encode(search)}\n") }
+    for folder in s.excluded { out.push("search-hide ${std.json.encode(folder)}\n") }
+    if s.width is .Some(w) { out.push("width $w\n") }
+    if s.sidebar_width != SIDEBAR_W { out.push("files-width ${s.sidebar_width.to_u64()}\n") }
+    if !s.sticky_headings { out.push("sticky-headings off\n") }
+    if s.aside_width != LINKS_W { out.push("aside-width ${s.aside_width.to_u64()}\n") }
+    if !s.sidebar { out.push("files hidden\n") }
+    if s.markdown { out.push("markdown shown\n") }
+    if !s.top.is_empty() { out.push("top ${std.json.encode(s.top)}\n") }
+    for path in s.places.pins { out.push("pin ${std.json.encode(path)}\n") }
+    append_visits(mut out, "visit", s.places.recent)
+    append_visits(mut out, "back", s.back)
+    append_visits(mut out, "forward", s.forward)
+    for path in s.unfolded { out.push("unfolded ${std.json.encode(path)}\n") }
+    for name in s.recent { out.push("recent $name\n") }
+    for d in s.handoffs { out.push("handoff ${std.json.encode(d)}\n") }
+    for t in s.tabs {
+        out.push("tab ${std.json.encode(t.path)}\nat ${t.col} ${t.row}${if t.front { " front" } else { "" }}\n")
+        if t.col_weight != 1.0 || t.pane_weight != 1.0 {
+            out.push("split ${(t.col_weight * 100000.0).round().to_u64()} ${(t.pane_weight * 100000.0).round().to_u64()}\n")
+        }
+        if t.caret is .Some((line, col)) { out.push("caret $line $col\n") }
+        if t.view is .Some((line, y)) { out.push("view $line ${y.round().to_i64()}\n") }
+        if t.tucked { out.push("tab-strip tucked\n") }
+        if t.reading { out.push("page reading\n") }
+    }
+    for n in s.folds {
+        out.push("folds ${std.json.encode(n.path)}\n")
+        if n.props is .Some(open) { out.push("properties ${if open { "open" } else { "folded" }}\n") }
+        for f in n.folds { out.push("fold ${f.line} ${f.mark}\n") }
+        for t in n.tables {
+            out.push("columns ${t.mark}")
+            for w in t.widths { out.push(" $w") }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+pub fn Session.decode(text: str) -> Session {
+    let modern = text.starts_with("format 2\n")
+    // A truncated modern session stays read-only until its mode is known.
+    let s = Session { read_only: modern }
+    for line in text.lines() {
+        let at = line.find(" ") catch { std.NotFound {} => continue }
+        let value = line[at + 1..].clone()
+        if modern && (line[..at] == "root" || line[..at] == "top" || line[..at] == "unfolded" || line[..at] == "tab" || line[..at] == "folds") {
+            let .Some(path) = (try std.json.decode<str>(value)).ok() else { continue }
+            value = move path
+        }
+        match line[..at] {
+            "capture-route" => if modern { s.capture_route = (try std.json.decode<str>(value)).ok() }
+            "capture-field" => if modern && (try std.json.decode<str>(value)) is .Ok(field) { s.capture_meta.push(move field) }
+            "research" => if (try std.json.decode<Research>(value)).ok() is .Some(r) {
+                s.research = r.clone()
+                s.research.limit = std.num.clamp(r.limit, 200, 1_000_000)
+            }
+            "saved-search" => if (try std.json.decode<SavedSearch>(value)).ok() is .Some(q) { s.saved_queries.push(q.clone()) }
+            "search-hide" => if (try std.json.decode<str>(value)).ok() is .Some(f) && f.ends_with("/") { s.excluded.push(f.clone()) }
+            "root" => s.root = move value
+            "look" => s.look = match value { "dark" => .Dark, "light" => .Light, _ => .System }
+            // Before `look`, the theme was saved even if never chosen. It started dark, so only light was a choice.
+            "theme" => if value == "light" { s.look = .Light }
+            "zoom" => s.zoom = std.num.clamp((std.num.parse_u64(value) ?? 16).to_f32(), 11.0, 28.0)
+            "width" => { let w: Option<u64> = try std.num.parse_u64(value); if w is .Some(n) { s.width = .Some(std.num.clamp(n, 50, 100)) } }
+            "font" => s.font = match value { "serif" => .Serif, "mono" => .Mono, _ => .Sans }
+            "cur" => s.cur = std.num.parse_u64(value) ?? 0
+            // If it can't be read, nothing is written.
+            "mode" => s.read_only = value != "edit"
+            "markdown" => s.markdown = value == "shown"
+            "list" => s.follow = value != "stays"
+            "side" => { s.aside = value.ends_with(" open"); s.aside_tab = if value.starts_with("backlinks") { .Links } else { .Contents } }
+            "sticky-headings" => s.sticky_headings = value != "off"
+            "aside-width" => {
+                let w = (std.num.parse_u64(value) ?? 0).to_f32()
+                if w >= ASIDE_MIN && w <= SIDEBAR_MAX { s.aside_width = w }
+            }
+            "files-width" => {
+                let w = (std.num.parse_u64(value) ?? 0).to_f32()
+                if w >= SIDEBAR_MIN && w <= SIDEBAR_MAX { s.sidebar_width = w }
+            }
+            "files" => s.sidebar = value != "hidden"
+            "pin" => if s.places.pins.len() < PIN_LIMIT && (try std.json.decode<str>(value)).ok() is .Some(path) && !path.is_empty() && !s.places.pins.contains(path) { s.places.pins.push(path.clone()) }
+            "visit" => read_visit(mut s.places.recent, value)
+            "back" => read_visit(mut s.back, value)
+            "forward" => read_visit(mut s.forward, value)
+            "unfolded" => s.unfolded.push(move value)
+            "top" => if value.ends_with("/") { s.top = move value }
+            "props" => s.props = value != "folded"
+            "recent" => s.recent.push(move value)
+            "tab" => s.tabs.push(SavedTab { path: move value })
+            "handoff" => if s.handoffs.len() < HANDOFF_LIMIT && saved_handoff(value) is .Some(d) { s.handoffs.push(d.clone()) }
+            "at" => {
+                let n = s.tabs.len()
+                let parts = value.split(" ")
+                if n > 0 && parts.len() >= 2 {
+                    s.tabs[n - 1].col = std.num.parse_u64(parts[0]) ?? 0
+                    s.tabs[n - 1].row = std.num.parse_u64(parts[1]) ?? 0
+                    s.tabs[n - 1].front = parts.len() > 2
+                }
+            }
+            "split" => {
+                let n = s.tabs.len()
+                let parts = value.split(" ")
+                if n == 0 || parts.len() != 2 { continue }
+                let x = std.num.parse_u64(parts[0]) ?? 0
+                let y = std.num.parse_u64(parts[1]) ?? 0
+                if x > 0 && y > 0 && x <= 100_000_000 && y <= 100_000_000 {
+                    s.tabs[n - 1].col_weight = x.to_f32() / 100000.0
+                    s.tabs[n - 1].pane_weight = y.to_f32() / 100000.0
+                }
+            }
+            "caret" | "view" => {
+                let n = s.tabs.len()
+                let parts = value.split(" ")
+                if n == 0 || parts.len() != 2 { continue }
+                let first: Option<u64> = try std.num.parse_u64(parts[0])
+                let second: Option<i64> = try std.num.parse_i64(parts[1])
+                if first is .Some(a) && second is .Some(b) {
+                    if line[..at] == "view" { s.tabs[n - 1].view = .Some((a, std.num.clamp(b, -100_000, 100_000).to_f32())) }
+                    else if b >= 0 { s.tabs[n - 1].caret = .Some((a, b.to_u64())) }
+                }
+            }
+            "tab-strip" => { let n = s.tabs.len(); if n > 0 { s.tabs[n - 1].tucked = value == "tucked" } }
+            "page" => { let n = s.tabs.len(); if n > 0 { s.tabs[n - 1].reading = value == "reading" } }
+            "folds" => s.folds.push(NoteFolds { path: move value })
+            "properties" => {
+                let n = s.folds.len()
+                if n > 0 && (value == "open" || value == "folded") { s.folds[n - 1].props = .Some(value == "open") }
+            }
+            "fold" => {
+                let n = s.folds.len()
+                let parts = value.split(" ")
+                if n == 0 || parts.len() != 2 { continue }
+                let at: Option<u64> = try std.num.parse_u64(parts[0])
+                let sum: Option<u64> = try std.num.parse_u64(parts[1])
+                if at is .Some(line) && sum is .Some(mark) { s.folds[n - 1].folds.push(Fold { line, mark }) }
+            }
+            "columns" => {
+                let n = s.folds.len()
+                let parts = value.split(" ")
+                if n == 0 || parts.len() < 2 || parts.len() > 200 { continue }
+                let nums: Vec<u64> = []
+                for part in parts {
+                    // The first is the table's mark, then a width per column.
+                    let v: Option<u64> = try std.num.parse_u64(part)
+                    if v is .Some(x) && (nums.is_empty() || x <= 10_000_000) { nums.push(x) }
+                }
+                if nums.len() != parts.len() { continue }
+                s.folds[n - 1].tables.push(TableWidths { mark: nums[0], widths: [nums[k] for k in 1..nums.len()] })
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+test "a session survives a round trip" {
+    let s = Session { root: "/tmp/my notes", look: .Light, zoom: 18.0, width: .Some(80), font: .Serif, props: false, read_only: true, follow: false, markdown: true, cur: 1, recent: ["Bold", "Open today's note"], tabs: [SavedTab { path: "a.md" }, SavedTab { path: "Pasta/ação.md", col: 1, row: 2, front: true, caret: .Some((3, 14)), view: .Some((2, -7.0)), reading: true }], sidebar: false, unfolded: ["Pasta/", "Pasta/Más/"], top: "Pasta/Más/", folds: [NoteFolds { path: "Pasta/ação.md", folds: [Fold { line: 0, mark: std.u64.MAX }, Fold { line: 12, mark: 7 }], props: .Some(true) }, NoteFolds { path: "b.md", props: .Some(false) }, NoteFolds { path: "c.md", folds: [Fold { line: 1, mark: 2 }] }, NoteFolds { path: "d.md", tables: [TableWidths { mark: std.u64.MAX, widths: [450, 1200] }] }] }
+    let t = Session.decode(s.encode())
+    assert t.root == "/tmp/my notes" && t.look == .Light && t.zoom == 18.0 && t.width == .Some(80) && t.font == .Serif && t.cur == 1 && !t.props && t.read_only && !t.follow && t.markdown
+    assert t.recent == s.recent
+    assert t.tabs.len() == 2 && t.tabs[1].path == "Pasta/ação.md"
+    assert t.folds.len() == 4 && t.folds[3].tables.len() == 1 && t.folds[3].tables[0].mark == std.u64.MAX && t.folds[3].tables[0].widths == s.folds[3].tables[0].widths && t.folds[0].path == "Pasta/ação.md" && t.folds[0].folds == s.folds[0].folds
+    assert t.folds[0].props == .Some(true) && t.folds[1].path == "b.md" && t.folds[1].props == .Some(false) && t.folds[1].folds.is_empty() && t.folds[2].props is .None
+    assert t.top == "Pasta/Más/" && Session.decode("top Pasta\n").top.is_empty() && !t.sidebar && t.unfolded == s.unfolded && t.tabs[1].caret == .Some((3, 14)) && t.tabs[1].view == .Some((2, -7.0)) && t.tabs[0].caret is .None && t.tabs[0].view is .None
+    assert t.tabs[1].col == 1 && t.tabs[1].row == 2 && t.tabs[1].front && !t.tabs[0].front && t.tabs[1].reading && !t.tabs[0].reading
+}
+
+test "a theme is remembered only if someone chose it" {
+    for look in [Look.System, .Dark, .Light] { assert Session.decode(Session { look }.encode()).look == look }
+    assert Session.decode("root /tmp/n\nzoom 16\n").look == .System
+    assert Session.decode("look sepia\n").look == .System
+    // Files from before `look`.
+    assert Session.decode("root /tmp/n\ntheme dark\nzoom 16\n").look == .System
+    assert Session.decode("root /tmp/n\ntheme light\nzoom 16\n").look == .Light
+}
+
+test "a damaged session file is harmless" {
+    let t = Session.decode("properties open\nzoom huge\nwidth wide\nfont papyrus\nnonsense\nat 1 1\ncur -4\ntab x.md\nat 9\nfold 1 2\nfolds x.md\nfold 3\nfold a b\nproperties maybe\n")
+    assert t.folds.len() == 1 && t.folds[0].is_empty()
+    assert Session.decode("width 7\n").width == .Some(50) && Session.decode(Session {}.encode()).width is .None
+    // A mode that can't be read counts as read-only.
+    assert Session.decode("mode read-on\n").read_only && !Session.decode("mode edit\n").read_only
+    let u = Session.decode("page reading\ncaret 1 1\nview 1 1\ntab x.md\ncaret 1\ncaret -1 2\ncaret 1 -2\nview a b\npage 7\nfiles maybe\n")
+    assert u.tabs.len() == 1 && u.tabs[0].caret is .None && u.tabs[0].view is .None && !u.tabs[0].reading && u.sidebar
+    assert t.zoom == 16.0 && t.width is .None && t.font == .Sans && t.cur == 0 && t.root.is_empty() && !t.read_only && t.follow
+}

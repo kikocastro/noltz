@@ -1,0 +1,564 @@
+/// The page with its Markdown out of sight, which is how it shows unless `State.markdown` is on: where the
+/// caret can be, and what keys and commands do there. `core.rich` knows the places in a line and changes
+/// lines; `core.buffer` puts edits together.
+///
+/// The caret of the buffer is always a byte of the line. When marks are beside it, the side it is on says
+/// how what is typed next looks. `Doc.brush` says so where no place can, as after ⌘B on an empty line.
+namespace app
+
+/// The styles of what is typed next, for as long as neither the text nor the caret changes.
+@derive(Copy)
+pub struct Brush { pub rev: u64, pub at: core.buffer.Pos, pub look: u8 }
+
+// ---- Where things are
+
+/// Whether line `i` shows its Markdown. Properties always do when the caret is in them.
+pub fn Layout.is_source(l: Layout, i: u64) -> bool {
+    l.by_hand == .Some(i) || (i >= l.source_from && i < l.source_to && (l.markdown || l.lines[i].kind.block is .Front))
+}
+
+/// What can be typed in at `p`.
+pub fn Layout.area(l: Layout, b: core.buffer.Buffer, p: core.buffer.Pos) -> core.rich.Area {
+    let line = b.line(p.line)
+    if l.is_source(p.line) || p.line >= l.lines.len() { return core.rich.Area { how: .Plain, from: 0, to: line.len() } }
+    if l.table_at(b, p.line) is .Some(t) {
+        let all = core.table.cells(line, t.width())
+        if p.line == t.top + 1 { return core.rich.Area { how: .Plain, from: line.len(), to: line.len() } }
+        if core.table.at(all, p.col) is .Some(k) { return core.rich.Area { how: .Cell, from: all[k].start, to: if p.col > all[k].to { all[k].end } else { std.num.max(p.col, all[k].end) } } }
+    }
+    core.rich.area_at(line, l.lines[p.line].kind, p.col)
+}
+
+/// `p`, or the place that shows nearest to it.
+pub fn Layout.rested(l: Layout, b: core.buffer.Buffer, p: core.buffer.Pos) -> core.buffer.Pos {
+    if l.markdown || p.line >= l.lines.len() { return p }
+    core.buffer.Pos { line: p.line, col: core.rich.read(b.line(p.line), l.area(b, p)).rest(p.col) }
+}
+
+/// Where the caret goes if it is at a place that does not show.
+pub fn Layout.tidy(l: Layout, b: core.buffer.Buffer, held: Option<Held>) -> Option<core.buffer.Pos> {
+    let p = b.sel.head
+    if l.markdown || p != b.sel.anchor || p.line >= l.lines.len() { return .None }
+    // It is in a cell that its row does not have yet.
+    if held is .Some(h) && h.rev == b.rev && h.sel == b.sel { return .None }
+    let f = core.rich.read(b.line(p.line), l.area(b, p))
+    if f.holds(b.line(p.line), p.col) { return .None }
+    .Some(core.buffer.Pos { line: p.line, col: f.rest(p.col) })
+}
+
+/// The byte whose place on the page is where the caret at `col` shows: past the marks beside it, so that
+/// it is on the row where what comes next is.
+pub fn Layout.drawn(l: Layout, line: str, i: u64, col: u64) -> u64 {
+    if l.markdown || l.lines[i].source || l.lines[i].cells.len() > 0 { return col }
+    let f = core.rich.read(line, core.rich.area(line, l.lines[i].kind))
+    f.stops[f.index(col)].hi
+}
+
+priv fn State.low(s: State) -> core.buffer.Pos { let q = s.docs[s.cur].buf.sel; if q.anchor < q.head { q.anchor } else { q.head } }
+priv fn State.high(s: State) -> core.buffer.Pos { let q = s.docs[s.cur].buf.sel; if q.anchor < q.head { q.head } else { q.anchor } }
+priv fn State.area(s: State, p: core.buffer.Pos) -> core.rich.Area { s.docs[s.cur].layout.area(s.docs[s.cur].buf, p) }
+/// The places of the line of `p`.
+pub fn State.face(s: State, p: core.buffer.Pos) -> core.rich.Face { core.rich.read(s.docs[s.cur].buf.line(p.line), s.area(p)) }
+priv fn State.block(s: State, n: u64) -> core.md.Block { s.docs[s.cur].layout.lines[n].kind.block }
+
+/// `lo..hi` for `core.buffer`, with what its lines are.
+priv fn State.range(s: State, lo: core.buffer.Pos, hi: core.buffer.Pos) -> (core.buffer.Range, Vec<core.md.Line>) {
+    let i = s.cur
+    let kinds: Vec<core.md.Line> = [s.docs[i].layout.lines[n].kind for n in lo.line..hi.line + 1]
+    let r = core.buffer.Range { lo, hi, first: s.area(lo), last: s.area(hi) }
+    // Both ends of a selection in a cell are in the same text, with the blanks typed after it.
+    if lo.line == hi.line { if r.first.how is .Cell { r.first.to = std.num.max(r.first.to, r.last.to) }; if hi != lo && !(r.first.how is .Cell) { r.first = core.rich.Area { from: std.num.max(r.first.from, r.last.from), ..r.first } }; r.last = r.first }
+    (r, kinds)
+}
+
+priv fn State.selected(s: State) -> (core.buffer.Range, Vec<core.md.Line>) { s.range(s.low(), s.high()) }
+
+/// Whether the line of the caret shows as text that means nothing else, all of it.
+pub fn State.by_hand(s: State) -> bool {
+    let i = s.cur
+    s.docs[i].layout.by_hand is .Some(n) && n == s.docs[i].buf.sel.head.line && n == s.docs[i].buf.sel.anchor.line
+}
+
+/// Whether the caret is at the first or last place of its line, seen from outside.
+pub fn State.at_edge(s: State, p: core.buffer.Pos, back: bool) -> bool {
+    if s.markdown { return if back { p.col == 0 } else { p.col == s.docs[s.cur].buf.line(p.line).len() } }
+    let f = s.face(p)
+    let k = f.index(p.col)
+    if back { k == 0 } else { k == f.last() }
+}
+
+// ---- Moving
+
+priv fn State.go_to(mut s: State, p: core.buffer.Pos, extend: bool) {
+    let i = s.cur
+    s.docs[i].buf.set_caret(p, extend)
+}
+
+priv fn State.rest_head(mut s: State, extend: bool) {
+    let i = s.cur
+    let p = s.docs[i].buf.sel.head
+    let to = s.docs[i].layout.rested(s.docs[i].buf, p)
+    if to != p { s.go_to(to, extend) }
+}
+
+/// The place in the text of `f` that `m` goes to from `k`; `.None` at its edge.
+pub fn step_in(f: core.rich.Face, k: u64, m: core.buffer.Move) -> Option<u64> {
+    let back = m is .Left | .WordLeft | .LineStart
+    if if back { k == 0 } else { k == f.last() } { return .None }
+    .Some(match m {
+        .Left => k - 1
+        .Right => k + 1
+        // At least one place, whatever the word is.
+        .WordLeft => std.num.min(k - 1, f.index_seen(core.buffer.word_step(f.seen, f.stops[k].at, false)))
+        .WordRight => std.num.max(k + 1, f.index_seen(core.buffer.word_step(f.seen, f.stops[k].at, true)))
+        .LineStart => 0
+        _ => f.last()
+    })
+}
+
+/// Moves the caret from place to place, over hidden marks and hidden lines.
+pub fn State.move_caret(mut s: State, m: core.buffer.Move, extend: bool) {
+    let i = s.cur
+    if s.markdown { return s.move_raw(m, extend) }
+    if !extend && (m is .Left | .Right) && s.docs[i].buf.sel.anchor != s.docs[i].buf.sel.head {
+        s.go_to(if m is .Left { s.low() } else { s.high() }, false)
+        return s.rest_head(false)
+    }
+    let p = s.docs[i].buf.sel.head
+    if m is .Left | .Right | .WordLeft | .WordRight | .LineStart | .LineEnd && !s.docs[i].layout.in_grid(s.docs[i].buf, p.line) {
+        let f = s.face(p)
+        if step_in(f, f.index(p.col), m) is .Some(k) { return s.go_to(core.buffer.Pos { line: p.line, col: f.stops[k].rest }, extend) }
+        if m is .LineStart | .LineEnd { return s.go_to(p, extend) }
+        let edge = core.buffer.Pos { line: p.line, col: if m is .Left | .WordLeft { 0 } else { s.docs[i].buf.line(p.line).len() } }
+        s.go_to(edge, extend)
+    }
+    s.move_raw(m, extend)
+    s.rest_head(extend)
+}
+
+/// Selects the word that shows at the caret.
+pub fn State.select_seen_word(mut s: State) {
+    let p = s.docs[s.cur].buf.sel.head
+    let f = s.face(p)
+    let (a, z) = core.buffer.word_around(f.seen, f.stops[f.index(p.col)].at)
+    s.go_to(core.buffer.Pos { line: p.line, col: f.stops[f.index_seen(a)].rest }, false)
+    s.go_to(core.buffer.Pos { line: p.line, col: f.stops[f.index_seen(z)].rest }, true)
+}
+
+// ---- Typing
+
+/// Puts `text` in place of the selection, in the style of what is there.
+pub fn State.put_rich(mut s: State, text: str, by: core.buffer.By) -> Option<core.buffer.Change> {
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    let (r, kinds) = s.selected()
+    let look: Option<u8> = if s.docs[i].brush is .Some(q) && q.rev == s.docs[i].buf.rev && q.at == sel.head && sel.anchor == sel.head { .Some(q.look) } else { .None }
+    // The name of a language can't have these.
+    let one = text.clone()
+    if kinds[0].block is .Fence && kinds[0].starts && !text.is_empty() { one = (text.split("\n"))[0].replace("`", "").replace("~", "").replace("\r", "") }
+    if one.is_empty() && !text.is_empty() { return .None }
+    s.put_range(r, kinds, one, look, by)
+}
+
+/// `Buffer.put`, with what to type next kept in mind. In a table the other cells stay as they are: a mark that
+/// would take in a `|` gets a `\` instead.
+priv fn State.put_range(mut s: State, r: core.buffer.Range, kinds: Vec<core.md.Line>, text: str, look: Option<u8>, by: core.buffer.By) -> Option<core.buffer.Change> {
+    let i = s.cur
+    let one = text.clone()
+    if r.first.how is .Cell && r.lo.line == r.hi.line && s.docs[i].layout.table_at(s.docs[i].buf, r.lo.line) is .Some(t) {
+        one = core.table.fit(text)
+        let was: str = s.docs[i].buf.line(r.lo.line).to_owned()
+        let f = core.rich.read(was, r.first)
+        let o = core.rich.replace(was, r.first, f.index(r.lo.col), f.index(r.hi.col), std.num.max(r.lo.col, r.first.from), one, look)
+        // An empty one gets blanks around what is typed.
+        if r.first.from == r.first.to || !core.table.keeps(was, o.line, t.width(), r.first.from) {
+            let (now, col) = core.table.put(was, t.width(), r.lo.col, r.hi.col, text)
+            s.docs[i].brush = .None
+            return s.docs[i].buf.set_lines(r.lo.line, 1, [move now], caret_in(r.lo.line, col))
+        }
+    }
+    let done = s.docs[i].buf.put(r, kinds, one, look, by)
+    s.docs[i].brush = if done.look is .Some(l) { .Some(Brush { rev: s.docs[i].buf.rev, at: s.docs[i].buf.sel.head, look: l }) } else { .None }
+    done.change
+}
+
+/// Puts `text` in place of the selection as one step to undo, whole rows of a table with it.
+pub fn State.put_text(mut s: State, text: str) -> Option<core.buffer.Change> {
+    let i = s.cur
+    s.snap()
+    if s.markdown || s.by_hand() { s.docs[i].buf.paste(text) } else { s.put_rich(text, .Once) }
+}
+
+/// Typing. A line that becomes a rule, a fence or a row of a table shows as text until the caret leaves it:
+/// it may be the start of something else, as `***` is of `***bold***`.
+priv fn State.type_rich(mut s: State, text: str) needs { ui.WindowHost } {
+    let i = s.cur
+    let hand = s.by_hand()
+    let was = s.block(s.low().line)
+    let change = if hand { s.docs[i].buf.insert(text) } else { s.put_rich(text, .Typing) }
+    if change is .None { return s.reveal(false) }
+    s.changed(change)
+    let n = s.docs[i].buf.sel.head.line
+    let now = s.block(n)
+    if hand { if !(now is .Table | .Fence | .Rule) { s.docs[i].layout.write_by_hand(.None) } }
+    else if now is .Table || (now is .Fence | .Rule && was != now) { s.docs[i].layout.write_by_hand(.Some(n)) }
+    s.reveal(false)
+}
+
+/// Whether the last block of code of the note has no end, so that all below it is code.
+priv fn State.is_open_ended(s: State) -> bool {
+    let i = s.cur
+    let n = s.docs[i].layout.lines.len()
+    while n > 0 {
+        n -= 1
+        let k = s.docs[i].layout.lines[n].kind
+        if k.block is .Fence { return k.starts }
+    }
+    false
+}
+
+/// Enter in the line that starts a block of code: goes into it. One that was just typed gets its end.
+priv fn State.enter_code(mut s: State, n: u64) needs { ui.WindowHost } {
+    let i = s.cur
+    let line: str = s.docs[i].buf.line(n).to_owned()
+    let from = core.rich.language_at(line)
+    let col = s.docs[i].buf.sel.head.col
+    let hand = s.by_hand()
+    if !hand && n == 0 && col <= from && from < line.len() { return s.edited(s.docs[i].buf.set_lines(n, 1, ["", line], caret_in(n + 1, col))) }
+    if s.is_open_ended() && hand { 
+        let marks: str = line[..from].trim_end().clone()
+        return s.edited(s.docs[i].buf.set_lines(n, 1, [line, "", marks], caret_in(n + 1, 0)))
+    }
+    if n + 1 < s.docs[i].buf.line_count() && s.block(n + 1) is .Code {
+        s.go_to(core.buffer.Pos { line: n + 1, col: 0 }, false)
+        return s.reveal(false)
+    }
+    s.edited(s.docs[i].buf.set_lines(n, 1, [line, ""], caret_in(n + 1, 0)))
+}
+
+priv fn State.enter_rich(mut s: State) needs { ui.WindowHost } {
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    let n = sel.head.line
+    if sel.anchor == sel.head && s.block(n) is .Fence && s.docs[i].layout.lines[n].kind.starts { return s.enter_code(n) }
+    s.docs[i].layout.write_by_hand(.None)
+    let (r, kinds) = s.selected()
+    s.edited(s.docs[i].buf.enter(r, kinds))
+}
+
+/// Takes out lines `from..from + count` and puts the caret at `to`, which counts the lines before that.
+priv fn State.drop_lines(mut s: State, from: u64, count: u64, line: u64, col: u64) needs { ui.WindowHost } {
+    let i = s.cur
+    s.edited(s.docs[i].buf.set_lines(from, count, [], caret_in(line, col)))
+}
+
+/// Deletes the selection, or what `m` goes over.
+pub fn State.erase_rich(mut s: State, m: core.buffer.Move) needs { ui.WindowHost } {
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    if sel.anchor != sel.head { return s.edited(s.put_rich("", .Once)) }
+    let p = sel.head
+    let f = s.face(p)
+    let k = f.index(p.col)
+    let back = m is .Left | .WordLeft | .LineStart
+    let .Some(to) = step_in(f, k, m) else { return if back { s.erase_start(p) } else { s.erase_end(p) } }
+    let at = core.buffer.Pos { line: p.line, col: f.stops[to].rest }
+    let (r, kinds) = if back { s.range(at, p) } else { s.range(p, at) }
+    let by: core.buffer.By = if m is .Left | .Right { .Erasing { left: back } } else { .Once }
+    s.edited(s.put_range(r, kinds, "", .None, by))
+}
+
+/// Backspace at the first place of a line: its marker goes, then the line joins the one above. A rule goes
+/// whole. Beside code, a table or properties nothing is joined: an empty line goes, else the caret does.
+priv fn State.erase_start(mut s: State, p: core.buffer.Pos) needs { ui.WindowHost } {
+    let i = s.cur
+    let n = p.line
+    let kind = s.docs[i].layout.lines[n].kind
+    if kind.block is .Rule { return s.edited(s.docs[i].buf.set_lines(n, 1, [""], caret_in(n, 0))) }
+    if kind.block is .Heading(_) | .Bullet | .Ordered | .Task(_) | .Quote(_) {
+        let c = s.docs[i].buf.turn_into(.Text, 0)
+        if c is .Some(_) { return s.edited(c) }
+    }
+    if n <= s.docs[i].layout.first_line() { return }
+    let up = n - 1
+    let above = s.docs[i].layout.lines[up].kind
+    let len = s.docs[i].buf.line(up).len()
+    let empty = s.docs[i].buf.line(n).trim().is_empty()
+    if kind.block is .Code && above.block is .Fence {
+        // An empty block goes, and its language can be changed from inside another.
+        if empty && n + 1 < s.docs[i].layout.lines.len() && s.block(n + 1) is .Fence { return s.edited(s.docs[i].buf.set_lines(up, 3, [""], caret_in(up, 0))) }
+        s.go_to(core.buffer.Pos { line: up, col: len }, false)
+        return s.reveal(false)
+    }
+    if above.block is .Rule | .Blank && !(kind.block is .Code | .Front) && !core.buffer.is_solid(kind) { return s.drop_lines(up, 1, up, p.col) }
+    let (r, kinds) = s.range(core.buffer.Pos { line: up, col: len }, core.buffer.Pos { line: n, col: p.col })
+    if core.buffer.mixes(above, kind) && !(kind.block is .Table) { return s.edited(s.docs[i].buf.put(r, kinds, "", .None, .Once).change) }
+    if core.buffer.is_solid(above) && up > 0 { up -= 1; len = s.docs[i].buf.line(up).len() }
+    if empty { return s.drop_lines(n, 1, up, len) }
+    s.go_to(core.buffer.Pos { line: up, col: len }, false)
+    s.reveal(false)
+}
+
+/// The same for Delete at the last place of a line.
+priv fn State.erase_end(mut s: State, p: core.buffer.Pos) needs { ui.WindowHost } {
+    let i = s.cur
+    let n = p.line
+    let kind = s.docs[i].layout.lines[n].kind
+    if kind.block is .Rule { return s.edited(s.docs[i].buf.set_lines(n, 1, [""], caret_in(n, 0))) }
+    if n + 1 >= s.docs[i].layout.lines.len() { return }
+    let next = s.docs[i].layout.lines[n + 1].kind
+    if kind.block is .Blank && !(next.block is .Front) { return s.drop_lines(n, 1, n, core.rich.area(s.docs[i].buf.line(n + 1), next).from) }
+    if core.buffer.is_solid(kind) || kind.block is .Fence { return }
+    if next.block is .Rule | .Blank && !(kind.block is .Code | .Front) { return s.drop_lines(n + 1, 1, n, p.col) }
+    if !core.buffer.mixes(kind, next) || kind.block is .Table { return }
+    let (r, kinds) = s.range(p, core.buffer.Pos { line: n + 1, col: core.rich.area(s.docs[i].buf.line(n + 1), next).from })
+    s.edited(s.docs[i].buf.put(r, kinds, "", .None, .Once).change)
+}
+
+/// Tab: a list goes a level in or out. In other text it puts blanks at the caret.
+priv fn State.tab_rich(mut s: State, out: bool) needs { ui.WindowHost } {
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    let kind = s.block(sel.head.line)
+    if sel.anchor == sel.head && kind is .Fence | .Rule { return }
+    if sel.anchor == sel.head && !out && kind is .Para | .Heading(_) | .Quote(_) | .Blank { return s.edited(s.put_rich("    ", .Once)) }
+    s.edited(s.docs[i].buf.indent(out))
+}
+
+/// What Copy takes.
+pub fn State.copied(s: State) -> str {
+    let i = s.cur
+    if s.markdown || s.by_hand() { return s.docs[i].buf.selected_text() }
+    let (r, kinds) = s.selected()
+    s.docs[i].buf.copied(r, kinds)
+}
+
+/// What keys do while Markdown is out of sight. False if they do what they do on a page that shows it.
+pub fn State.rich_msg(mut s: State, m: Msg) -> bool needs { ui.WindowHost } {
+    if s.markdown { return false }
+    if s.complete is .Some(_) && m is .Enter | .TabKey(_) { return false }
+    let hand = s.by_hand()
+    match m {
+        .Insert(t) => { s.composing = ""; s.type_rich(t); s.suggest(t) }
+        .Enter => s.enter_rich()
+        .Erase(to) => {
+            if hand { return false }
+            s.erase_rich(to)
+            s.suggest("")
+        }
+        .TabKey(out) => s.tab_rich(out)
+        .Copy => { let _ = s.keep_text(s.copied(), false) }
+        .Cut => { let t = s.copied(); if s.keep_text(t, true) { s.edited(s.put_text("")) } }
+        _ => return false
+    }
+    true
+}
+
+// ---- Styles
+
+/// Switches a style for the selection, or for what is typed next.
+priv fn State.style(mut s: State, mark: str, name: str) needs { ui.WindowHost } {
+    let i = s.cur
+    if s.vault.read_only { return s.say(READ_ONLY, true) }
+    let kind = core.rich.style_of(mark)
+    let sel = s.docs[i].buf.sel
+    let (r, kinds) = s.selected()
+    if sel.anchor == sel.head {
+        if r.first.how is .Plain { return s.say(NOT_HERE, false) }
+        let line = s.docs[i].buf.line(sel.head.line)
+        let f = core.rich.read(line, r.first)
+        let look = f.look(sel.head.col)
+        if s.docs[i].brush is .Some(q) && q.rev == s.docs[i].buf.rev && q.at == sel.head { look = q.look }
+        let want = look ^ kind
+        s.docs[i].brush = .None
+        if f.beside(line, sel.head.col, want) is .Some(col) { s.go_to(core.buffer.Pos { line: sel.head.line, col }, false) }
+        else { s.docs[i].brush = .Some(Brush { rev: s.docs[i].buf.rev, at: sel.head, look: want }) }
+        return s.say(if want & kind != 0 { "$name on" } else { "$name off" }, false)
+    }
+    if s.in_verbatim() && r.lo.line == r.hi.line { return s.say(NOT_HERE, false) }
+    s.edited(s.docs[i].buf.paint(r, kinds, kind, !s.docs[i].buf.is_painted(r, kinds, kind)))
+}
+
+/// Whether the selection has the style of `mark`.
+pub fn State.is_styled(s: State, mark: str) -> bool {
+    if s.markdown { return s.docs[s.cur].buf.is_wrapped(mark) }
+    let (r, kinds) = s.selected()
+    s.docs[s.cur].buf.is_painted(r, kinds, core.rich.style_of(mark))
+}
+
+/// Makes the selection one that has both or neither marks of every style in it, so that marks can go around it.
+pub fn State.balance(mut s: State) {
+    let i = s.cur
+    let lo = s.low()
+    let hi = s.high()
+    if s.markdown || lo == hi || lo.line != hi.line || s.by_hand() { return }
+    let f = s.face(lo)
+    let j = core.rich.read(s.docs[i].buf.line(lo.line), core.rich.Area { to: std.num.max(f.area.to, s.area(hi).to), ..f.area }).index(hi.col)
+    if j > f.last() { return }
+    if f.balanced(f.index(lo.col), j) is .Some((a, z)) {
+        s.go_to(core.buffer.Pos { line: lo.line, col: a }, false)
+        s.go_to(core.buffer.Pos { line: lo.line, col: z }, true)
+    }
+}
+
+/// What commands do while Markdown is out of sight. False if they do what they do on a page that shows it.
+pub fn State.rich_cmd(mut s: State, c: Cmd) -> bool needs { ui.WindowHost } {
+    let i = s.cur
+    if s.markdown || (s.by_hand() && !(c is .CodeLanguage)) { return false }
+    let sel = s.docs[i].buf.sel
+    match c {
+        .Bold => s.style("**", "Bold")
+        .Italic => s.style("*", "Italic")
+        .Strike => s.style("~~", "Strikethrough")
+        .Highlight => s.style("==", "Highlight")
+        .InlineCode => s.style("`", "Code")
+        // These would put marks in a line that hides them.
+        .Heading(_) | .ToggleTask | .ToggleBullet => {
+            if !s.in_verbatim() && !(sel.anchor.line == sel.head.line && s.block(sel.head.line) is .Rule) { return false }
+            s.say(NOT_HERE, false)
+        }
+        .LineUp | .LineDown | .DuplicateLine | .DeleteLine => return s.whole_code(c)
+        .FollowLink => {
+            let p = sel.head
+            let f = s.face(p)
+            let k = f.index(p.col)
+            // The caret can be just before or after the text of a link.
+            for at in [p.col, f.stops[k].hi, f.stops[if k > 0 { k - 1 } else { 0 }].hi] {
+                let q = core.buffer.Pos { line: p.line, col: at }
+                if s.link_at(q) is .Some(_) { s.go_to(q, false); break }
+            }
+            return false
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Commands on lines take a block of code whole if they reach its first or last line, which has no text of its own.
+/// True if there is nothing more to do.
+priv fn State.whole_code(mut s: State, c: Cmd) -> bool needs { ui.WindowHost } {
+    let i = s.cur
+    let lo = s.low().line
+    let hi = s.high().line
+    let n = s.docs[i].layout.lines.len()
+    if lo == hi && s.block(lo) is .Code && ((c is .LineUp && lo > 0 && s.block(lo - 1) is .Fence) || (c is .LineDown && lo + 1 < n && s.block(lo + 1) is .Fence)) {
+        s.say("Select the language of the code to move all of it", false)
+        return true
+    }
+    let reaches = false
+    for k in lo..hi + 1 { if s.block(k) is .Fence { reaches = true } }
+    if !reaches { return false }
+    if s.block(lo) is .Code || (s.block(lo) is .Fence && !s.docs[i].layout.lines[lo].kind.starts) { while lo > 0 { lo -= 1; if s.block(lo) is .Fence { break } } }
+    if s.block(hi) is .Code || (s.block(hi) is .Fence && s.docs[i].layout.lines[hi].kind.starts) { while hi + 1 < n { hi += 1; if s.block(hi) is .Fence { break } } }
+    s.go_to(core.buffer.Pos { line: lo, col: 0 }, false)
+    s.go_to(core.buffer.Pos { line: hi, col: s.docs[i].buf.line(hi).len() }, true)
+    false
+}
+
+/// Shows Markdown on the line with the caret, or hides it again.
+pub fn State.show_markdown(mut s: State, on: bool) needs { ui.WindowHost } {
+    s.markdown = on
+    s.say(if on { "Markdown shows on the line with the caret" } else { "Markdown is out of sight" }, false)
+    if s.has_doc() { s.docs[s.cur].brush = .None; s.reveal(false) }
+}
+
+// ---- The language of code
+
+/// Languages with colours, and those that are drawn.
+const LANGUAGES: [str; 29] = [
+    "bash", "blood", "c", "causalmap", "cpp", "css", "diff", "go", "html", "java", "javascript", "json", "jsx", "kotlin", "markdown"
+    "mermaid", "mindmap", "php", "python", "ruby", "rust", "sql", "swift", "tasks", "toml", "tsx", "typescript", "xml", "yaml"
+]
+
+/// The line that starts the block of code at line `n`.
+pub fn Layout.code_top(l: Layout, n: u64) -> Option<u64> {
+    let k = n
+    if k >= l.lines.len() || !(l.lines[k].kind.block is .Fence | .Code) { return .None }
+    while k > 0 && !(l.lines[k].kind.block is .Fence && l.lines[k].kind.starts) { k -= 1 }
+    if l.lines[k].kind.block is .Fence { .Some(k) } else { .None }
+}
+
+/// The mark after the name of a language that says it can be changed, and words where there is no name.
+pub fn paint_language(s: State, p: Palette, d: u64, n: u64, x0: f32, y0: f32, mut v: ui.View<Msg>) {
+    let lay = s.docs[d].layout
+    let kind = lay.lines[n].kind
+    if !(kind.block is .Fence) || !kind.starts || lay.lines[n].source || s.is_shut(d) || !(lay.lines[n].role is .Plain | .Source) || lay.lines[n].rows.is_empty() { return }
+    let row = lay.lines[n].rows[0]
+    let size = s.zoom * CAPTION
+    let x = x0 + lay.lines[n].inset
+    let y = y0 + lay.tops[n] + row.y
+    let face = s.font.face(ui.FACE_REGULAR)
+    if row.end == row.first { words(mut v, "Plain text  ▾", x, y, s.zoom * 10.0, row.h, s.font.size(face, size), face, p.faint); return }
+    let q = lay.lines[n].segs[row.end.to_u64() - 1]
+    words(mut v, "▾", x + q.x + q.w + size * 0.6, y, size * 2.0, row.h, s.font.size(face, size), face, p.faint)
+}
+
+/// Offers languages while the caret is in the name of one. `all`: whatever the name is now.
+pub fn State.offer_languages(mut s: State, all: bool) -> bool {
+    let i = s.cur
+    let p = s.docs[i].buf.sel.head
+    if s.markdown || s.shut() || p != s.docs[i].buf.sel.anchor { return false }
+    let kind = s.docs[i].layout.lines[p.line].kind
+    if !(kind.block is .Fence) || !kind.starts { return false }
+    let line = s.docs[i].buf.line(p.line)
+    let from = core.rich.language_at(line)
+    let q = line[std.num.min(from, p.col)..p.col].lower()
+    let items: Vec<Item> = []
+    for name in LANGUAGES { if all || name.starts_with(q) { items.push(Item { label: name.clone(), detail: "", to: .Info }) } }
+    let whole = line[from..].clone()
+    let pick: u64 = 0
+    for k in 0..items.len() { if items[k].label == whole { pick = k } }
+    // Nothing to add to a name that is typed out.
+    let done = items.len() == 1 && items[0].label == whole
+    s.complete = if items.is_empty() || (done && !all) { .None } else { .Some(Complete { from, items: move items, pick, language: true }) }
+    true
+}
+
+/// Puts language `name` in the line with the caret.
+pub fn State.take_language(mut s: State, name: str) needs { ui.WindowHost } {
+    let i = s.cur
+    let n = s.docs[i].buf.sel.head.line
+    let line: str = s.docs[i].buf.line(n).to_owned()
+    let from = core.rich.language_at(line)
+    // What comes after the first word is for other apps.
+    let to = from
+    while to < line.len() && line.byte(to) != ' ' && line.byte(to) != ',' && line.byte(to) != '{' { to += 1 }
+    let now = "${line[..from]}$name${line[to..]}"
+    s.edited(s.docs[i].buf.set_lines(n, 1, [move now], caret_in(n, from + name.len())))
+}
+
+/// The command: goes to the name of the language and offers others.
+pub fn State.change_language(mut s: State) needs { ui.WindowHost } {
+    let i = s.cur
+    if s.vault.read_only { return s.say(READ_ONLY, true) }
+    let .Some(n) = s.docs[i].layout.code_top(s.docs[i].buf.sel.head.line) else { return s.say("Put the caret in a block of code first", false) }
+    s.go_to(core.buffer.Pos { line: n, col: s.docs[i].buf.line(n).len() }, false)
+    s.reveal(false)
+    let _ = s.offer_languages(true)
+}
+
+// ---- Find
+
+/// The places in line `n` where `want` shows, as `core.vault.find_bare` compares.
+pub fn State.find_seen(s: State, n: u64, want: str, mut out: Vec<core.buffer.Sel>) {
+    let i = s.cur
+    let line = s.docs[i].buf.line(n)
+    let kind = s.docs[i].layout.lines[n].kind
+    let areas: Vec<core.rich.Area> = []
+    if kind.block is .Table { for c in core.table.cells(line, 0) { areas.push(core.rich.Area { how: .Cell, from: c.start, to: c.end }) } } else { areas.push(core.rich.area(line, kind)) }
+    for a in areas {
+        if a.from >= a.to { continue }
+        let part: str = line[a.from..a.to].clone()
+        // Most lines have no marks, and then there is nothing to work out.
+        if !core.rich.is_markup(part) {
+            for (x, y) in core.vault.find_bare(part, want) { out.push(core.buffer.Sel { anchor: core.buffer.Pos { line: n, col: a.from + x }, head: core.buffer.Pos { line: n, col: a.from + y } }) }
+            continue
+        }
+        let f = core.rich.read(line, a)
+        for (x, y) in core.vault.find_bare(f.seen, want) {
+            let to = core.buffer.Pos { line: n, col: f.stops[f.index_seen(y)].lo }
+            let from = core.buffer.Pos { line: n, col: f.stops[f.index_seen(x)].hi }
+            if from < to { out.push(core.buffer.Sel { anchor: from, head: to }) }
+        }
+    }
+}

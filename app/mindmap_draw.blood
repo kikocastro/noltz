@@ -1,0 +1,504 @@
+/// Paints a mind map and takes the mouse on it. Only cards and lines in sight are drawn. Measures are those of
+/// the Obsidian plugin, in points of the map; `k` is how large one of those is.
+namespace app
+
+/// What painting needs besides the map: `k` and the origin of the camera, and the size of the box.
+@derive(Copy)
+struct Lens { x: f32, y: f32, k: f32, w: f32, h: f32, top: f32, bottom: f32 }
+
+fn Lens.rect(l: Lens, q: core.mindmap.Spot) -> ui.Rect { ui.Rect { x: l.x + q.x.to_f32() * l.k, y: l.y + q.y.to_f32() * l.k, w: q.w.to_f32() * l.k, h: q.h.to_f32() * l.k } }
+fn Lens.shows(l: Lens, r: ui.Rect) -> bool { r.x < l.w && r.x + r.w > 0.0 && r.y < l.bottom && r.y + r.h > l.top }
+
+priv fn hex(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    let c = b | 32
+    if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u32() + 10) } else { .None }
+}
+
+/// `#rgb` or `#rrggbb`; `other` for anything else.
+pub fn css_color(text: str, other: ui.Color) -> ui.Color {
+    let b: [u8] = text
+    if b.is_empty() || b[0] != '#' || !(b.len() == 4 || b.len() == 7 || b.len() == 9) { return other }
+    let n: u32 = 0
+    for i in 1..std.num.min(b.len(), 7) {
+        let .Some(d) = hex(b[i]) else { return other }
+        n = n * 16 + d
+        if b.len() == 4 { n = n * 16 + d }
+    }
+    rgb(n)
+}
+
+// ---- On the page
+
+/// The map on line `n`, in a box that moves with the page.
+pub fn place_map(s: State, p: Palette, m: u64, key: str, n: u64, at: ui.Rect, bottom: f32, live: bool, opacity: f32, mut v: ui.View<Msg>) {
+    if at.y > bottom || at.y + at.h < 0.0 { return }
+    let hold = held(at, opacity, mut v)
+    v.row_at(key, n, hold) { mut v =>
+        let frame = v.style(ui.Style { clip_children: true, radius: RADIUS, border_w: 1.0, border: .Some(p.line), bg: .Some(p.bg) })
+        let t = shuffle_spring(s.maps[m], mut v)
+        v.stack("map", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, style: frame }) { mut v =>
+            let c = s.maps[m].cams[0]
+            // In an embed it can be shown narrower than it is.
+            let lens = Lens { x: c.x, y: c.y, k: c.k, w: at.w, h: at.h, top: std.num.max(0.0, 0.0 - at.y), bottom: std.num.min(at.h, bottom - at.y) }
+            paint_map(s.maps[m], p, lens, t, mut v)
+            if live { draw_map_controls(s, p, m, 0, at.w, at.h, mut v) }
+        }
+        v.describe_label(map_name(s.maps[m].config))
+        if live {
+            let id = s.maps[m].id
+            v.on_input { move e => map_input(id, 0, e) }
+        }
+    }
+}
+
+/// The map over the whole window, in the Drawing panel.
+pub fn draw_wide_map(s: State, p: Palette, m: u64, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.bg), fade_enter: true, fade_exit: true, clip_children: true })
+    let t = shuffle_spring(s.maps[m], mut v)
+    v.stack("viewer", ui.Box { h: .Fill, style: shade }) { mut v =>
+        // The overlay hides the keys declared behind it.
+        capture_key(mut v)
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        wide_keys(mut v, s.maps[m].id)
+        let c = s.maps[m].cams[1]
+        paint_map(s.maps[m], p, Lens { x: c.x, y: c.y, k: c.k, w: s.win_w, h: s.win_h, top: 0.0, bottom: s.win_h }, t, mut v)
+        draw_map_controls(s, p, m, 1, s.win_w, s.win_h, mut v)
+    }
+    v.describe_label(map_name(s.maps[m].config))
+    let id = s.maps[m].id
+    v.on_input { move e => map_input(id, 1, e) }
+}
+
+/// How far along the cards are that come and go: 1 once they are there.
+priv fn shuffle_spring(q: MapView, mut v: ui.View<Msg>) -> f32 {
+    let _ = v.spring("shuffle${q.shuffle_no + 1}", 0.0, motion.SWIFT)
+    if q.shuffle is .None { return 1.0 }
+    let p = v.spring("shuffle${q.shuffle_no}", 1.0, motion.SWIFT)
+    if p > 0.998 { 1.0 } else { std.num.max(0.0, p) }
+}
+
+priv fn map_input(id: u64, cam: u64, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let act: MapMsg = match e.kind {
+        .Down { button, .. } => {
+            if button is .Right || e.mods.ctrl { return context_press(.Map { id, cam, x: e.x, y: e.y }, e) }
+            if !(button is .Left) { return .Take }
+            .Down { x: e.x, y: e.y, left: e.rect.x, top: e.rect.y }
+        }
+        .Move => .Hover { x: e.x, y: e.y, left: e.rect.x, top: e.rect.y }
+        .Up { .. } | .Cancel => .Up
+        .Leave => .Leave
+        .Wheel { dx, dy, .. } => {
+            if e.mods.cmd || e.mods.ctrl { .Zoom { x: e.x, y: e.y, by: zoom_of(dy) } }
+            // The page goes on scrolling when the mouse comes over a map.
+            else if cam == 0 { return .Pass } else { .Pan { dx: 0.0 - dx, dy: 0.0 - dy } }
+        }
+        .Key { key, .. } => {
+            if cam == 0 { return .Pass }
+            return wide_key(id, key, e.mods)
+        }
+        .Text { text } => { if cam == 0 { return .Pass }; .Key(.Type(text.clone())) }
+        .Composing { .. } => return if cam == 0 { .Pass } else { .Take }
+        _ => return .Pass
+    }
+    .Send(.Map { id, cam, act: move act })
+}
+
+/// How much larger a scroll of `dy` makes the map.
+priv fn zoom_of(dy: f32) -> f32 { (0.0 - std.num.clamp(dy, -240.0, 240.0) * 0.0035).exp() }
+
+// ---- Cards and lines
+
+priv fn paint_map(q: MapView, p: Palette, l: Lens, t: f32, mut v: ui.View<Msg>) {
+    let whole = ui.Box { w: .Fixed { pt: l.w }, h: .Fixed { pt: l.h } }
+    if q.placed.shown.is_empty() {
+        let why = if !q.trouble.is_empty() { q.trouble.clone() } else if q.graph.nodes.is_empty() { "No notes in these folders" } else { "Nothing matches these filters" }
+        v.col("none", ui.Box { w: .Fixed { pt: l.w }, h: .Fixed { pt: l.h }, align: .Center, justify: .Center }) { mut v => label(mut v, "t", why, 13.0, ui.FACE_REGULAR, if q.trouble.is_empty() { p.muted } else { p.bad }) }
+        return
+    }
+    if q.config.causal is .Some(_) { return paint_causes(q, p, l, mut v) }
+    if q.chart is .Some(c) { v.stack("chart", whole) { mut v => paint_chart(q, c, p, l, t, mut v) }; return }
+    v.stack("wires", whole) { mut v => paint_wires(q, p, l, t, mut v) }
+    v.stack("cards", whole) { mut v =>
+        if l.k >= 0.15 {
+            for h in q.placed.heads { words(mut v, if h.color.is_empty() { h.label.clone() } else { "${h.label} (${h.count})" }, l.x + h.x.to_f32() * l.k, l.y + 22.0 * l.k, q.config.sizes.card_w.to_f32() * l.k, 20.0 * l.k, 14.0 * l.k, ui.FACE_BOLD, css_color(h.color, p.muted)) }
+        }
+        if t < 1.0 && q.shuffle is .Some(m) { for i in m.gone { paint_card(q, p, l, i, t, mut v) } }
+        for i in q.placed.shown { paint_card(q, p, l, i, t, mut v) }
+    }
+}
+
+/// The toolkit draws at most this many strokes on one canvas.
+priv const MOST_WIRES: u64 = 256
+
+priv fn paint_wires(q: MapView, p: Palette, l: Lens, t: f32, mut v: ui.View<Msg>) {
+    let seen: Vec<core.mindmap.Wire> = []
+    let all = q.placed.wires.len()
+    let old = if t < 1.0 && q.shuffle is .Some(m) { m.wires.clone() } else { [] }
+    for k in 0..all + old.len() {
+        let w = if k < all { q.placed.wires[k] } else { old[k - all] }
+        let a = l.rect(q.card(w.from, t).0)
+        let b = l.rect(q.card(w.to, t).0)
+        let left = std.num.min(a.x + a.w, b.x)
+        let top = std.num.min(a.y + a.h / 2.0, b.y + b.h / 2.0)
+        if l.shows(ui.Rect { x: left - 4.0, y: top - 4.0, w: (b.x - a.x - a.w).abs() + 8.0, h: (a.y + a.h / 2.0 - b.y - b.h / 2.0).abs() + 8.0 }) { seen.push(w) }
+    }
+    let from: u64 = 0
+    while from < seen.len() {
+        let to = std.num.min(from + MOST_WIRES, seen.len())
+        v.canvas_static("w${from / MOST_WIRES}", ui.Size { w: l.w, h: l.h }) { mut c => for i in from..to { put_wire(q, p, l, seen[i], t, mut c) } }
+        from = to
+    }
+}
+
+priv fn put_wire(q: MapView, p: Palette, l: Lens, w: core.mindmap.Wire, t: f32, mut c: ui.canvas.Ctx) {
+    let (sa, a_shows) = q.card(w.from, t)
+    let (sb, b_shows) = q.card(w.to, t)
+    let a = l.rect(sa)
+    let b = l.rect(sb)
+    let shade: f32 = if w.secondary { 0.18 } else { 0.3 }
+    if q.lit is .Some(on) {
+        let hot = q.find.trim().is_empty() && on[w.from] && on[w.to]
+        shade = if hot { if w.secondary { 0.75 } else { 0.95 } } else if w.secondary { 0.03 } else { 0.05 }
+    }
+    let ink = css_color(q.graph.nodes[w.from].color, p.muted).with_alpha(shade * std.num.min(a_shows, b_shows))
+    let x0 = a.x + a.w
+    let y0 = a.y + a.h / 2.0
+    let y1 = b.y + b.h / 2.0
+    let mid = (x0 + b.x) / 2.0
+    let wide = std.num.max(0.75, 2.5 * l.k)
+    let st = ui.canvas.StrokeStyle { width: wide, ink, dash_period: if w.secondary { std.num.max(4.0, 10.0 * l.k) } else { 0.0 }, dash_duty: if w.secondary { 0.5 } else { 1.0 }, caps: if w.secondary { ui.CAP_DASH } else { 0 } }
+    c.cubic_bezier(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(mid, y0), ui.canvas.Pt.new(mid, y1), ui.canvas.Pt.new(b.x, y1), st)
+}
+
+/// Text in a row `row` high at `y`. The system's font is spaced wider the smaller it is, which would take small
+/// text past the side of its card. So that is set at a size of `EVEN`, and made smaller as a picture.
+priv fn line_of(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, row: f32, size: f32, face: u8, ink: ui.Color, align: ui.TextAlign) {
+    let scale = std.num.min(1.0, size / EVEN)
+    let pt = size / scale
+    // The toolkit centres text in its rectangle, which has room for descenders.
+    let tall = pt * 1.4 + 3.0
+    let wide = w / scale
+    // It shrinks around the middle of the rectangle.
+    let at = ui.Rect { x: x + (w - wide) / 2.0, y: y + (row - tall) / 2.0, w: wide, h: tall }
+    let _ = v.paint_text(text, ui.PaintText { at, color: ink, font: ui.Font.aligned(pt, face, align), pin_y: .Start, scale })
+}
+
+priv const EVEN: f32 = 12.0
+
+/// `lines` with a sign at the end if they leave some of `text` out.
+priv fn told(lines: Vec<str>, text: str) -> Vec<str> {
+    let out = lines.clone()
+    if !out.is_empty() && core.mindmap.is_clipped(text, lines) { let k = out.len() - 1; out[k] = "${out[k]}…" }
+    out
+}
+
+priv fn paint_card(q: MapView, p: Palette, l: Lens, i: u64, t: f32, mut v: ui.View<Msg>) {
+    let (spot, clear) = q.card(i, t)
+    let r = l.rect(spot)
+    if !l.shows(r) || clear <= 0.01 { return }
+    let k = l.k
+    let n = q.graph.nodes[i]
+    let found = false
+    if q.lit is .Some(on) {
+        if !on[i] { clear = clear * 0.18 } else { found = !q.find.trim().is_empty() }
+    }
+    let own = css_color(n.color, p.muted)
+
+    let text = p.text.with_alpha(clear)
+    let soft = p.muted.with_alpha(clear)
+    let picked = n.path == q.chosen || n.path == q.focus
+    let _ = v.paint_rect(ui.PaintRect { at: r, fill: p.code_bg.with_alpha(clear), radius: 9.0 * k, border_w: std.num.max(0.75, (if found || picked { 3.0 } else { 1.5 }) * k), border_color: (if found { p.accent } else { own }).with_alpha(clear) })
+    if q.lit_card(i) { ring(r, 9.0 * k, p, mut v) }
+    // Too small to read.
+    if k * 12.0 < 3.0 { return }
+    let whole = q.config.sizes
+    let titles = told(n.title_lines(spot.w, whole), n.title)
+    let subs: Vec<str> = if q.titles { [] } else { told(n.sub_lines(spot.w, whole), n.sub) }
+    let meta = !q.titles && !n.meta.is_empty()
+    let bar = !q.titles && n.has_bar()
+    let tags = !q.titles && !n.tags.is_empty()
+    let tall = titles.len().to_f32() * 16.0 + subs.len().to_f32() * 15.0 + (if meta { 14.0 } else { 0.0 })
+    let h = spot.h.to_f32()
+    let w = spot.w.to_f32()
+    let y = if bar || tags { 14.0 } else { (h - tall) / 2.0 }
+    let x = r.x + 14.0 * k
+    for a in titles {
+        line_of(mut v, a, x, r.y + y * k, r.w - 14.0 * k, 16.0 * k, 12.0 * k, ui.FACE_BOLD, text, .Left)
+        y += 16.0
+    }
+    // Below this only titles can be read.
+    if k > 0.3 {
+        for a in subs {
+            line_of(mut v, a, x, r.y + y * k, r.w - 14.0 * k, 15.0 * k, 10.5 * k, ui.FACE_REGULAR, soft, .Left)
+            y += 15.0
+        }
+        if meta { line_of(mut v, clip(n.meta, 1 + (w / 5.0).to_u64()), x, r.y + y * k, r.w - 14.0 * k, 14.0 * k, 9.5 * k, ui.FACE_REGULAR, soft, .Left) }
+        if tags { paint_tags(n, p, r, k, h - (if bar { 53.0 } else { 31.0 }), clear, mut v) }
+    }
+    if bar { paint_bar(n, p, r, k, own, clear, mut v) }
+    if !n.kids.is_empty() {
+        let shut = q.closed.contains(n.path)
+        paint_sign(r.x + (w - 16.0) * k, r.y + 15.0 * k, (if shut { 9.0 } else { 8.0 }) * k, k, shut, if shut { p.accent } else { own }, if shut { p.accent } else { p.bg }, if shut { p.bg } else { p.muted }, clear, mut v)
+    }
+}
+
+priv fn paint_tags(n: core.mindmap.Node, p: Palette, r: ui.Rect, k: f32, y: f32, clear: f32, mut v: ui.View<Msg>) {
+    let x: f32 = 14.0
+    for g in n.tags {
+        let w = std.f32.ceil(core.mindmap.units(g.text).to_f32() * 9.0 * 0.62) + 22.0
+        if x + w > r.w / k - 12.0 { break }
+        let own = css_color(g.color, p.muted)
+        mark(mut v, r.x + x * k, r.y + y * k, w * k, 15.0 * k, own.with_alpha(0.14 * clear), 7.5 * k)
+        line_of(mut v, g.text, r.x + x * k, r.y + y * k, w * k, 15.0 * k, 9.0 * k, ui.FACE_SEMIBOLD, p.text.over_srgb(own, 0.55).with_alpha(clear), .Center)
+        x += w + 5.0
+    }
+}
+
+/// How far a note is, or what its list is made of.
+priv fn paint_bar(n: core.mindmap.Node, p: Palette, r: ui.Rect, k: f32, own: ui.Color, clear: f32, mut v: ui.View<Msg>) {
+    let x = r.x + 14.0 * k
+    let y = r.y + r.h - 23.0 * k
+    let w = r.w - 28.0 * k
+    let say = ""
+    if n.progress is .Some(a) {
+        let part = std.f64.clamp(a, 0.0, 100.0).to_f32() / 100.0
+        mark(mut v, x, y, w, 6.0 * k, p.line.with_alpha(clear), 3.0 * k)
+        if part > 0.0 { mark(mut v, x, y, w * part, 6.0 * k, own.with_alpha(clear), 3.0 * k) }
+        say = "${(part * 100.0).round().to_u64()}%"
+    } else {
+        let sum: u64 = 0
+        for b in n.bars { sum += b.count }
+        let at = x
+        for b in n.bars {
+            let part = w * b.count.to_f32() / std.num.max(sum, 1).to_f32()
+            mark(mut v, at, y, std.num.max(part - 1.0 * k, 0.5), 7.0 * k, css_color(b.color, p.muted).with_alpha(clear), 1.5 * k)
+            at += part
+        }
+        say = "$sum"
+    }
+    if k > 0.3 { line_of(mut v, say, x, y - 14.0 * k, w, 12.0 * k, 9.0 * k, ui.FACE_BOLD, p.faint.with_alpha(clear), .Right) }
+}
+
+// ---- The chart
+
+/// The axis, the rows and the line of today.
+priv fn paint_chart(q: MapView, c: core.mindmap.Chart, p: Palette, l: Lens, t: f32, mut v: ui.View<Msg>) {
+    let k = l.k
+    let top = l.y + (core.mindmap.AXIS_Y.to_f32() + 6.0) * k
+    let end = l.y + std.num.max(c.bottom, core.mindmap.CHART_TOP).to_f32() * k
+    let hair = std.num.max(0.5, k)
+    // Lines closer than this would be a grey field.
+    let near: f32 = -100.0
+    for g in c.ticks {
+        let x = l.x + g.x.to_f32() * k
+        if x < -200.0 || x > l.w || (x - near < 4.0 && !g.major) { continue }
+        mark(mut v, x, top, if g.major { hair * 1.5 } else { hair }, end - top, if g.major { p.muted.with_alpha(0.45) } else { p.line }, 0.0)
+        // A name only where the last one has ended.
+        if k > 0.25 { line_of(mut v, g.label, x + 4.0 * k, l.y + 24.0 * k, 90.0 * k, 16.0 * k, 11.0 * k, ui.FACE_SEMIBOLD, p.muted, .Left) }
+        near = x
+    }
+    if t < 1.0 && q.shuffle is .Some(m) { for r in m.rows { paint_row(q, c, r, p, l, t, mut v) } }
+    for r in c.rows { paint_row(q, c, r, p, l, t, mut v) }
+    if c.today is .Some(day) {
+        let x = l.x + day.to_f32() * k
+        v.canvas_static("today", ui.Size { w: l.w, h: l.h }) { mut g =>
+            g.line(ui.canvas.Pt.new(x, std.num.max(top, l.top)), ui.canvas.Pt.new(x, std.num.max(std.num.max(top, l.top), std.num.min(end, l.bottom))), ui.canvas.StrokeStyle { width: std.num.max(1.0, 1.5 * k), ink: p.bad, dash_period: 7.0, dash_duty: 0.57, caps: ui.CAP_DASH })
+        }
+        line_of(mut v, "today", x + 3.0 * k, l.y + 16.0 * k, 60.0 * k, 14.0 * k, 9.0 * k, ui.FACE_REGULAR, p.bad, .Left)
+    }
+}
+
+priv fn paint_row(q: MapView, c: core.mindmap.Chart, r: core.mindmap.Row, p: Palette, l: Lens, t: f32, mut v: ui.View<Msg>) {
+    let (spot, clear) = q.card(r.node, t)
+    let at = l.rect(spot)
+    if at.y > l.bottom || at.y + at.h < l.top || clear <= 0.01 { return }
+    if q.lit is .Some(on) && !on[r.node] { clear = clear * 0.18 }
+    let k = l.k
+    let mid = at.y + at.h / 2.0
+    let n = q.graph.nodes[r.node]
+    if n.path == q.chosen || n.path == q.focus { mark(mut v, at.x, at.y, at.w, at.h, p.accent.with_alpha(0.1 * clear), 6.0 * k) }
+    if q.lit_card(r.node) { ring(ui.Rect { x: at.x + 4.0, y: at.y + 3.0, w: at.w - 4.0, h: at.h - 6.0 }, 6.0 * k, p, mut v) }
+    let own = css_color(r.color, p.muted)
+    let size = c.title.to_f32() * k
+    let x = c.name_x(r.depth).to_f32()
+    if size > 3.0 {
+        let room = core.mindmap.NAMES_W - c.name_x(r.depth) - 12.0
+        let names = told(core.mindmap.wrap(n.title, room, c.title, 2), n.title)
+        let step = c.line_h.to_f32() * k
+        let y = mid - (names.len() + (if r.tags.is_empty() { 0 } else { 1 })).to_f32() * step / 2.0
+        for a in names { line_of(mut v, a, l.x + x * k, y, room.to_f32() * k, step, size, ui.FACE_BOLD, p.text.with_alpha(clear), .Left); y += step }
+        if !r.tags.is_empty() { line_of(mut v, clip(r.tags, std.num.max(4, (room / (c.sub * 0.55)).to_u64())), l.x + x * k, y, room.to_f32() * k, step, c.sub.to_f32() * k, ui.FACE_REGULAR, p.faint.with_alpha(clear), .Left) }
+    }
+    let tall = c.bar_h.to_f32() * k
+    if r.bar is .Some(b) {
+        let x0 = l.x + b.x.to_f32() * k
+        let w = std.num.max(3.0, b.w.to_f32()) * k
+        mark(mut v, x0, mid - tall / 2.0, w, tall, own.with_alpha(0.3 * clear), 4.0 * k)
+        if b.done is .Some(d) && d > 0.0 { mark(mut v, x0, mid - tall / 2.0, d.to_f32() * k, tall, own.with_alpha(clear), 4.0 * k) }
+        let fits = std.num.max(0.0, (w / k - 12.0) / (c.title.to_f32() * 0.6)).to_u64()
+        if fits > 0 && size > 3.0 { line_of(mut v, clip(n.title, fits), x0 + 6.0 * k, mid - tall / 2.0, w - 6.0 * k, tall, size - k, ui.FACE_SEMIBOLD, p.text.with_alpha(clear), .Left) }
+    } else if r.mark is .Some(m) {
+        let cx = l.x + m.to_f32() * k
+        let d = tall / 2.0
+        v.tri(ui.engine.tri_solid(cx, mid - d, cx + d, mid, cx - d, mid, own.with_alpha(clear), 1.0, ui.engine.NO_CLIP, 0))
+        v.tri(ui.engine.tri_solid(cx - d, mid, cx + d, mid, cx, mid + d, own.with_alpha(clear), 1.0, ui.engine.NO_CLIP, 0))
+    }
+    if r.has_kids { paint_sign(l.x + (x - 12.0) * k, mid, 7.0 * k, k, q.closed.contains(n.path), p.muted, p.bg, p.muted, clear, mut v) }
+}
+
+/// The `+` of a closed branch or the `−` of an open one.
+priv fn paint_sign(cx: f32, cy: f32, r: f32, k: f32, shut: bool, ring: ui.Color, fill: ui.Color, ink: ui.Color, clear: f32, mut v: ui.View<Msg>) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: cx - r, y: cy - r, w: r * 2.0, h: r * 2.0 }, fill: fill.with_alpha(clear), radius: r, border_w: std.num.max(0.75, 1.2 * k), border_color: ring.with_alpha(clear) })
+    let thick = std.num.max(0.75, 1.5 * k)
+    mark(mut v, cx - 4.0 * k, cy - thick / 2.0, 8.0 * k, thick, ink.with_alpha(clear), 0.0)
+    if shut { mark(mut v, cx - thick / 2.0, cy - 4.0 * k, thick, 8.0 * k, ink.with_alpha(clear), 0.0) }
+}
+
+// ---- Over the map
+
+pub const LIST_W_MAP: f32 = 250.0
+const LIST_ROW: f32 = 26.0
+
+/// How high the rows of the list of links can be in a box `h` high.
+fn links_room(full: f32, h: f32) -> f32 { std.num.max(LIST_ROW, std.num.min(full, h - 8.0 - 44.0 - 92.0)) }
+
+priv fn map_button(s: State, p: Palette, key: str, symbol: str, name: str, msg: Msg, mut v: ui.View<Msg>) {
+    let chip = v.style(ui.Style { bg: .Some(p.bg), hover_bg: .Some(p.hover), radius: ROW_RADIUS })
+    v.stack(key, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: chip }) { mut v =>
+        v.system_symbol("i", symbol, 26.0, 12.0, 2, .Color { color: p.muted })
+    }
+    on_press_named(mut v, s, msg, name, keys_for(msg))
+    v.describe_label(name)
+}
+
+/// The buttons, the list of links and the marks at the sides.
+priv fn draw_map_controls(s: State, p: Palette, m: u64, cam: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let id = s.maps[m].id
+    let side: Option<Side> = if cam != 0 { .None } else if s.maps[m].sizing is .Some(z) { .Some(z.side) } else { s.maps[m].edge }
+    if side is .Some(e) {
+        v.stack("sides", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+            if e is .Bottom | .Corner { mark(mut v, 0.0, h - 3.0, w, 3.0, p.accent, 0.0) }
+            if e is .Left { mark(mut v, 0.0, 0.0, 3.0, h, p.accent, 0.0) }
+            if e is .Right | .Corner { mark(mut v, w - 3.0, 0.0, 3.0, h, p.accent, 0.0) }
+        }
+    }
+    draw_tip(s, p, m, cam, w, h, mut v)
+    // In one tree: beside each other they would keep the mouse from what lies below.
+    let edge = v.style(ui.Style { pad: ui.Insets.all(8.0) })
+    v.row("over", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, justify: .SpaceBetween, style: edge }) { mut v =>
+        draw_rail(s, p, m, cam, h - 16.0, mut v)
+        v.col("right", ui.Box { w: .Hug, h: .Fixed { pt: h - 16.0 }, justify: .SpaceBetween, align: .End }) { mut v =>
+            v.col("top", ui.Box { w: .Hug, h: .Hug }) { mut v => if s.maps[m].graph.find(s.maps[m].chosen) is .Some(i) { draw_links_of(s, p, m, cam, i, w, h, mut v) } }
+            // At the bottom, where a map has no headings.
+            v.row("buttons", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                if s.maps[m].graph.nodes.len() > 0 { map_button(s, p, "fit", "arrow.up.left.and.down.right.and.arrow.up.right.and.down.left", "Fit the map", .Map { id, cam, act: .Fit }, mut v) }
+                if cam == 0 {
+                    map_button(s, p, "wide", "macwindow", "Open in the whole window", .Map { id, cam, act: .Enlarge }, mut v)
+                    map_button(s, p, "source", "chevron.left.forwardslash.chevron.right", "Edit source", .Map { id, cam, act: .Source }, mut v)
+                } else { map_button(s, p, "close", "xmark", "Close", .Dismiss, mut v) }
+            }
+        }
+    }
+}
+
+/// All about the row of the chart under the mouse, beside the mouse.
+priv fn draw_tip(s: State, p: Palette, m: u64, cam: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let q = s.maps[m]
+    let .Some(c) = q.chart else { return }
+    let .Some(i) = q.hover else { return }
+    let .Some((on, x, y)) = q.mouse else { return }
+    if on != cam || s.context is .Some(_) || q.dragging() { return }
+    let tip = ""
+    for r in c.rows { if r.node == i { tip = r.tip.clone() } }
+    let lines = [clip(a, 48) for a in tip.split("\n")]
+    let wide: f32 = 0.0
+    for a in lines { wide = std.num.max(wide, core.mindmap.units(a).to_f32() * 7.0 + 20.0) }
+    let tall = lines.len().to_f32() * 16.0 + 12.0
+    let left = std.num.clamp(x + 14.0, 4.0, std.num.max(4.0, w - wide - 4.0))
+    let top = if y + 18.0 + tall > h { std.num.max(4.0, y - tall - 8.0) } else { y + 18.0 }
+    v.stack("tip", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left, y: top, w: wide, h: tall }, fill: p.raised, radius: 7.0, border_w: 1.0, border_color: p.line })
+        for k in 0..lines.len() { line_of(mut v, lines[k], left + 10.0, top + 6.0 + k.to_f32() * 16.0, wide - 14.0, 16.0, 12.0, if k == 0 { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if k == 0 { p.text } else { p.muted }, .Left) }
+    }
+}
+
+/// A row of the list beside a chosen card: a heading, a card it is linked to, or a property.
+struct LinkRow { text: str, node: Option<u64> = .None, note: str = "" }
+
+fn link_rows(q: MapView, i: u64) -> Vec<LinkRow> {
+    let out = if q.config.causal is .Some(_) { cause_rows(q, i) } else { Vec<LinkRow>.new() }
+    let g = q.graph
+    if !g.nodes[i].parents.is_empty() {
+        out.push(LinkRow { text: "Parents" })
+        for k in g.nodes[i].parents {
+            let soft = false
+            for c in g.nodes[k].kids { if c.at == i { soft = c.secondary } }
+            out.push(LinkRow { text: g.nodes[k].title.clone(), node: .Some(k), note: if soft { "secondary" } else { "" } })
+        }
+    }
+    let same = g.siblings(i)
+    if !same.is_empty() {
+        out.push(LinkRow { text: "Siblings" })
+        for k in same { out.push(LinkRow { text: g.nodes[k].title.clone(), node: .Some(k) }) }
+    }
+    if !g.nodes[i].kids.is_empty() {
+        out.push(LinkRow { text: "Children" })
+        for c in g.nodes[i].kids { out.push(LinkRow { text: g.nodes[c.at].title.clone(), node: .Some(c.at), note: if c.secondary { "secondary" } else { "" } }) }
+    }
+    if q.config.all_fields && g.nodes[i].fields is .Map(pairs) {
+        out.push(LinkRow { text: "Properties" })
+        for f in pairs { out.push(LinkRow { text: f.key.clone(), note: core.mindmap.field_text(.Map([core.mindmap.Pair { key: "x", value: f.value.clone() }]), "x") }) }
+    }
+    out
+}
+
+priv fn draw_links_of(s: State, p: Palette, m: u64, cam: u64, i: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let id = s.maps[m].id
+    let q = s.maps[m]
+    let path = q.graph.nodes[i].path.clone()
+    let wide = std.num.clamp(w - 24.0 - q.rail_w(cam), 120.0, LIST_W_MAP)
+    let rows = link_rows(q, i)
+    let full = rows.len().to_f32() * LIST_ROW
+    let room = links_room(full, h)
+    let lit = if cam == 1 { q.lit_link(rows) } else { Option<u64>.None }
+    let first = std.num.min((q.list_y / LIST_ROW).to_u64(), rows.len() - std.num.min(rows.len(), (room / LIST_ROW).to_u64()))
+    let last = std.num.min(rows.len(), first + (room / LIST_ROW).to_u64())
+    let card = v.style(ui.Style { bg: .Some(p.raised), radius: 10.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(8.0), clip_children: true })
+    v.col("links", ui.Box { w: .Fixed { pt: wide }, h: .Hug, gap: 0.0, style: card }) { mut v =>
+        let head = v.style(ui.Style { pad: ui.Insets.xy(6.0, 4.0) })
+        v.col("head", ui.Box { style: head, gap: 2.0 }) { mut v =>
+            let lvl = q.config.levels[q.graph.nodes[i].level]
+            let kind = if q.config.causal is .Some(_) { q.causes.kinds[i].clone() } else if lvl.label.is_empty() { lvl.id.clone() } else { lvl.label.clone() }
+            label(mut v, "level", if kind.is_empty() { "variable" } else { kind }, 10.5, ui.FACE_SEMIBOLD, css_color(q.graph.nodes[i].color, p.muted))
+            label(mut v, "title", clip(q.graph.nodes[i].title, 60), 13.0, ui.FACE_SEMIBOLD, p.text)
+        }
+        let pad = v.style(ui.Style { pad: ui.Insets.xy(6.0, 6.0) })
+        v.row("does", ui.Box { gap: 6.0, style: pad }) { mut v =>
+            ringed_button(p, "open", "Open note", lit == .Some(0), .Map { id, cam, act: .OpenNote(path.clone()) }, mut v)
+            if q.can_focus() { ringed_button(p, "focus", if q.focus == path { "Unfocus" } else { "Focus" }, lit == .Some(1), .Map { id, cam, act: .Focus(if q.focus == path { "" } else { path.clone() }) }, mut v) }
+        }
+        for k in first..last {
+            let st = v.style(ui.Style { radius: ROW_RADIUS, pad: ui.Insets.xy(6.0, 0.0), hover_bg: if rows[k].node is .Some(_) { .Some(p.hover) } else { .None }, border_w: if lit == .Some(k + 2) { 1.5 } else { 0.0 }, border: .Some(p.accent) })
+            v.row_at("r", k, ui.Box { h: .Fixed { pt: LIST_ROW }, gap: 6.0, align: .Center, style: st }) { mut v =>
+                if rows[k].node is .Some(to) {
+                    let dot = v.style(ui.Style { bg: .Some(css_color(q.graph.nodes[to].color, p.muted)), radius: 3.0 })
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+                    label(mut v, "t", clip(rows[k].text, if rows[k].note.is_empty() { 32 } else { 22 }), 12.0, ui.FACE_REGULAR, p.text)
+                    if !rows[k].note.is_empty() { label(mut v, "n", rows[k].note, 10.5, ui.FACE_REGULAR, p.faint) }
+                } else if rows[k].note.is_empty() { label(mut v, "h", rows[k].text, 10.5, ui.FACE_SEMIBOLD, p.muted) } else {
+                    label(mut v, "k", clip(rows[k].text, 14), 11.5, ui.FACE_REGULAR, p.muted)
+                    label(mut v, "v", clip(rows[k].note, 24), 11.5, ui.FACE_REGULAR, p.text)
+                }
+            }
+            if rows[k].node is .Some(to) { on_press(mut v, .Map { id, cam, act: .Choose(q.graph.nodes[to].path.clone()) }) }
+        }
+    }
+    let most = std.num.max(0.0, full - room)
+    let now = q.list_y
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => if most > 0.0 && !e.mods.cmd { .Send(.Map { id, cam, act: .ScrollList(std.num.clamp(now + dy, 0.0, most) - now) }) } else { .Pass }
+        .Down { .. } | .Move | .Up { .. } => .Take
+        _ => .Pass
+    } }
+}

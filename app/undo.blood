@@ -1,0 +1,113 @@
+/// Undo for what is done to a whole note, which is rename, move and Trash, and for a task ticked in a list. ⌘Z stays with the text; this has its own
+/// shortcut, shown in the message that says what was done, and works after that message is gone too.
+///
+/// Only the last of them can be undone, and everything is checked again first: nothing that changed or appeared
+/// since is ever written over.
+namespace app
+
+pub enum Undo {
+    /// `made`: the folders that it made. `back`: the way back was started.
+    Move { pub plan: core.vault.MovePlan, pub made: Vec<core.vault.Made>, pub back: bool = false }
+    /// `at` is where macOS put the file, `open` whether the note was in a tab, and `list` whether
+    /// the keyboard was in the file list.
+    Trash { pub mark: core.vault.Mark, pub at: str, pub open: bool, pub list: bool, pub kept: Traces }
+    /// A task ticked in a list: its line before, and where it is with its line after.
+    Tick { pub was: str, pub now: TaskSpot }
+}
+
+/// What Noltz remembered of a note that went to the Trash: its folds, and where it was among the notes that
+/// Go back and Go forward lead to.
+pub struct Traces { pin: bool, recent: Vec<(u64, Visit)>, folds: NoteFolds, back: Vec<(u64, Visit)>, forward: Vec<(u64, Visit)> }
+
+/// Forgets the note at `path`, open or not. To be called before its tab closes.
+pub fn State.forget_note(mut s: State, path: str) -> Traces {
+    for i in 0..s.docs.len() { if s.docs[i].path == path { s.keep_folds(i) } }
+    let out = Traces { pin: s.places.pins.contains(path), recent: places_of(s.places.recent, path), folds: s.take_folds(path), back: places_of(s.back, path), forward: places_of(s.forward, path) }
+    s.places.pins.retain { p => p != path }
+    s.places.recent.retain { p => p.path != path }
+    s.closed.retain { p => p != path }
+    s.back.retain { p => p.path != path }
+    s.forward.retain { p => p.path != path }
+    out
+}
+
+priv fn places_of(all: Vec<Visit>, path: str) -> Vec<(u64, Visit)> { [(k, all[k].clone()) for k in 0..all.len() if all[k].path == path] }
+
+/// Puts the places back. What was visited since stays after them.
+priv fn put_places(mut all: Vec<Visit>, places: Vec<(u64, Visit)>) { for (k, p) in places { let _ = (try all.insert(std.num.min(k, all.len()), p.clone())).ok() } }
+
+/// How long the message stays that offers it.
+const OFFER_NS: u64 = 10_000_000_000
+
+/// Adds a button to the message that was just given.
+pub fn State.offer_undo(mut s: State, move u: Undo) {
+    s.undo = .Some(move u)
+    s.toast_undo = true
+    s.toast_until = std.num.max(s.toast_until, s.now_ns + OFFER_NS)
+}
+
+/// Where the file went, from what `trash -v` says: `# Moved "/from" to "/there"`. `.None` unless there is
+/// just one way to read it.
+pub fn trash_place(said: str) -> Option<str> {
+    let t = said.trim()
+    if !t.starts_with("# Moved \"/") || !t.ends_with("\"") { return .None }
+    let parts = t.split("\" to \"/")
+    if parts.len() != 2 { return .None }
+    let to = std.text.strip_suffix(parts[1], "\"") ?? ""
+    if to.is_empty() { .None } else { .Some("/$to") }
+}
+
+pub fn State.undo_file(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    s.toast = ""
+    s.toast_undo = false
+    s.want_page = true
+    match s.undo.clone() {
+        .None => s.say("There is no rename, move, Trash or tick to undo", false)
+        .Some(.Move { plan, made, .. }) => { s.undo = .Some(.Move { plan: plan.clone(), made: made.clone(), back: true }); s.undo_move(plan) }
+        .Some(.Trash { mark, at, open, list, kept }) => s.undo_trash(mark, at, open, list, kept)
+        .Some(.Tick { was, now }) => s.undo_tick(was, now)
+    }
+}
+
+/// The way back is planned from what is on disk now, and shown first if it writes to any other note.
+priv fn State.undo_move(mut s: State, done: core.vault.MovePlan) needs { ui.WindowHost, std.sys.Fs } {
+    if !s.bring_up_to_date() { return }
+    if s.vault.find(done.to) is .None { s.undo = .None; return s.say("Not undone: there is no note at ${done.to} any more", true) }
+    match (try s.vault.plan_back(done)) {
+        .Ok(plan) => { s.subject = plan.from.clone(); s.go_through(move plan) }
+        .Err(e) => match e {
+            .Conflict => s.say("Not undone: there is something else at ${done.from} now", true)
+            .Io(why) => s.say("Not undone: $why", true)
+        }
+    }
+}
+
+/// After `plan` was carried out: if that was the way back from the last move, the folders which that one made go too,
+/// if they are empty.
+pub fn State.tidy_folders(mut s: State, plan: core.vault.MovePlan) needs { std.sys.Fs } {
+    if s.undo is .Some(.Move { plan: done, made, back: true }) && done.to == plan.from && done.from == plan.to { s.vault.remove_made(made) }
+}
+
+priv fn State.undo_trash(mut s: State, mark: core.vault.Mark, at: str, open: bool, list: bool, kept: Traces) needs { ui.WindowHost, std.sys.Fs } {
+    let path = mark.path.clone()
+    if (try s.vault.bring_back(mark, at)).err() is .Some(e) {
+        return match e {
+            .Conflict => s.say("Not put back: there is something else at $path now. The old note is still in the Trash.", true)
+            .Io(why) => s.say("Not put back from the Trash: $why. Look for it in Finder.", true)
+        }
+    }
+    s.undo = .None
+    let beside = s.beside
+    s.disk_changed()
+    if !kept.folds.is_empty() { s.folds.push(kept.folds.clone()) }
+    if kept.pin && s.places.pins.len() < PIN_LIMIT && !s.places.pins.contains(path) { s.places.pins.push(path.clone()) }
+    put_places(mut s.places.recent, kept.recent)
+    s.places.recent.truncate(HISTORY_LIMIT)
+    put_places(mut s.back, kept.back)
+    put_places(mut s.forward, kept.forward)
+    if open { s.visit(path, .None) }
+    // With no note left open the keyboard went to the list by itself.
+    if !open || list { s.beside = beside }
+    if s.beside is .Some(.Files) { s.show_path(path); s.tree_pick = path.clone() }
+    s.say("$path is back", false)
+}

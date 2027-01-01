@@ -1,0 +1,52 @@
+namespace app
+
+priv layer OtherWriter: core.vault.ExclusiveMove needs { std.sys.Fs, core.vault.ExclusiveMove } {
+    fn move_new(from: str, to: str) fails { core.vault.SaveError, std.sys.IoError } {
+        if to.ends_with("/Target.md") {
+            std.sys.write_text(to, "other writer\n")?
+        }
+        core.vault.ExclusiveMove.move_new(from, to)?
+    }
+}
+
+test "review preserves a destination created during rename" {
+    provide { Real, MacMove, ExclusiveOnMac } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let plan = r.a.s.vault.plan_move("Two.md", "Target.md")?
+        provide { OtherWriter } {
+            let result = try r.a.s.vault.apply_move_with(plan)
+            std.test.assert_eq("the new destination must survive", std.sys.Fs.read_text("${r.dir}/Target.md")?, "other writer\n")
+            assert result.is_err()
+            assert r.file("Two.md") == "Second note\n"
+        }
+        r.sh.close()
+    }
+}
+
+test "macOS moves a file exclusively at the event boundary" {
+    provide { Real, MacMove, ExclusiveOnMac } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.go_through(r.a.s.vault.plan_move("Pasta/Ação.md", "New folder/Ação.md")?)
+        r.a.s.commit_move()
+        assert r.file("New folder/Ação.md") == "Coração\n"
+        assert !(std.sys.Fs.exists("${r.dir}/Pasta/Ação.md")?)
+        r.sh.close()
+    }
+}
+
+test "macOS can change the case of a name with an exclusive move" {
+    provide { Real, MacMove, ExclusiveOnMac } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let plan = r.a.s.vault.plan_move("Two.md", "TWO.md")?
+        let _ = r.a.s.vault.apply_move_with(plan)?
+        assert r.file("TWO.md") == "Second note\n"
+        assert !(r.a.s.vault.refresh()?)
+        r.sh.close()
+    }
+}

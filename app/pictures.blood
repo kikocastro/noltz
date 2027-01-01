@@ -1,0 +1,311 @@
+/// The images shown in pages. A page needs an image's size as soon as its line is laid out, so that is
+/// read from the start of the file at once; the pixels are decoded on another thread and follow later.
+///
+/// Decoded images live in textures under a byte budget. The ones not seen for longest are dropped
+/// first, and decoded again if they scroll back.
+namespace app
+
+/// Images beyond this are shown as their name: one is decoded at a time, at 4 bytes per pixel.
+priv const MAX_PIXELS: u64 = 50_000_000
+priv const MAX_FILE: u64 = 67_108_864
+/// Where nearly every format keeps the size.
+priv const HEAD: u64 = 65_536
+priv const MAX_SIDE: u32 = 8192
+/// Textures kept, apart from what is on screen.
+pub const PICTURE_BYTES: u64 = 134_217_728
+priv const MAX_TEXTURES: u64 = 512
+/// Jobs handed over at once. The rest wait here, so those scrolled past are never decoded.
+priv const IN_FLIGHT: u64 = 2
+
+/// An image as a page sees it: its place in the gallery and its natural size.
+@derive(Copy)
+pub struct Found { pub id: u64, pub w: f32, pub h: f32 }
+
+/// Size in pixels, upright. `turn` is the EXIF orientation, 1 to 8.
+@derive(Copy, Eq, Show)
+pub struct Extent { pub w: u32, pub h: u32, pub turn: u8 = 1 }
+
+pub struct Picture {
+    pub root: str = ""
+    pub path: str
+    pub size: Extent
+    pub image: ui.ImageId = ui.ImageId.none()
+    /// Can't be decoded; the page shows its name.
+    pub bad: bool = false
+    priv stamp: (u64, u64)
+    priv busy: bool = false
+    /// Width and bytes of the texture.
+    priv have: u32 = 0
+    priv bytes: u64 = 0
+    /// The last turn it was on screen.
+    priv seen: u64 = 0
+}
+
+pub struct Job { pub epoch: u64, pub id: u64, pub dir: str, pub path: str, pub w: u32, pub h: u32, pub turn: u8 }
+/// `w` is 0 if the file could not be decoded.
+pub struct Decoded { pub epoch: u64, pub id: u64, pub w: u32, pub h: u32, pub pixels: Vec<u8> }
+
+pub struct Gallery {
+    pub items: Vec<Picture> = []
+    pub bytes: u64 = 0
+    /// Jobs handed out and not yet back.
+    pub busy: u64 = 0
+    priv at: Map<str, u64> = Map.new<str, u64>()
+    /// Goes up when the folder changes, so that late answers about the old one are ignored.
+    priv epoch: u64 = 0
+    priv turn: u64 = 0
+    /// What is on screen without pixels, and how wide it is needed.
+    priv wanted: Vec<(u64, u32)> = []
+    priv fresh: Vec<Decoded> = []
+    priv stale: Vec<ui.ImageId> = []
+}
+
+/// The image at `path`, read for its size the first time. `.None` if it can't be shown.
+pub fn Gallery.open(mut g: Gallery, dir: str, path: str) -> Option<Found> needs { std.sys.Fs } {
+    let key = "$dir\0$path"
+    let id = g.at.get_cloned(key) ?? g.items.len()
+    if id == g.items.len() {
+        let stamp = stamp_of(dir, path)
+        let size = measure(dir, path)
+        g.items.push(Picture { root: dir.clone(), path: path.clone(), size: size ?? Extent { w: 1, h: 1 }, bad: size is .None, stamp })
+        g.at.insert(key, id)
+    }
+    if g.items[id].bad { return .None }
+    .Some(Found { id, w: g.items[id].size.w.to_f32(), h: g.items[id].size.h.to_f32() })
+}
+
+/// Starts a turn: what is on screen is told again with `want`.
+pub fn Gallery.next_turn(mut g: Gallery) {
+    g.turn += 1
+    g.wanted.clear()
+}
+
+/// Image `id` is on screen, `w` points wide.
+pub fn Gallery.want(mut g: Gallery, id: u64, w: f32) {
+    if id >= g.items.len() || g.items[id].bad { return }
+    g.items[id].seen = g.turn
+    // Two pixels a point, for Retina, but never more than the file has.
+    let need = std.num.max(1, std.num.min(g.items[id].size.w, (w * 2.0).to_u32()))
+    // A little too small is not worth decoding again for while a window is resized.
+    let short = g.items[id].image.is_none() || g.items[id].have.to_u64() * 5 < need.to_u64() * 4
+    if short && !g.items[id].busy { g.wanted.push((id, need)) }
+}
+
+/// The next image to decode, if any and if the decoder is free.
+pub fn Gallery.next_job(mut g: Gallery, dir: str) -> Option<Job> {
+    if g.busy >= IN_FLIGHT { return .None }
+    for (id, need) in g.wanted {
+        if g.items[id].busy || g.items[id].bad { continue }
+        let size = g.items[id].size
+        let w = need
+        let h = scaled(size.h, w, size.w)
+        if h > MAX_SIDE { w = scaled(w, MAX_SIDE, h); h = MAX_SIDE }
+        g.items[id].busy = true
+        g.busy += 1
+        return .Some(Job { epoch: g.epoch, id, dir: if g.items[id].root.is_empty() { dir.clone() } else { g.items[id].root.clone() }, path: g.items[id].path.clone(), w, h, turn: size.turn })
+    }
+    .None
+}
+
+/// `side * to / from`, at least 1.
+priv fn scaled(side: u32, to: u32, from: u32) -> u32 {
+    std.num.max(1, side.to_u64() * to.to_u64() / std.num.max(1, from.to_u64())).to_u32()
+}
+
+/// Takes an answer. Returns true if the image turned out bad, so pages must show its name instead.
+pub fn Gallery.finish(mut g: Gallery, move d: Decoded) -> bool {
+    g.busy -= std.num.min(g.busy, 1)
+    if d.epoch != g.epoch || d.id >= g.items.len() { return false }
+    if d.w == 0 {
+        g.items[d.id].busy = false
+        g.drop_texture(d.id)
+        g.items[d.id].bad = true
+        return true
+    }
+    // Stays busy until `sync`, or it would be asked for again.
+    g.fresh.push(move d)
+    false
+}
+
+/// Moves decoded pixels into textures and drops what is over budget. True if the page must be redrawn.
+pub fn Gallery.sync(mut g: Gallery, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let drawn = !g.fresh.is_empty()
+    for d in move std.mem.replace(mut g.fresh, []) {
+        let image = sh.upload_image(d.pixels, d.w.to_u64(), d.h.to_u64())
+        g.drop_texture(d.id)
+        g.items[d.id].busy = false
+        // Out of textures: its room stays empty rather than being decoded for ever.
+        g.items[d.id].bad = g.items[d.id].bad || image.is_none()
+        g.items[d.id].image = image
+        g.items[d.id].have = d.w
+        g.items[d.id].bytes = if image.is_none() { 0 } else { d.pixels.len() }
+        g.bytes += g.items[d.id].bytes
+    }
+    g.evict(PICTURE_BYTES)
+    for i in std.mem.replace(mut g.stale, []) { sh.release_image(i) }
+    drawn
+}
+
+/// Drops textures until at most `most` bytes are left, but never one that is on screen.
+pub fn Gallery.evict(mut g: Gallery, most: u64) {
+    loop {
+        let count: u64 = 0
+        let oldest: Option<u64> = .None
+        for i in 0..g.items.len() {
+            if g.items[i].image.is_none() { continue }
+            count += 1
+            if g.items[i].seen == g.turn { continue }
+            if oldest is .Some(o) && g.items[o].seen <= g.items[i].seen { continue }
+            oldest = .Some(i)
+        }
+        if g.bytes <= most && count <= MAX_TEXTURES { return }
+        let .Some(o) = oldest else { return }
+        g.drop_texture(o)
+    }
+}
+
+priv fn Gallery.drop_texture(mut g: Gallery, id: u64) {
+    if !g.items[id].image.is_none() { g.stale.push(g.items[id].image) }
+    g.items[id].image = ui.ImageId.none()
+    g.bytes -= g.items[id].bytes
+    g.items[id].bytes = 0
+    g.items[id].have = 0
+}
+
+/// Forgets images whose files changed. True if there were any, so pages must look for them again.
+pub fn Gallery.recheck(mut g: Gallery, dir: str) -> bool needs { std.sys.Fs } {
+    let changed = false
+    for i in 0..g.items.len() {
+        if g.items[i].root != dir { continue }
+        let key = "$dir\0${g.items[i].path}"
+        if g.at.get_cloned(key) != .Some(i) { continue }
+        let now = stamp_of(dir, g.items[i].path)
+        if now == g.items[i].stamp { continue }
+        changed = true
+        g.drop_texture(i)
+        // A decode under way is of the old file: its place stays, but no path leads to it.
+        g.items[i].stamp = now
+        g.items[i].bad = true
+        let _ = g.at.remove(key)
+    }
+    changed
+}
+
+/// Another folder was opened. The textures are released at the next `sync`.
+pub fn Gallery.emptied(g: Gallery) -> Gallery {
+    let stale = g.stale.clone()
+    for p in g.items { if !p.image.is_none() { stale.push(p.image) } }
+    Gallery { epoch: g.epoch + 1, busy: g.busy, stale: move stale }
+}
+
+priv fn stamp_of(dir: str, path: str) -> (u64, u64) needs { std.sys.Fs } {
+    core.vault.picture_stamp(dir, path) ?? (0, 0)
+}
+
+// ---- Files
+
+/// The size of an image from its header, or `.None` if it is damaged, too big or of no known kind.
+pub fn measure(dir: str, path: str) -> Option<Extent> needs { std.sys.Fs } {
+    let .Some(head) = (try core.vault.read_picture(dir, path, HEAD)).ok() else { return .None }
+    if extent(head) is .Some(e) { return .Some(e) }
+    if head.len() < HEAD { return .None }
+    // Some files have a long preamble, or can only be checked whole.
+    let .Some(all) = (try core.vault.read_picture(dir, path, MAX_FILE + 1)).ok() else { return .None }
+    if all.len() > MAX_FILE { .None } else { extent(all) }
+}
+
+priv fn extent(b: [u8]) -> Option<Extent> {
+    // The decoder wants all of a PNG's first block of pixels before it tells the size.
+    if b.len() >= 24 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' {
+        let w = std.bytes.load_u32_be(b, 16)
+        let h = std.bytes.load_u32_be(b, 20)
+        return if w == 0 || h == 0 || w.to_u64() * h.to_u64() > MAX_PIXELS { .None } else { .Some(Extent { w, h }) }
+    }
+    let .Some(head) = image.probe(b, image.Caps { max_pixels: MAX_PIXELS }) else { return .None }
+    let turn: u8 = if head.format is .Jpeg { orientation(b) } else { 1 }
+    .Some(if turn >= 5 { Extent { w: head.h, h: head.w, turn } } else { Extent { w: head.w, h: head.h, turn } })
+}
+
+/// The EXIF orientation of a JPEG, 1 to 8; 1 is upright. Phones store photos as the sensor saw them.
+priv fn orientation(b: [u8]) -> u8 {
+    let at: u64 = 2
+    while at + 4 <= b.len() && b[at] == 0xFF {
+        let code = b[at + 1]
+        let len = std.bytes.load_u16_be(b, at + 2).to_u64()
+        if code == 0xDA || len < 2 || at + 2 + len > b.len() { return 1 }
+        if code == 0xE1 && len >= 16 && std.bytes.eq(b[at + 4..at + 10], b"Exif\x00\x00") {
+            return tiff_orientation(b[at + 10..at + 2 + len])
+        }
+        at += 2 + len
+    }
+    1
+}
+
+priv fn tiff_orientation(t: [u8]) -> u8 {
+    let little = t[0] == 'I'
+    if t.len() < 8 { return 1 }
+    let first = (if little { std.bytes.load_u32_le(t, 4) } else { std.bytes.load_u32_be(t, 4) }).to_u64()
+    if first + 2 > t.len() { return 1 }
+    let count = short(t, first, little)
+    for i in 0..count {
+        let at = first + 2 + i * 12
+        if at + 12 > t.len() { return 1 }
+        if short(t, at, little) != 0x112 { continue }
+        let v = short(t, at + 8, little)
+        return if v >= 1 && v <= 8 { v.to_u8() } else { 1 }
+    }
+    1
+}
+
+priv fn short(t: [u8], at: u64, little: bool) -> u64 {
+    (if little { std.bytes.load_u16_le(t, at) } else { std.bytes.load_u16_be(t, at) }).to_u64()
+}
+
+/// Decodes one image to the size asked for, upright. Runs off the main thread.
+pub fn decode(job: Job) -> Decoded needs { std.sys.Fs } {
+    let none = Decoded { epoch: job.epoch, id: job.id, w: 0, h: 0, pixels: [] }
+    let .Some(bytes) = (try core.vault.read_picture(job.dir, job.path, MAX_FILE + 1)).ok() else { return none }
+    if bytes.len() > MAX_FILE { return none }
+    let .Some(m) = (try pixels_of(bytes, job)).ok() else { return none }
+    Decoded { epoch: job.epoch, id: job.id, w: m.w, h: m.h, pixels: move m.pixels }
+}
+
+priv fn pixels_of(bytes: [u8], job: Job) -> image.Image fails { image.Error } {
+    let caps = image.Caps { max_pixels: MAX_PIXELS }
+    let (w, h) = if job.turn >= 5 { (job.h, job.w) } else { (job.w, job.h) }
+    let head = image.inspect(bytes, caps)?
+    let whole = if head.format is .Jpeg {
+        // A big photo is decoded straight to an eighth, a quarter or half its size where that is enough.
+        let scale: u32 = 1
+        while scale < 8 && (head.w * scale / 8 < w || head.h * scale / 8 < h) { scale *= 2 }
+        image.jpeg_decode_with(bytes, caps, image.JpegOptions { scale })?
+    } else { image.decode(bytes, caps)? }
+    let small = if whole.w == w && whole.h == h { move whole } else { image.resize(whole, w, h)? }
+    if job.turn <= 1 { small } else { turned(small, job.turn) }
+}
+
+/// Puts an image upright.
+priv fn turned(m: image.Image, turn: u8) -> image.Image {
+    let (w, h) = if turn >= 5 { (m.h, m.w) } else { (m.w, m.h) }
+    let from: [u8] = m.pixels
+    let out: Vec<u8> = Vec.with_capacity<u8>(from.len())
+    for y in 0..h {
+        for x in 0..w {
+            let (a, b) = match turn {
+                2 => (m.w - 1 - x, y), 3 => (m.w - 1 - x, m.h - 1 - y), 4 => (x, m.h - 1 - y), 5 => (y, x)
+                6 => (y, m.h - 1 - x), 7 => (m.w - 1 - y, m.h - 1 - x), 8 => (m.w - 1 - y, x), _ => (x, y)
+            }
+            let at = (b.to_u64() * m.w.to_u64() + a.to_u64()) * 4
+            for k in 0..4u64 { out.push(from[at + k]) }
+        }
+    }
+    image.Image { w, h, pixels: move out }
+}
+
+/// Decodes until `jobs` is closed.
+pub fn decode_all(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Decoded>) needs { std.sys.Fs } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
+        let _ = done.send(decode(job))
+    }
+}

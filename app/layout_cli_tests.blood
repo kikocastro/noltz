@@ -1,0 +1,148 @@
+namespace app
+
+priv fn layout_msg(root: str, left: str, right: str, tab: str = "") -> Option<DraftMsg> {
+    let args: Vec<str> = ["layout", "--folder", root.clone(), "--left", "$root/$left", "--right", "$root/$right"]
+    if !tab.is_empty() { args.push("--tab"); args.push("$root/$tab") }
+    decode_handoff(layout_packet(args)?)
+}
+
+test "layout CLI binds paths to one folder and rejects malformed or ambiguous requests" {
+    let assert .Some(.Layout(q)) = layout_msg("/Notes", "Folder/Olá.md", "Field notes.md", "Example.md")
+    assert q.root == "/Notes" && q.paths == ["Folder/Olá.md", "Field notes.md", "Example.md"]
+    assert layout_msg("/Notes", "A.md", "B.md") is .Some(.Layout(pair)) && pair.paths == ["A.md", "B.md"]
+    assert layout_msg("/Notes", "A.md", "A.md").is_none()
+    assert layout_msg("/Notes", "A.md", "B.md", "A.md").is_none()
+    assert layout_msg("/Notes", "../A.md", "B.md").is_none()
+    assert layout_msg("/Notes", ".git/A.md", "B.md").is_none()
+    assert layout_msg("/Notes", "A.txt", "B.md").is_none()
+    assert layout_msg("Notes", "A.md", "B.md").is_none()
+    assert layout_packet(["layout", "--folder", "/Notes", "--left", "/Notes/A.md", "--right", "/Notes2/B.md"]).is_none()
+    assert layout_packet(["layout", "--folder", "/Notes", "--left", "/Notes/A.md", "--left", "/Notes/B.md"]).is_none()
+    assert decode_handoff("noltz-layout-v1\0layout\0--folder\0/Notes").is_none()
+}
+
+test "layout CLI focuses the left note and keeps the right background tab and unsaved buffers on repeat" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let root = std.sys.Fs.resolve(t.path())?
+        let r = Rig.open(root)?
+        std.sys.write_text("$root/Extra.md", "Original")?
+        r.a.s.disk_changed()
+        r.a.s.open_note("Extra.md", .None)
+        r.send_tick()
+        r.type("Draft ")
+        let draft = r.text()
+        let assert .Some(msg) = layout_msg(root, "One.md", "Two.md", "Pasta/Ação.md")
+        r.apply(.Draft(msg.clone()))
+        r.send_tick()
+        assert r.a.s.here() == "One.md" && r.a.s.in_text() && r.a.s.docs.len() == 4
+        let panes = r.a.s.pane_ids()
+        assert panes.len() == 2 && r.a.s.focus == panes[0]
+        assert r.a.s.front(panes[1]) == r.a.s.tab_at("Two.md")
+        assert r.a.s.tabs(panes[1]).len() == 2
+        let assert .Some(extra) = r.a.s.tab_at("Extra.md")
+        assert r.a.s.docs[extra].dirty() && r.a.s.docs[extra].buf.text() == draft
+        assert std.sys.Fs.read_text("$root/Extra.md")? == "Original"
+        r.type("Here ")
+        assert r.text().contains("Here ") && r.a.s.here() == "One.md"
+        let unsaved = r.text()
+        r.apply(.Draft(move msg))
+        assert r.a.s.docs.len() == 4 && r.text() == unsaved && r.a.s.pane_ids() == panes
+        assert !std.sys.Fs.read_text("$root/One.md")?.contains("Here ")
+        r.sh.close()
+    }
+}
+
+test "layout CLI switches to a nested workspace and preserves tabs, locks and the split on restart" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let root = "$dir/Home"
+        let child = "$root/Field notes"
+        let r = Rig.open(root)?
+        std.sys.Fs.make_dir_all(child)?
+        std.sys.write_text("$child/A.md", "one")?
+        std.sys.write_text("$child/B.md", "two")?
+        r.a.s.open_note("Two.md", .None)
+        r.a.s.vault.read_only = true
+        let old = r.a.s.review.token
+        let assert .Some(msg) = layout_msg(child, "A.md", "B.md")
+        r.apply(.Draft(msg.clone()))
+        assert r.a.s.vault.folder() == child && r.a.s.vault.read_only
+        assert r.a.s.spaces.list.len() == 2 && r.a.s.spaces.list[1].was.tabs[0].path == "Two.md"
+        assert r.a.s.review.token > old && r.a.s.here() == "A.md"
+        assert !r.a.s.git.finish(GitSeen { dir: root.clone(), folder: "", repo: .None })
+        r.a.s.keep_space()
+        let a = Spaces.decode(r.a.s.spaces.encode())
+        let assert .Some(v) = a.open_first()
+        r.a.s = State.start(move v, move a, false)
+        r.send_tick()
+        assert r.a.s.here() == "A.md" && r.a.s.cols.len() == 2 && r.a.s.vault.read_only
+        r.go_space("Home")
+        assert r.a.s.vault.folder() == root && r.a.s.here() == "Two.md"
+        r.apply(.Draft(move msg))
+        assert r.a.s.spaces.list.len() == 2 && r.a.s.here() == "A.md"
+        r.sh.close()
+    }
+}
+
+test "layout CLI refuses missing notes, links and workspace changes with pending edits" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let two = two_folders(dir)?
+        let root = two.b.clone()
+        let r = move two.r
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        let assert .Some(msg) = layout_msg(root, "Casa/List.md", "Missing.md")
+        r.apply(.Draft(msg.clone()))
+        assert r.a.s.here() == "One.md" && !(std.sys.Fs.exists("$root/Missing.md") ?? true)
+        std.sys.Fs.symlink("${r.dir}/Two.md", "$root/Missing.md")?
+        r.apply(.Draft(move msg))
+        assert r.a.s.docs.len() == 1 && r.a.s.here() == "One.md"
+        let assert .Some(valid) = layout_msg(root, "Casa/List.md", "Olá.md")
+        r.type("Pending ")
+        let text = r.text()
+        r.apply(.Draft(move valid))
+        assert r.a.s.docs.len() == 1 && r.a.s.here() == "One.md" && r.text() == text
+        assert r.a.s.docs[0].dirty() && !std.sys.Fs.read_text("${r.dir}/One.md")?.contains("Pending ")
+        r.sh.close()
+    }
+}
+
+test "layout CLI puts the requested tabs first while retaining older documents behind them" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let root = std.sys.Fs.resolve(t.path())?
+        let r = Rig.open(root)?
+        for title in ["Plan", "Script", "Reference"] { std.sys.write_text("$root/$title.md", title)? }
+        r.a.s.disk_changed()
+        let assert .Some(first) = layout_msg(root, "One.md", "Two.md", "Pasta/Ação.md")
+        let assert .Some(next) = layout_msg(root, "Plan.md", "Script.md", "Reference.md")
+        r.apply(.Draft(first.clone()))
+        r.send_tick()
+        r.type("Draft ")
+        let draft = r.text()
+        r.apply(.Draft(move next))
+        let left = r.a.s.focus
+        let right = r.a.s.cols[1].panes[0].id
+        assert [r.a.s.docs[i].path.clone() for i in r.a.s.tabs(left)] == ["Plan.md", "One.md"]
+        assert [r.a.s.docs[i].path.clone() for i in r.a.s.tabs(right)] == ["Script.md", "Reference.md", "Two.md", "Pasta/Ação.md"]
+        assert r.a.s.here() == "Plan.md" && r.a.s.front(right) == r.a.s.tab_at("Script.md")
+        assert !r.a.s.sidebar && !r.a.s.aside
+        let bar = ui.key("root").child("main").child("panes").child("c${r.a.s.cols[0].id}").child("p$left").child("tabs")
+        assert r.w.rect_of(bar.child("One.md")).is_none()
+        let (x, y) = middle(r.w.rect_of(bar.child("earlier")))
+        r.click(x, y)
+        assert r.w.rect_of(bar.child("One.md")).is_some()
+        r.apply(.Draft(move first))
+        assert r.text() == draft && r.a.s.docs[r.a.s.cur].dirty()
+        assert [r.a.s.docs[i].path.clone() for i in r.a.s.tabs(right)] == ["Two.md", "Pasta/Ação.md", "Script.md", "Reference.md"]
+        r.sh.close()
+    }
+}

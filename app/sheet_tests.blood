@@ -1,0 +1,192 @@
+/// Searching the ⌘/ sheet, by name and by keys, and the same keys in ⌘P.
+namespace app
+
+/// What is typed anew in the panel that is open.
+fn Rig.look(mut r: Rig, text: str) -> str needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.apply(.Query(""))
+    r.type(text)
+    if r.a.s.items.is_empty() { "nothing" } else { r.a.s.items[0].label.clone() }
+}
+
+test "the sheet finds commands by name, purpose and keys, in place" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        let was = r.text()
+        r.cmd('/')
+        assert r.a.s.sheet_whole() && r.where_keys() == "query"
+        r.type("night")
+        assert r.a.s.panel is .Shortcuts && r.a.s.items[0].label == "Switch light or dark theme" && r.a.s.items[0].keys == "⇧⌘L"
+        for q in ["⇧⌘F", "cmd shift f", "shift+cmd+f"] { assert "$q: ${r.look(q)}" == "$q: Search all notes" && r.a.s.items.len() == 1 }
+        assert r.look("cmd k") == "Add or edit link" && r.a.s.items[1].label == "Delete line" && r.a.s.items.len() == 2
+        // Without a shortcut, and marked so. Both kinds of rows are there.
+        assert r.look("duplicate note") == "Duplicate note"
+        assert r.a.s.items[0].keys.is_empty() && r.a.s.items[0].detail == "No shortcut"
+        assert r.look("duplicate line") == "Duplicate line" && r.a.s.items[0].detail.is_empty()
+        for q in ["cmd shift q", "日本"] { assert r.look(q) == "nothing" }
+        r.frames(2)
+        // Spaces are no search.
+        let _ = r.look("  ")
+        assert r.a.s.sheet_whole() && r.a.s.panel is .Shortcuts && r.text() == was
+        r.sh.close()
+    }
+}
+
+test "in the sheet the arrows pick, enter runs and escape clears first" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.cmd('/')
+        r.type("theme")
+        assert r.a.s.pick == 0
+        r.plain(.Down)
+        assert r.a.s.pick == 1 && r.a.s.items[1].label == "Follow system light or dark" && r.a.s.pick_scroll == 0.0
+        r.plain(.Up)
+        assert r.a.s.pick == 0
+        r.plain(.Escape)
+        assert r.a.s.panel is .Shortcuts && r.a.s.query.is_empty() && r.where_keys() == "query"
+        // The field is empty too.
+        r.type("cmd shift l")
+        assert r.a.s.query == "cmd shift l"
+        let dark = r.a.s.is_dark()
+        r.plain(.Enter)
+        assert r.a.s.is_dark() != dark && r.a.s.panel is .None && r.where_keys() == "page"
+        r.cmd('/')
+        r.type("x")
+        r.plain(.Escape)
+        r.plain(.Escape)
+        assert r.a.s.panel is .None && r.where_keys() == "page"
+        // With nothing typed Enter closes it, and its own shortcut does at any time.
+        r.cmd('/')
+        r.plain(.Enter)
+        assert r.a.s.panel is .None
+        r.cmd('/')
+        r.type("bold")
+        r.cmd('/')
+        assert r.a.s.panel is .None && r.where_keys() == "page"
+        // A click runs a row, and one on the card leaves the keyboard in the field.
+        r.cmd('/')
+        r.type("contents")
+        r.click(500.0, 88.0 + 30.0)
+        assert r.where_keys() == "query" && r.a.s.panel is .Shortcuts
+        let aside = r.a.s.aside
+        assert r.look("toggle table of contents") == "Toggle table of contents"
+        r.click(500.0, 88.0 + 52.0 + 20.0)
+        assert r.a.s.aside != aside && r.a.s.panel is .None
+        r.sh.close()
+    }
+}
+
+test "from the sheet a command goes a step on, and is about what is picked" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.big('e')
+        r.plain(.Down)
+        assert r.a.s.tree_pick == "Two.md"
+        r.cmd('/')
+        assert r.a.s.sheet_hint() == "Run a command on “Two”"
+        r.type("rename")
+        r.plain(.Enter)
+        assert r.a.s.panel is .Rename && r.a.s.subject == "Two.md"
+        // Back to what was found, then to all, then to the list.
+        r.plain(.Escape)
+        assert r.a.s.panel is .Shortcuts && r.a.s.query == "rename" && r.a.s.items[r.a.s.pick].label == "Rename note"
+        r.plain(.Escape)
+        assert r.a.s.sheet_whole()
+        r.plain(.Escape)
+        assert r.a.s.panel is .None && r.where_keys() == "files"
+        r.plain(.Escape)
+        // From the page it is about the note in front again.
+        r.cmd('/')
+        assert r.a.s.on_note is .None
+        r.type("rename")
+        r.plain(.Enter)
+        assert r.a.s.subject == "One.md"
+        r.sh.close()
+    }
+}
+
+test "with no note open the sheet still says what a shortcut does" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.cmd('\\')
+        r.cmd('/')
+        r.type("cmd b")
+        assert r.a.s.items[0].label == "Bold"
+        r.plain(.Enter)
+        assert r.a.s.panel is .None && r.a.s.toast == "No note is open" && r.where_keys() == "empty"
+        r.sh.close()
+    }
+}
+
+test "a low window shows fewer rows, and the picked one is among them" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.a.s.win_h = 360.0
+        r.cmd('/')
+        // The wheel, over the card.
+        r.send(.Move { x: 500.0, y: 200.0 })
+        r.send(.Wheel { x: 500.0, y: 200.0, dy: 60.0 })
+        assert r.a.s.pick_scroll > 0.0
+        r.type("cmd")
+        assert r.a.s.pick_scroll == 0.0 && r.a.s.sheet_fits(44.0) == 4 && r.a.s.items.len() > 40
+        for _ in 0..6u64 { r.plain(.Down) }
+        assert r.a.s.pick == 6
+        let card = ui.key("root").child("shade").child("card")
+        let list = r.w.rect_of(card.child("list")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let all = r.w.rect_of(card) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert list.h >= 4.0 * 44.0 && list.y + list.h <= all.y + all.h
+        r.sh.close()
+    }
+}
+
+test "in a narrow window all of the sheet is inside" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let wide = r.a.s.sheet_h()
+        r.a.s.win_w = 520.0
+        r.cmd('/')
+        // Its shortcuts are in one column, which scrolls to its end.
+        let card = r.w.rect_of(ui.key("root").child("shade").child("card")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert card.w == 472.0 && r.a.s.sheet_h() > wide * 2.0
+        r.plain(.End)
+        assert r.a.s.pick_scroll == r.a.s.sheet_h() - r.a.s.sheet_room()
+        r.sh.close()
+    }
+}
+
+test "the palette finds commands by keys too" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.cmd('p')
+        assert r.look("cmd shift f") == "Search all notes" && r.look("⌥↑") == "Move line up"
+        // Words that are also names of keys find names first, and then keys.
+        assert r.look("split right") == "Split right" && r.look("delete") == "Delete line"
+        let _ = r.look("right")
+        assert r.a.s.items[0].label != "Next pane"
+        let has = false
+        for i in r.a.s.items { if i.label == "Next pane" { has = true } }
+        assert has
+        let _ = r.look("cmd shift f")
+        r.plain(.Enter)
+        assert r.a.s.panel is .Search && r.where_keys() == "query"
+        r.sh.close()
+    }
+}

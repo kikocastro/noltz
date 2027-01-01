@@ -1,0 +1,419 @@
+namespace app
+
+// ---- Folding
+
+priv const FOLDED: str = "# Olá\nintro\n\n## A\nação one\n\n- item\n    - child\n        - deep\n    - second\n- next\n\n## B\nbeta\n# End\nlast\n"
+
+/// Opens `text` as a note and gives it the keyboard.
+fn Rig.with_note(mut r: Rig, text: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    std.sys.write_text("${r.dir}/F.md", text)?
+    r.a.s.disk_changed()
+    r.a.s.open_note("F.md", .None)
+    r.send_tick()
+}
+
+fn Rig.at(mut r: Rig, line: u64, col: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let c = r.a.s.cur
+    r.a.s.docs[c].buf.set_caret(core.buffer.Pos { line, col }, false)
+    r.frames(1)
+}
+
+/// The lines in sight, from 0.
+fn Rig.seen(r: Rig) -> Vec<u64> {
+    let c = r.a.s.cur
+    [i for i in 0..r.a.s.docs[c].layout.lines.len() if !r.a.s.docs[c].layout.lines[i].away]
+}
+
+/// Whether nothing is folded.
+fn Rig.open_wide(r: Rig) -> bool { r.seen().len() == r.a.s.docs[r.a.s.cur].buf.line_count() && !r.a.s.docs[r.a.s.cur].layout.any_fold }
+
+fn Rig.fold(mut r: Rig, line: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.at(line, 0)
+    r.key(.Char { ch: '[' }, ui.Mods { cmd: true, opt: true })
+}
+
+/// The middle of the arrow of `line`, in the window.
+fn Rig.arrow_at(r: Rig, line: u64) -> (f32, f32) {
+    let page = r.page()
+    let c = r.a.s.cur
+    let x0 = page.x + r.a.s.text_x(r.a.s.focus)
+    let q = r.a.s.docs[c].layout.arrow(line, 60.0) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    (x0 + q.x + q.w / 2.0, page.y + PAGE_TOP + r.a.s.docs[c].layout.tops[line] + q.y + q.h / 2.0 - r.a.s.docs[c].scroll)
+}
+
+priv fn sections(text: str) -> Vec<u64> {
+    let l = Layout {}
+    l.rebuild(core.buffer.Buffer.from_text(text))
+    [l.section_end(i) for i in 0..l.lines.len()]
+}
+
+test "a section ends at a heading of its level, an item at what is not nested in it" {
+    assert sections("# a\n## b\nx\n\n## c\n# d\ny\n\n") == [5, 4, 3, 4, 5, 7, 7, 8, 9]
+    assert sections("- a\n  more\n\n  - b\n\n- c\ntext") == [4, 2, 3, 4, 5, 6, 7]
+    // Headings in code are code, and code in an item stays with it.
+    assert sections("# a\n```\n# no\n```\n# b") == [4, 2, 3, 4, 5]
+    assert sections("1. a\n   ```\nx = 1\n   ```\n2. b") == [4, 2, 3, 4, 5]
+    assert sections("# a\n\n# b") == [1, 2, 3]
+}
+
+test "the shortcuts fold and unfold, here and everywhere, and the file stays as it is" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note(FOLDED)?
+        let all = r.a.s.docs[0].layout.height()
+        // On a line that has nothing below it, what it belongs to folds, one level more each time.
+        r.at(8, 3)
+        r.key(.Char { ch: '[' }, ui.Mods { cmd: true, opt: true })
+        assert r.seen() == [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16] && r.head().line == 7
+        r.key(.Char { ch: '[' }, ui.Mods { cmd: true, opt: true })
+        assert r.seen() == [0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16] && r.head().line == 6
+        r.key(.Char { ch: '[' }, ui.Mods { cmd: true, opt: true })
+        assert r.seen() == [0, 1, 2, 3, 12, 13, 14, 15, 16] && r.head().line == 3
+        assert r.a.s.docs[0].layout.height() < all - 100.0
+        // What was folded inside is still folded.
+        r.key(.Char { ch: ']' }, ui.Mods { cmd: true, opt: true })
+        assert r.seen() == [0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16]
+        r.key(.Char { ch: '[' }, ui.Mods { cmd: true, ctrl: true })
+        assert r.seen() == [0, 14, 16] && r.head().line == 0
+        r.key(.Char { ch: ']' }, ui.Mods { cmd: true, ctrl: true })
+        assert r.open_wide() && r.a.s.docs[0].layout.height() == all
+        // One key does both, and again.
+        for _ in 0..2u64 {
+            r.at(8, 3)
+            r.key(.Char { ch: 'f' }, ui.Mods { cmd: true, opt: true })
+            assert r.seen() == [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16] && r.head().line == 7
+            r.key(.Char { ch: 'f' }, ui.Mods { cmd: true, opt: true })
+            assert r.open_wide() && r.head().line == 7
+        }
+        r.frames(60)
+        assert !r.a.s.docs[0].dirty() && r.a.s.docs[0].buf.rev == 0 && std.sys.Fs.read_text("${r.dir}/F.md")? == FOLDED
+        r.sh.close()
+    }
+}
+
+test "a click on the arrow folds, and on the arrow or the dots unfolds" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note(FOLDED)?
+        r.at(15, 0)
+        for line in [3u64, 6, 7] {
+            let (x, y) = r.arrow_at(line)
+            r.click(x, y)
+            assert r.a.s.docs[0].layout.lines[line].fold_to > 0 && r.head().line == 15
+            let (x, y) = r.arrow_at(line)
+            r.click(x, y)
+            assert r.open_wide()
+        }
+        let (x, y) = r.arrow_at(3)
+        r.click(x, y)
+        let q = r.a.s.docs[0].layout.more(3) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        r.click(r.page().x + r.a.s.text_x(r.a.s.focus) + q.x + 10.0, y)
+        assert r.open_wide()
+        // Lines with nothing below them have no arrow.
+        assert r.a.s.docs[0].layout.arrow(1, 60.0) is .None && r.a.s.docs[0].layout.arrow(8, 60.0) is .None
+        // The caret comes out of what is folded over it.
+        r.at(8, 2)
+        let (x, y) = r.arrow_at(3)
+        r.click(x, y)
+        assert r.head().line == 3 && r.a.s.docs[0].layout.lines[3].fold_to == 12
+        r.sh.close()
+    }
+}
+
+test "the caret steps over folded lines both ways" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note(FOLDED)?
+        r.fold(3)
+        for (key, opt) in [(ui.KeyIn.Down, false), (.Right, false), (.Right, true)] {
+            r.at(3, 4)
+            r.key(key, ui.Mods { opt })
+            assert r.head().line == 12
+        }
+        for (key, opt) in [(ui.KeyIn.Up, false), (.Left, false), (.Left, true)] {
+            r.at(12, 0)
+            r.key(key, ui.Mods { opt })
+            assert r.head().line == 3
+        }
+        r.at(3, 0)
+        r.key(.Down, ui.Mods { shift: true })
+        assert r.head().line == 12 && r.a.s.docs[0].layout.lines[3].fold_to == 12
+        // What is selected includes what is hidden, as it would be copied.
+        assert r.a.s.docs[0].buf.selected_text().contains("deep")
+        r.at(3, 2)
+        r.key(.Char { ch: 's' }, ui.Mods { cmd: true, shift: true })
+        assert r.a.s.docs[0].buf.selected_text() == "## A" && r.a.s.docs[0].layout.lines[3].fold_to == 12
+        r.sh.close()
+    }
+}
+
+test "at the end of a note, moves stay in sight and select all takes everything" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note("# A\none\n# B\ntwo")?
+        r.fold(2)
+        assert r.seen() == [0, 1, 2]
+        for key in [ui.KeyIn.Right, .Down, .PageDown] {
+            r.at(2, 3)
+            r.key(key, ui.Mods {})
+            assert r.head() == (core.buffer.Pos { line: 2, col: 3 })
+        }
+        r.key(.Down, ui.Mods { cmd: true })
+        assert r.head().line == 2 && r.seen() == [0, 1, 2]
+        r.click(r.page().x + 300.0, r.page().y + 600.0)
+        assert r.head().line == 2
+        r.cmd('a')
+        assert r.a.s.docs[0].buf.selected_text() == "# A\none\n# B\ntwo" && r.open_wide()
+        r.sh.close()
+    }
+}
+
+test "going to a hidden line unfolds it, whichever way" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note(FOLDED)?
+        // Find.
+        r.key(.Char { ch: '[' }, ui.Mods { cmd: true, ctrl: true })
+        r.cmd('f')
+        r.type("deep")
+        r.key(.Enter, ui.Mods {})
+        assert r.head().line == 8 && r.seen() == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16]
+        r.key(.Escape, ui.Mods {})
+        // Search in all notes.
+        r.key(.Char { ch: '[' }, ui.Mods { cmd: true, ctrl: true })
+        r.key(.Char { ch: 'f' }, ui.Mods { cmd: true, shift: true })
+        r.type("acao one")
+        r.key(.Enter, ui.Mods {})
+        assert r.head().line == 4 && r.seen().contains(4) && !r.seen().contains(8)
+        // Back and forward.
+        r.a.s.open_note("Two.md", .None)
+        r.a.s.back.push(Visit { path: "F.md", line: 13 })
+        r.cmd('[')
+        assert r.a.s.docs[r.a.s.cur].path == "F.md" && r.head().line == 13 && r.seen().contains(13)
+        r.key(.Char { ch: '[' }, ui.Mods { cmd: true, ctrl: true })
+        r.apply(.OpenAt { note: r.a.s.vault.find("F.md") ?? 0, line: 9 })
+        assert r.head().line == 9 && r.seen().contains(9)
+        // The outline.
+        r.key(.Char { ch: '[' }, ui.Mods { cmd: true, ctrl: true })
+        r.apply(.Run(.Outline))
+        r.type("B")
+        r.key(.Enter, ui.Mods {})
+        assert r.head().line == 12 && r.seen() == [0, 1, 2, 3, 12, 14, 16]
+        // Undo and redo.
+        r.key(.Char { ch: ']' }, ui.Mods { cmd: true, ctrl: true })
+        r.at(8, 0)
+        r.type("X")
+        r.key(.Char { ch: '[' }, ui.Mods { cmd: true, ctrl: true })
+        r.cmd('z')
+        assert r.text() == FOLDED && r.head().line == 8 && r.seen().contains(8)
+        r.key(.Char { ch: '[' }, ui.Mods { cmd: true, ctrl: true })
+        r.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+        assert r.text() != FOLDED && r.head().line == 8 && r.seen().contains(8)
+        r.sh.close()
+    }
+}
+
+test "an edit that would reach hidden lines unfolds them and changes nothing until repeated" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note(FOLDED)?
+        let del = ui.Mods { cmd: true, shift: true }
+        // From the start of the folded heading: keys on its whole line.
+        for (key, mods) in [(ui.KeyIn.Char { ch: 'k' }, del), (.Char { ch: 'd' }, ui.Mods { cmd: true }), (.Up, ui.Mods { opt: true }), (.Down, ui.Mods { opt: true }), (.Tab, ui.Mods {})] {
+            // Out of sight, Tab puts no blanks before a heading.
+            r.a.s.markdown = key is .Tab
+            r.fold(3)
+            assert !r.open_wide()
+            r.key(key, mods)
+            assert r.text() == FOLDED && r.open_wide() && r.a.s.toast_bad
+            r.key(key, mods)
+            assert r.text() != FOLDED
+            r.cmd('z')
+            assert r.text() == FOLDED
+        }
+        // Across the line break beside hidden lines, and the line below moving into them.
+        for (line, col, key, mods) in [(3u64, 4u64, ui.KeyIn.Delete, ui.Mods {}), (12, 0, .Backspace, ui.Mods {}), (12, 0, .Up, ui.Mods { opt: true })] {
+            r.fold(3)
+            r.at(line, col)
+            r.key(key, mods)
+            assert r.text() == FOLDED && r.open_wide() && r.a.s.toast_bad
+        }
+        // With hidden lines in the selection.
+        for k in 0..6u64 {
+            r.fold(3)
+            r.at(1, 0)
+            r.a.s.docs[0].buf.set_caret(core.buffer.Pos { line: 12, col: 2 }, true)
+            match k {
+                0 => r.type("x")
+                1 => r.key(.Backspace, ui.Mods {})
+                2 => r.key(.Enter, ui.Mods {})
+                3 => r.cmd('x')
+                4 => r.cmd('b')
+                _ => r.apply(.Run(.ToggleBullet))
+            }
+            assert r.text() == FOLDED && r.open_wide() && r.a.s.docs[0].buf.sel.anchor.line == 1
+        }
+        r.key(.Backspace, ui.Mods {})
+        assert r.text() == "# Olá\n B\nbeta\n# End\nlast\n"
+        r.cmd('z')
+        assert r.text() == FOLDED
+        r.sh.close()
+    }
+}
+
+test "a folded line can be edited, and what it would newly hide opens it instead" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note(FOLDED)?
+        r.fold(3)
+        r.at(3, 4)
+        r.type("ção")
+        assert r.a.s.docs[0].layout.lines[3].fold_to == 12 && r.text().contains("## Ação\n")
+        // Lines added above take the fold along.
+        r.at(1, 0)
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.docs[0].layout.lines[4].fold_to == 13
+        r.cmd('z')
+        assert r.a.s.docs[0].layout.lines[3].fold_to == 12
+        // Return at its end starts a line in the section.
+        r.at(3, 9)
+        r.key(.Enter, ui.Mods {})
+        assert r.head().line == 4 && r.open_wide()
+        r.cmd('z')
+        // Without the heading below, this section would run on over lines that are in sight.
+        r.fold(3)
+        r.at(12, 0)
+        r.key(.Char { ch: '0' }, ui.Mods { cmd: true, opt: true })
+        assert r.text().contains("\nB\n") && r.open_wide()
+        r.cmd('z')
+        r.fold(3)
+        r.key(.Char { ch: '1' }, ui.Mods { cmd: true, opt: true })
+        assert r.text().contains("\n# Ação\n") && r.open_wide()
+        r.sh.close()
+    }
+}
+
+test "CRLF notes and read-only mode fold the same way and keep every byte" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = FOLDED.replace("\n", "\r\n")
+        r.with_note(text)?
+        r.fold(3)
+        assert r.seen() == [0, 1, 2, 3, 12, 13, 14, 15, 16]
+        r.at(13, 0)
+        r.type("é")
+        r.frames(60)
+        assert std.sys.Fs.read_text("${r.dir}/F.md")? == text.replace("beta", "ébeta") && !r.open_wide()
+        r.cmd('z')
+        r.frames(60)
+        r.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.vault.read_only
+        r.key(.Char { ch: '[' }, ui.Mods { cmd: true, ctrl: true })
+        assert r.seen() == [0, 14, 16]
+        r.type("x")
+        r.key(.Char { ch: 'k' }, ui.Mods { cmd: true, shift: true })
+        assert r.seen() == [0, 14, 16] && r.a.s.toast == READ_ONLY
+        r.key(.Char { ch: ']' }, ui.Mods { cmd: true, ctrl: true })
+        assert r.open_wide() && std.sys.Fs.read_text("${r.dir}/F.md")? == text
+        r.sh.close()
+    }
+}
+
+test "folds outlive the tab and the launch, and open where the note no longer matches" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note(FOLDED)?
+        r.fold(3)
+        r.fold(14)
+        // Another tab, closed and opened again.
+        r.cmd('w')
+        assert r.a.s.docs.is_empty()
+        r.key(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true })
+        assert r.seen() == [0, 1, 2, 3, 12, 13, 14, 16]
+        // Another launch.
+        let saved = r.a.s.session().encode()
+        assert saved.contains("folds \"F.md\"\n") && !saved.contains("Olá") && !saved.contains("End")
+        let next = State.new(core.vault.Vault.open(r.dir)?)
+        next.restore(Session.decode(saved))
+        r.a.s = move next
+        r.frames(3)
+        assert r.seen() == [0, 1, 2, 3, 12, 13, 14, 16]
+        // Changed on disk: a moved heading is found, a changed one opens.
+        std.sys.write_text("${r.dir}/F.md", "new\n${FOLDED.replace("# End", "# The end")}")?
+        r.a.s.disk_changed()
+        r.frames(2)
+        assert r.a.s.docs[0].layout.lines[4].fold_to == 13 && r.a.s.docs[0].layout.lines[15].fold_to == 0
+        assert r.seen().len() == 18 - 8
+        // The same while it is closed. Two headings that read the same could be either.
+        r.cmd('w')
+        std.sys.write_text("${r.dir}/F.md", "a\nb\n$FOLDED## A\nmore\n")?
+        r.a.s.disk_changed()
+        r.a.s.open_note("F.md", .None)
+        r.frames(2)
+        assert r.open_wide()
+        r.sh.close()
+    }
+}
+
+test "random edits, moves and folds: nothing hidden changes unseen, and undo restores every byte" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note(FOLDED)?
+        let seed: u64 = 0x9E3779B97F4A7C15
+        let bits = ["a", "ção", " ", "# ", "## ", "- ", "    - ", "```", "x\ny", "\n"]
+        let keys: [ui.KeyIn; 12] = [.Left, .Right, .Up, .Down, .Home, .End, .Enter, .Backspace, .Delete, .Tab, .PageUp, .PageDown]
+        let runs = [Cmd.FoldHere, .FoldHere, .FoldAll, .UnfoldHere, .UnfoldAll, .ToggleFold, .LineUp, .LineDown, .DeleteLine, .DuplicateLine, .Indent, .Outdent, .Heading(2), .ToggleBullet, .ToggleTask, .SelectLine]
+        for _ in 0..1500u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let dice = seed >> 24
+            let n = (dice >> 8) % 1000
+            let c = r.a.s.cur
+            let hidden = [r.a.s.docs[c].buf.line(i).to_owned() for i in 0..r.a.s.docs[c].buf.line_count() if r.a.s.docs[c].layout.lines[i].away]
+            match dice % 6 {
+                0 => r.send(.Commit { text: bits[n % bits.len()].clone() })
+                1 | 2 => r.send(.Key { key: keys[n % keys.len()], mods: ui.Mods { shift: dice % 3 == 0, opt: dice % 5 == 0, cmd: dice % 11 == 0 } })
+                3 => r.click(320.0 + n.to_f32() * 0.5, 60.0 + ((dice >> 20) % 660).to_f32())
+                _ => r.apply(.Run(runs[n % runs.len()]))
+            }
+            let d = r.a.s.docs[c].layout.lines.len()
+            assert d == r.a.s.docs[c].buf.line_count()
+            let sel = r.a.s.docs[c].buf.sel
+            assert !r.a.s.docs[c].layout.lines[sel.head.line].away && !r.a.s.docs[c].layout.lines[sel.anchor.line].away
+            // Every line hidden before is still in the note.
+            let left: Map<str, u64> = Map.new<str, u64>()
+            for i in 0..d { let line = r.a.s.docs[c].buf.line(i).to_owned(); let k = left.get_cloned(line) ?? 0; left.insert(line, k + 1) }
+            for line in hidden { let k = left.get_cloned(line) ?? 0; assert k > 0; left.insert(line.clone(), k - 1) }
+            // A line is hidden exactly when a fold covers it.
+            let until: u64 = 0
+            for i in 0..d {
+                assert r.a.s.docs[c].layout.lines[i].away == (i < until)
+                assert i >= until || r.a.s.docs[c].layout.lines[i].fold_to == 0 || r.a.s.docs[c].layout.lines[i].fold_to == r.a.s.docs[c].layout.section_end(i)
+                assert !(i < until) || r.a.s.docs[c].layout.lines[i].h == 0.0
+                until = std.num.max(until, r.a.s.docs[c].layout.lines[i].fold_to)
+            }
+        }
+        for _ in 0..3000u64 { r.apply(.Run(.Undo)) }
+        assert r.text() == FOLDED
+        r.sh.close()
+    }
+}

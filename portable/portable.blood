@@ -1,0 +1,47 @@
+/// One opaque index per worker. Replacing the worker discards the entire workspace.
+namespace portable
+
+@export("noltz_open")
+pub fn open(input: [u8]) -> u64 {
+    let .Ok(raw) = try std.text.from_utf8_slice(input) else { return 0 }
+    let .Ok(paths) = try std.json.decode<Vec<str>>(raw) else { return 0 }
+    let .Ok(handle) = std.hot.try_box_new(core.vault.Snapshot.new(move paths)) else { return 0 }
+    handle
+}
+
+@export("noltz_call")
+pub fn call(handle: u64, input: [u8], mut output: [u8]) -> u32 {
+    let .Ok(raw) = try std.text.from_utf8_slice(input) else { return 0 }
+    let .Ok(args) = try std.json.decode<Vec<str>>(raw) else { return 0 }
+    let reply = std.hot.try_with_box_mut<core.vault.Snapshot, str>(handle) { mut s => dispatch(mut s, args) } ?? ""
+    let bytes: [u8] = reply
+    if output.len() >= bytes.len() {
+        for i in 0..bytes.len() { output[i] = bytes[i] }
+    }
+    bytes.len().to_u32()
+}
+
+fn dispatch(mut s: core.vault.Snapshot, a: Vec<str>) -> str {
+    if a.len() != 3 { return "" }
+    match a[0] {
+        "supply" => std.json.encode(s.supply(a[1], a[2].clone()))
+        "excerpt" => std.json.encode(std.text.join(core.vault.note_preview(a[1], .None).lines, " "))
+        "search" => std.json.encode(s.search(a[1], a[2], 100))
+        "backlinks" => std.json.encode(s.backlinks(a[1], 100))
+        "resolve" => std.json.encode(s.destination(a[1], a[2]))
+        "link" => std.json.encode(s.link(a[1]))
+        "render" => std.json.encode(page(a[1]))
+        "section" => {
+            if core.sections.place(a[2]) is .Heading(name) {
+                if core.sections.find(a[1], name) is .Some(p) { return std.json.encode(p.line) }
+                return "null"
+            }
+            if core.sections.place(a[2]) is .Block { "null" } else { "0" }
+        }
+        "tick" => {
+            let day = std.num.parse_i64(a[2]) ?? 0
+            std.json.encode((try core.tasks.ticked(a[1], core.tasks.Settings.defaults(), day)).ok())
+        }
+        _ => ""
+    }
+}

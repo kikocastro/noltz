@@ -1,0 +1,358 @@
+namespace app
+
+priv const OUTLINE: str = "---\n# not this\ntags: [x]\n---\nintro\n\n## Início **forte**\n\ntext\n\n```sh\n# nor this\n```\n\n### See [[Two|the second]]\n\nmore\n\n## Último\n\nend\n"
+
+fn Rig.open_outline(mut r: Rig) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.key(.Char { ch: 'o' }, ui.Mods { cmd: true, opt: true })
+}
+
+test "the outline lists headings, starts on the current one and jumps" {
+    provide { Real } {
+        for (eol, locked) in [("\n", false), ("\r\n", true)] {
+            let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+            defer { let _ = (try t.close()).ok() }
+            let r = Rig.open(t.path())?
+            let text = OUTLINE.replace("\n", eol)
+            std.sys.write_text("${r.dir}/Two.md", text)?
+            r.a.s.vault.read_only = locked
+            r.a.s.open_note("Two.md", .Some(16))
+            r.send_tick()
+            r.open_outline()
+            assert r.a.s.panel is .Outline
+            assert std.text.join(["${i.depth} ${i.label}" for i in r.a.s.items], " ; ") == "0 Início forte ; 1 See the second ; 0 Último"
+            assert r.a.s.pick == 1
+            r.key(.Down, ui.Mods {})
+            r.key(.Enter, ui.Mods {})
+            assert r.a.s.panel is .None && r.head() == (core.buffer.Pos { line: 18, col: 3 })
+            // The page has the keyboard again.
+            r.key(.Down, ui.Mods {})
+            assert r.head().line == 19
+            r.cmd('[')
+            assert r.head().line == 16
+            // Accents and case do not matter, and clearing the filter goes back to the current heading.
+            r.open_outline()
+            r.type("ULTIMO")
+            assert r.a.s.items.len() == 1 && r.a.s.items[0].label == "Último"
+            r.send(.Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+            r.key(.Backspace, ui.Mods {})
+            assert r.a.s.query == "" && r.a.s.items.len() == 3 && r.a.s.pick == 1
+            r.type("inicio")
+            r.key(.Enter, ui.Mods {})
+            assert r.head() == (core.buffer.Pos { line: 6, col: 3 })
+            r.open_outline()
+            r.key(.Escape, ui.Mods {})
+            assert r.a.s.panel is .None && r.head().line == 6
+            r.frames(60)
+            assert r.text() == text && std.sys.Fs.read_text("${r.dir}/Two.md")? == text
+            r.sh.close()
+        }
+    }
+}
+
+test "a click in the outline jumps, and a note without headings says so" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.open_outline()
+        assert r.a.s.items.len() == 1 && r.a.s.items[0].to is .Info
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.panel is .Outline
+        // Another program adds headings while the panel is open.
+        std.sys.write_text("${r.dir}/Two.md", OUTLINE)?
+        r.a.s.disk_changed()
+        r.send_tick()
+        assert r.a.s.items.len() == 3
+        let field = r.w.rect_of(field_id()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        r.click(field.x + 100.0, field.y + field.h + 44.0 * 1.5)
+        assert r.a.s.panel is .None && r.head().line == 14
+        r.sh.close()
+    }
+}
+
+test "a paste that would reach folded lines unfolds them and saves no image" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note(FOLDED)?
+        put_image("${t.path()}/a.png", 30, 30)?
+        put_image("${t.path()}/b.png", 30, 30)?
+        r.a.s.disk_changed()
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_png(.Some(image.png_encode(flat(4, 4)) ?? []))
+        for plain in [false, true] {
+            r.a.s.held_text = .Some(if plain { "words" } else { "" })
+            r.fold(3)
+            r.at(1, 0)
+            r.a.s.docs[0].buf.set_caret(core.buffer.Pos { line: 12, col: 2 }, true)
+            if plain { r.paste_plain() } else { r.cmd('v') }
+            assert r.text() == FOLDED && r.open_wide() && r.a.s.toast_bad
+            assert !(std.sys.Fs.exists("${r.dir}/attachments")?)
+        }
+        r.paste_plain()
+        assert r.text() != FOLDED
+        r.cmd('z')
+        r.a.s.held_text = .Some("")
+        r.cmd('v')
+        assert r.text() != FOLDED && std.sys.Fs.list("${r.dir}/attachments")?.len() == 1
+        r.cmd('z')
+        // Dropped on the folded line itself: the second image starts a line that must be in sight.
+        r.fold(3)
+        r.drop(r.page().x + r.a.s.text_x(r.a.s.focus) + 500.0, r.page().y + PAGE_TOP + r.a.s.docs[0].layout.tops[3] + 13.0, ["${r.dir}/a.png", "${r.dir}/b.png"])
+        let head = r.a.s.docs[0].buf.line(3).clone()
+        assert head.ends_with("![[a.png]]") && r.a.s.docs[0].buf.line(4) == "![[b.png]]"
+        assert !r.a.s.docs[0].layout.lines[4].away && r.head().line == 4
+        r.cmd('z')
+        assert r.text() == FOLDED
+        r.sh.close()
+    }
+}
+
+priv const CALLOUTS: str = "top\r\n\r\n> [!warning]- Atenção **já**\r\n> Um texto\r\n> > [!tip]\r\n> > dentro\r\n\r\n> [!receita]\r\nend"
+
+fn Rig.show_callouts(mut r: Rig, text: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    std.sys.write_text("${r.dir}/Call.md", text)?
+    r.a.s.disk_changed()
+    r.a.s.open_note("Call.md", .None)
+    r.send_tick()
+}
+
+/// The text drawn on line `n`.
+fn Rig.shown(r: Rig, n: u64) -> str {
+    let line = r.a.s.docs[r.a.s.cur].buf.line(n)
+    std.text.join([line[g.start.to_u64()..g.end.to_u64()].clone() for g in r.line(n).segs], "")
+}
+
+fn Rig.icon(r: Rig, n: u64) -> Option<ui.Rect> { r.w.rect_of(r.a.s.page_id().child("callout").index(n).child("i")) }
+
+fn Rig.caret_to(mut r: Rig, line: u64, col: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.a.s.docs[r.a.s.cur].buf.set_caret(core.buffer.Pos { line, col }, false)
+    r.a.s.reveal(false)
+    r.frames(2)
+}
+
+test "a callout shows its icon and title, and its Markdown while edited" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.markdown = true
+        r.show_callouts(CALLOUTS)?
+        let cur = r.a.s.cur
+        assert r.shown(2) == "Atenção já" && !r.line(2).named && r.line(2).segs[0].ink == .Callout(.Warning)
+        assert r.shown(3) == "Um texto" && r.line(3).segs[0].ink is .Text
+        assert r.shown(4) == "tip" && r.line(4).named && r.line(4).segs[0].ink == .Callout(.Tip)
+        assert r.shown(7) == "receita" && r.line(7).segs[0].ink == .Callout(.Note)
+        assert callout_name("tip") == "Tip" && callout_name("ação") == "Ação" && callout_name("éa") == "Éa"
+        assert r.icon(2) is .Some(_) && r.icon(4) is .Some(_) && r.icon(3) is .None
+        // The inner box is narrower on both sides.
+        assert callout_margin(r.line(5).kind, 16.0) > callout_margin(r.line(3).kind, 16.0) && r.line(5).inset > r.line(3).inset
+        // A click on the icon lands in the title, which then shows as typed; the text below stays put.
+        let below = r.a.s.docs[cur].layout.tops[3]
+        let at = r.icon(2) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        r.click(at.x + at.w / 2.0, at.y + at.h / 2.0)
+        assert r.head().line == 2 && r.line(2).source
+        assert r.shown(2) == "> [!warning]- Atenção **já**" && r.icon(2) is .None
+        assert r.a.s.docs[cur].layout.tops[3] == below
+        // Nothing of this is an edit.
+        assert !r.a.s.docs[cur].dirty() && r.text() == CALLOUTS
+        r.frames(60)
+        assert std.sys.Fs.read_text("${r.dir}/Call.md")? == CALLOUTS
+        r.sh.close()
+    }
+}
+
+test "Enter continues a callout and ends it on an empty line, one step to undo each" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.show_callouts("> [!tip] Ação\r\n")?
+        r.caret_to(0, 100)
+        r.key(.Enter, ui.Mods {})
+        assert r.text() == "> [!tip] Ação\r\n> \r\n"
+        assert callout_of(r.line(1).kind) == .Some(.Tip)
+        r.type("é")
+        r.key(.Enter, ui.Mods {})
+        r.key(.Enter, ui.Mods {})
+        assert r.text() == "> [!tip] Ação\r\n> é\r\n\r\n"
+        assert callout_of(r.line(2).kind) is .None
+        r.cmd('z')
+        assert r.text() == "> [!tip] Ação\r\n> é\r\n> \r\n"
+        for _ in 0..3 { r.cmd('z') }
+        assert r.text() == "> [!tip] Ação\r\n"
+        r.sh.close()
+    }
+}
+
+test "changing the type changes every line of the box" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.markdown = true
+        r.show_callouts("> [!tip]\n> a\n> b\n\nc\n")?
+        r.caret_to(0, 7)
+        for _ in 0..3 { r.key(.Backspace, ui.Mods {}) }
+        // `[!]` is no callout.
+        for n in 0..3u64 { assert callout_of(r.line(n).kind) is .None }
+        assert r.line(1).segs[0].ink is .Muted
+        r.type("danger")
+        for n in 0..3u64 { assert callout_of(r.line(n).kind) == .Some(.Danger) }
+        assert r.line(1).segs[0].ink is .Text && callout_of(r.line(4).kind) is .None
+        r.sh.close()
+    }
+}
+
+test "read-only mode shows callouts and lets nothing change them" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.vault.read_only
+        r.show_callouts(CALLOUTS)?
+        assert r.icon(2) is .Some(_)
+        r.caret_to(2, 100)
+        r.key(.Enter, ui.Mods {})
+        r.type("x")
+        assert r.text() == CALLOUTS && std.sys.Fs.read_text("${r.dir}/Call.md")? == CALLOUTS
+        r.sh.close()
+    }
+}
+
+test "only the part of a long callout near the screen is laid out" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.markdown = true
+        r.show_callouts("> [!info] Long\n${std.text.repeat("> a line of it\n", 5000)}")?
+        let cur = r.a.s.cur
+        let ready: u64 = 0
+        for l in r.a.s.docs[cur].layout.lines { if l.ready { ready += 1 } }
+        assert ready > 10 && ready < 100
+        assert callout_of(r.line(4000).kind) == .Some(.Info)
+        // A new type is known everywhere at once, and still laid out only here.
+        r.caret_to(0, 8)
+        r.type("x")
+        assert callout_of(r.line(4000).kind) == .Some(.Note)
+        ready = 0
+        for l in r.a.s.docs[cur].layout.lines { if l.ready { ready += 1 } }
+        assert ready < 100
+        r.send(.Wheel { x: 700.0, y: 400.0, dy: 60_000.0 })
+        r.frames(2)
+        assert r.a.s.docs[cur].scroll > 1000.0 && r.icon(0) is .None
+        r.sh.close()
+    }
+}
+
+/// The boxes of the whole note.
+fn Rig.boxes(r: Rig) -> Vec<CalloutBox> {
+    let c = r.a.s.cur
+    r.a.s.docs[c].layout.callout_boxes(0, r.a.s.docs[c].layout.lines.len())
+}
+
+test "a callout in a folded section leaves nothing on the page, and comes back whole" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note("# Um\n> [!tip] Olá\n> a\n> > [!info]\n> > b\n\n# Dois\n> [!note] fica\n> c\n")?
+        r.at(8, 0)
+        let c = r.a.s.cur
+        let before = r.boxes()
+        let tops = r.a.s.docs[c].layout.tops.clone()
+        assert before.len() == 3 && r.icon(1) is .Some(_) && r.icon(3) is .Some(_) && r.icon(7) is .Some(_)
+        r.fold(0)
+        assert r.seen() == [0, 6, 7, 8, 9]
+        assert r.boxes().len() == 1 && r.boxes()[0].look is .Note
+        assert r.icon(1) is .None && r.icon(3) is .None && r.icon(7) is .Some(_)
+        for n in 1..6u64 { assert r.a.s.docs[c].layout.arrow(n, 60.0) is .None }
+        // The page may start or end among folded lines.
+        for from in 0..7u64 { for end in from..7u64 { assert r.a.s.docs[c].layout.callout_boxes(from, end).is_empty() } }
+        // Laying the heading out again keeps its fold.
+        r.a.s.docs[c].layout.forget()
+        r.frames(2)
+        assert r.a.s.docs[c].layout.lines[0].fold_to == 6 && r.boxes().len() == 1
+        r.key(.Char { ch: ']' }, ui.Mods { cmd: true, opt: true })
+        r.at(8, 0)
+        assert r.open_wide() && r.a.s.docs[c].layout.tops == tops
+        let after = r.boxes()
+        assert after.len() == 3 && r.icon(1) is .Some(_) && r.icon(3) is .Some(_)
+        for k in 0..3u64 { assert after[k].y == before[k].y && after[k].to == before[k].to }
+        r.sh.close()
+    }
+}
+
+test "a callout folded in part keeps a box around the lines in sight" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        // The quote goes on after the end of the item, so folding that hides its first lines only.
+        r.with_note("- item\n  > [!tip] T\n  > a\n> b\n> c\n\nend\n")?
+        r.fold(0)
+        assert r.seen() == [0, 3, 4, 5, 6, 7]
+        let c = r.a.s.cur
+        let tops = r.a.s.docs[c].layout.tops.clone()
+        // The same, also when the page starts at any of its lines or above.
+        assert r.boxes().len() == 1
+        for from in [0u64, 3] {
+            let q = r.a.s.docs[c].layout.callout_boxes(from, 7)
+            assert q.len() == 1 && q[0].y > tops[3] && q[0].y < tops[3] + 5.0 && q[0].to > tops[5] && q[0].to < tops[5] + 10.0
+        }
+        assert r.icon(1) is .None
+        r.sh.close()
+    }
+}
+
+priv const LINK: str = "https://e.com/é"
+
+test "pasting and dropping in a callout keep the callout" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        put_image("${r.dir}/a.png", 30, 30)?
+        put_image("${r.dir}/b.png", 30, 30)?
+        let was = "> [!tip]- Olá você\r\n> texto\r\n> > [!info]\r\n> > dentro\r\n\r\nend\r\n"
+        r.show_callouts(was)?
+        let c = r.a.s.cur
+        // Words of the title, then the whole line, whose marker stays out of the link.
+        r.a.s.held_text = .Some(LINK)
+        r.select(0, 15, 20)
+        r.cmd('v')
+        assert r.text() == was.replace("você", "[você]($LINK)") && callout_of(r.line(1).kind) == .Some(.Tip)
+        r.cmd('z')
+        r.a.s.docs[c].buf.select_line(0)
+        r.cmd('v')
+        assert r.text() == was.replace("Olá você", "[Olá você]($LINK)") && callout_of(r.line(1).kind) == .Some(.Tip)
+        r.cmd('z')
+        // A pasted image, then several files, each line in the quote.
+        r.a.s.held_text = .Some("")
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_files(["${r.dir}/a.png", "${r.dir}/b.png"])
+        r.caret_to(1, 7)
+        r.cmd('v')
+        assert r.text() == was.replace("texto", "texto![[a.png]]\r\n> ![[b.png]]")
+        assert callout_of(r.line(2).kind) == .Some(.Tip) && r.line(2).pics.len() == 1
+        r.cmd('z')
+        assert r.text() == was
+        // Dropped at the very start and past the end of a line of the inner callout.
+        let page = r.page()
+        let y = page.y + PAGE_TOP + r.a.s.docs[c].layout.tops[3] + 13.0
+        let x = page.x + r.a.s.text_x(r.a.s.focus)
+        r.caret_to(5, 0)
+        r.drop(x + 2.0, y, ["${r.dir}/a.png", "${r.dir}/b.png"])
+        assert r.text() == was.replace("dentro", "![[a.png]]\r\n> > ![[b.png]]dentro") && callout_of(r.line(4).kind) == .Some(.Info)
+        r.cmd('z')
+        r.caret_to(5, 0)
+        r.drop(x + 400.0, y, ["${r.dir}/a.png"])
+        assert r.text() == was.replace("dentro", "dentro![[a.png]]")
+        r.cmd('z')
+        assert r.text() == was
+        r.sh.close()
+    }
+}

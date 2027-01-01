@@ -1,0 +1,177 @@
+namespace app
+
+test "places remember sections and real history independently, with pins after restart" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.visit("One.md", .Some(2))
+        r.send_tick()
+        r.a.s.visit("Two.md", .None)
+        r.send_tick()
+        r.right_row("Pasta/")
+        r.choose("Pin to sidebar")
+        assert r.a.s.places.pins == ["Pasta/"]
+        r.apply(.Run(.Home))
+        assert r.a.s.home
+        assert r.a.s.places.recent.len() == 2 && r.a.s.places.recent[1].section == "One"
+        let was = Session.decode(r.a.s.session().encode())
+        assert was.places.pins == ["Pasta/"] && was.back.len() == 1
+        assert was.places.recent[1].line == 2
+        r.key(.Down, ui.Mods {})
+        assert r.a.s.home_pick == 1
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.here() == "One.md" && !r.a.s.home && r.head().line == 2
+        r.apply(.Run(.ClearHistory))
+        assert r.a.s.back.is_empty() && r.a.s.places.recent.is_empty() && r.a.s.places.pins.len() == 1
+        r.sh.close()
+    }
+}
+
+test "places distinguish duplicate tabs and offer both folder overviews" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        for f in ["A", "B"] {
+            std.sys.Fs.make_dir_all("${t.path()}/$f/Work")?
+            std.sys.write_text("${t.path()}/$f/Work/Index.md", "# Notes")?
+        }
+        std.sys.write_text("${t.path()}/A/Work/README.md", "# Read me")?
+        let r = Rig.open(t.path())?
+        r.apply(.Places(.Overview("B/Work/")))
+        assert r.a.s.here() == "B/Work/Index.md"
+        r.apply(.Places(.Overview("A/Work/")))
+        assert r.a.s.home && r.a.s.top == "A/Work/" && r.a.s.home_rows().len() == 2
+        r.apply(.Places(.Open("A/Work/Index.md")))
+        assert r.a.s.tab_name(0) == "B / Work / Index" && r.a.s.tab_name(1) == "A / Work / Index"
+        r.sh.close()
+    }
+}
+
+test "places keep the sidebar preference while borrowing a narrow window" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.a.s.win_w = 520.0
+        r.send_tick()
+        assert r.a.s.sidebar && r.a.s.side_w() == 0.0
+        r.apply(.Run(.ToggleSidebar))
+        assert r.a.s.shows(.Files)
+        r.key(.Escape, ui.Mods {})
+        assert !r.a.s.drawer && r.a.s.in_text()
+        r.a.s.win_w = 1180.0
+        assert r.a.s.side_w() == SIDEBAR_W
+        r.sh.close()
+    }
+}
+
+test "the same file with different casing must not get two editable buffers" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.type("a")
+        let same = std.sys.Fs.exists("${t.path()}/two.md")?
+        r.a.s.create_note("two")
+        r.send_tick()
+        if same {
+            assert r.a.s.docs.len() == 1 && r.a.s.here() == "Two.md"
+            r.type("b")
+            r.a.s.save_doc(0, false)
+            assert !r.a.s.docs[0].conflict
+            std.test.assert_eq("the same note receives both edits", r.file("Two.md"), "abSecond note\n")
+        } else { assert r.a.s.docs.len() == 2 }
+        r.sh.close()
+    }
+}
+
+test "the Home button is reachable, preserves the open editor and returns from quick open" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.click(86.0, 54.0)
+        assert r.a.s.home
+        r.a.s.held_text = .Some("not an edit")
+        r.apply(.Paste)
+        r.apply(.Insert("x"))
+        assert r.text() == "Second note\n"
+        r.click(86.0, 82.0)
+        assert r.a.s.panel is .Files
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.home
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.in_text()
+        r.click(86.0, 110.0)
+        assert r.a.s.panel is .Worktrees
+        r.sh.close()
+    }
+}
+
+test "places on a fresh start open the highlighted note and return to the saved search" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.places.record(Visit { path: "Two.md", line: 0 })
+        r.a.s.discovery.saved.push(SavedSearch { query: "world" })
+        r.a.s.show_home(true)
+        r.send_tick()
+        assert r.a.s.on_home() && r.a.s.docs.is_empty()
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.here() == "Two.md" && !r.a.s.home
+        r.apply(.Run(.Home))
+        r.key(.Down, ui.Mods {})
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.panel is .Search && r.a.s.query == "world"
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.here() == "One.md"
+        let was = Session.decode(r.a.s.session().encode())
+        assert was.back[was.back.len() - 1].research is .Some(q) && q.search.query == "world"
+        r.a.s.back = was.back.clone()
+        r.cmd('[')
+        assert r.a.s.panel is .Search && r.a.s.query == "world"
+        r.sh.close()
+    }
+}
+
+test "Home and folder titles leave room for accents and descenders without moving the actions" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        std.sys.Fs.make_dir_all("${t.path()}/Água e projeções")?
+        std.sys.write_text("${t.path()}/Água e projeções/Test.md", "# Test")?
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.apply(.Run(.Home))
+        let home = ui.key("root").child("main").child("home")
+        let title = home.child("title")
+        let assert .Some(tools) = r.w.rect_of(home.child("tools"))
+        for folder in [false, true] {
+            if folder {
+                r.a.s.win_w = 520.0
+                r.send(.Resize { width: 520.0, height: 780.0 })
+                r.apply(.Places(.Open("Água e projeções/")))
+                assert !r.a.s.top.is_empty()
+            }
+            let assert .Some(row) = r.w.rect_of(title)
+            let assert .Some(name) = r.w.rect_of(title.child("name"))
+            let assert .Some(total) = r.w.rect_of(title.child("total"))
+            let assert .Some(actions) = r.w.rect_of(home.child("tools"))
+            assert name.h >= 29.0 * HEADING_LEADING
+            assert (name.y + name.h / 2.0 - row.y - row.h / 2.0).abs() <= 0.5
+            assert name.y >= row.y && name.y + name.h <= actions.y && actions.y == tools.y
+            assert name.x + name.w <= total.x
+        }
+        let (x, y) = middle(r.w.rect_of(title.child("chevron.left")))
+        r.click(x, y)
+        assert r.a.s.home && r.a.s.top.is_empty()
+        r.sh.close()
+    }
+}

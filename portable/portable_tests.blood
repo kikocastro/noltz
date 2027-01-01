@@ -1,0 +1,44 @@
+namespace portable
+
+test "portable reader preserves ordered markers and hides Markdown punctuation" {
+    let rows = page("# **Olá**\n4. [site](https://example.org)\n- [ ] café\n```\n[[verbatim]]\n```")
+    assert rows[0].kind == "h1" && rows[0].runs[0].text == "Olá" && rows[0].runs[0].style.contains("bold")
+    assert rows[1].marker == "4." && rows[1].runs[0].target == "https://example.org"
+    assert rows[2].marker == " " && rows[3].kind == "fence" && rows[4].runs[0].target.is_empty()
+}
+
+test "portable reader splits tables into cells and leaves other pipes as text" {
+    let rows = page("| Plant | Note |\n|:---|--:|\n| **Mint** | [[Garden\\|bed]] |\n| `a|b` | x |\n\n| not | a table |")
+    assert rows[0].cells.len() == 2 && rows[0].cells[0][0].text == "Plant"
+    assert rows[1].kind == "trule" && rows[1].marker == "lr" && rows[1].cells.is_empty()
+    assert rows[2].cells[0][0].style.contains("bold") && rows[2].cells[1][0].target == "Garden" && rows[2].cells[1][0].text == "bed"
+    assert rows[3].cells.len() == 2 && rows[3].cells[0][0].text == "a|b"
+    assert rows[5].kind == "table" && rows[5].cells.is_empty()
+}
+
+test "portable calls expose paths instead of numeric IDs" {
+    let s = core.vault.Snapshot.new(["One.md", "Two.md"])
+    assert dispatch(mut s, ["resolve", "One.md", "Two#Here"]) == std.json.encode("Two.md")
+    assert dispatch(mut s, ["resolve", "One.md", "Missing"]) == "null"
+    assert dispatch(mut s, ["section", "A\n# Aquí\nB", "Two#Aquí"]) == "1"
+    assert dispatch(mut s, ["supply", "One.md", "[[Two]]"]) == "true"
+    assert dispatch(mut s, ["backlinks", "Two.md", ""]).contains("One.md")
+    assert dispatch(mut s, ["excerpt", "---\ntitle: Secret\n---\n# **Hi**", ""]) == std.json.encode("Hi")
+    assert dispatch(mut s, ["render"]).is_empty()
+}
+
+test "portable links name a note by title, or by folder when titles repeat" {
+    let s = core.vault.Snapshot.new(["One.md", "A/Two.md", "B/Two.md"])
+    assert dispatch(mut s, ["link", "One.md", ""]) == std.json.encode("[[One]]")
+    assert dispatch(mut s, ["link", "A/Two.md", ""]) == std.json.encode("[[A/Two]]")
+    assert dispatch(mut s, ["link", "Missing.md", ""]) == "null"
+}
+
+test "portable ABI sizes replies before copying and rejects malformed requests" {
+    let h = open("[]")
+    let out: Vec<u8> = Vec.filled(4, 0)
+    assert h != 0 && call(h, "invalid", mut out) == 0
+    assert call(h, r#"["render","Olá",""]"#, mut out) > 4 && out[0] == 0
+    assert call(h, r#"["search","Olá",""]"#, mut out) == 2 && out[0] == '['
+    assert std.hot.try_box_drop<core.vault.Snapshot>(h)
+}

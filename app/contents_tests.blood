@@ -1,0 +1,361 @@
+/// The table of contents beside the page, through real events.
+namespace app
+
+priv const GUIDE: str = "---\n# not this\n---\n# Título\n\nintro\n\n## One **bold**\n\ntext\n\n### Deep\n\n```sh\n# nor this\n```\n\n## Two\n\nmore\n\n# End\n\nlast\n"
+
+/// The headings in the list as `line depth text`, the marked one with a `*`.
+fn Rig.list(r: Rig) -> str {
+    let marked = r.a.s.contents.marked()
+    let out: Vec<str> = []
+    for k in 0..r.a.s.contents.rows.len() {
+        let h = r.a.s.docs[r.a.s.cur].layout.headings[r.a.s.contents.rows[k]].clone()
+        out.push("${if marked == .Some(k) { "*" } else { "" }}${h.line}:${h.level} ${h.text}")
+    }
+    std.text.join(out, " ; ")
+}
+
+priv fn aside_id() -> ui.Id { ui.key("root").child("cols").child("links") }
+
+/// Where the row of the list that says `text` is; far away if there is none.
+fn Rig.heading(r: Rig, text: str) -> ui.Rect {
+    for k in 0..r.a.s.docs[r.a.s.cur].layout.headings.len() {
+        if r.a.s.docs[r.a.s.cur].layout.headings[k].text != text { continue }
+        return r.w.rect_of(aside_id().child("rows").index(k)) ?? ui.Rect { x: -9.0, y: -9.0, w: 0.0, h: 0.0 }
+    }
+    ui.Rect { x: -9.0, y: -9.0, w: 0.0, h: 0.0 }
+}
+
+fn Rig.go(mut r: Rig, text: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let at = r.heading(text)
+    r.click(at.x + at.w - 30.0, at.y + at.h / 2.0)
+}
+
+/// Clicks the arrow of a heading.
+fn Rig.turn(mut r: Rig, text: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let at = r.heading(text)
+    let level = 0u8
+    for h in r.a.s.docs[r.a.s.cur].layout.headings { if h.text == text { level = h.level } }
+    r.click(at.x + 4.0 + (level - 1).to_f32() * 14.0 + 9.0, at.y + at.h / 2.0)
+}
+
+fn Rig.right_heading(mut r: Rig, text: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let at = r.heading(text)
+    r.right(at.x + at.w - 30.0, at.y + at.h / 2.0)
+}
+
+fn Rig.aside(mut r: Rig, ch: u32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.key(.Char { ch }, ui.Mods { cmd: true, shift: true })
+    r.frames(40)
+}
+
+/// A window on `text`, saved as Two.md, with the contents beside it.
+priv fn beside(dir: str, text: str) -> Rig needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    let r = Rig.open(dir)?
+    std.sys.write_text("$dir/Two.md", text)?
+    r.a.s.open_note("Two.md", .None)
+    r.send_tick()
+    r.aside('c')
+    r
+}
+
+/// `n` chapters of two parts, longer than several pages.
+priv fn long(n: u64) -> str {
+    let out = ""
+    for i in 0..n { out.push("# C$i\n\ntext\n\n${"word ".repeat(300)}\n\n## P$i\n\n${"more ".repeat(300)}\n\n") }
+    out
+}
+
+test "the panel opens on either tab, each shortcut closes its own, and the page gets the room back" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = beside(t.path(), GUIDE)?
+        let wide = r.a.s.win_w - r.a.s.side_w()
+        assert r.a.s.aside && r.a.s.aside_tab == .Contents && r.page().w == wide - LINKS_W
+        assert r.list() == "*3:1 Título ; 7:2 One bold ; 11:3 Deep ; 17:2 Two ; 21:1 End"
+        // Backlinks take its place, and it keeps nothing current out of sight.
+        r.aside('b')
+        assert r.a.s.aside && r.a.s.aside_tab == .Links && !r.a.s.docs[0].layout.listed
+        r.aside('b')
+        assert !r.a.s.aside && r.page().w == wide && r.w.rect_of(aside_id()) is .None
+        r.aside('b')
+        let (x, y) = middle(r.w.rect_of(aside_id().child("tabs").child("contents")))
+        r.click(x, y)
+        assert r.a.s.aside_tab == .Contents && r.heading("Two").w > 0.0
+        // The keyboard stayed in the page.
+        r.type("x")
+        assert r.text() == GUIDE.replace("# Título", "# xTítulo")
+        r.cmd('z')
+        r.key(.Char { ch: 'd' }, ui.Mods { cmd: true, shift: true })
+        r.frames(40)
+        assert r.page().w == r.a.s.win_w
+        // It is wanted, so it comes out of focus mode.
+        r.aside('c')
+        assert !r.a.s.focus_mode && r.page().w == wide - LINKS_W
+        r.aside('c')
+        assert !r.a.s.aside && r.page().w == wide
+        // The next launch has it as it was.
+        r.aside('b')
+        let was = Session.decode(r.a.s.session().encode())
+        assert was.aside && was.aside_tab == .Links
+        r.sh.close()
+    }
+}
+
+test "the first section is marked below a title that is not in the text" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = beside(t.path(), "## A\n\ntext\n\n## B\n\n${"word ".repeat(3000)}\n")?
+        assert r.a.s.docs[0].layout.lead > 0.0 && r.a.s.docs[0].scroll == 0.0
+        assert r.list() == "*0:2 A ; 4:2 B"
+        r.sh.close()
+    }
+}
+
+test "in a narrow window the panel makes way, and comes back" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = beside(t.path(), GUIDE)?
+        assert r.a.s.links_w() == LINKS_W
+        r.a.s.win_w = SIDEBAR_W + ASIDE_MIN + 430.0
+        r.w.invalidate()
+        r.frames(40)
+        assert r.a.s.aside && r.a.s.links_w() == 0.0 && r.w.rect_of(aside_id()) is .None && !r.a.s.docs[0].layout.listed
+        r.key(.Char { ch: '\\' }, ui.Mods { cmd: true })
+        r.frames(40)
+        assert r.a.s.links_w() == LINKS_W && r.heading("Two").w > 0.0
+        r.key(.Char { ch: '\\' }, ui.Mods { cmd: true })
+        r.aside('c')
+        assert !r.a.s.aside && r.a.s.toast.is_empty()
+        r.aside('c')
+        assert r.a.s.aside && r.a.s.toast.contains("wider")
+        r.a.s.win_w = 1180.0
+        r.w.invalidate()
+        r.frames(40)
+        assert r.a.s.links_w() == LINKS_W
+        r.sh.close()
+    }
+}
+
+test "a click goes to a heading, Go back returns, and no byte changes" {
+    provide { Real } {
+        for (eol, locked) in [("\n", false), ("\r\n", true)] {
+            let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+            defer { let _ = (try t.close()).ok() }
+            let text = GUIDE.replace("\n", eol)
+            let r = beside(t.path(), text)?
+            r.a.s.set_read_only(locked)
+            r.go("Two")
+            assert r.head() == (core.buffer.Pos { line: 17, col: 3 }) && r.list().contains("*17:2 Two")
+            r.go("End")
+            assert r.head().line == 21 && r.list().contains("*21:1 End")
+            r.cmd('[')
+            assert r.head().line == 17
+            r.cmd('[')
+            assert r.head().line == 3
+            // One that is folded away on the page opens.
+            r.a.s.docs[0].layout.fold_lines(r.a.s.docs[0].buf.clone(), [3])
+            r.frames(2)
+            assert r.a.s.docs[0].layout.lines[11].away
+            r.go("Deep")
+            assert r.head().line == 11 && !r.a.s.docs[0].layout.lines[11].away
+            r.turn("Título")
+            r.frames(60)
+            assert r.text() == text && std.sys.Fs.read_text("${r.dir}/Two.md")? == text
+            r.sh.close()
+        }
+    }
+}
+
+test "the mark follows the page from the first section to the last, and the list follows the mark" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = beside(t.path(), long(30))?
+        let page = r.page()
+        assert r.a.s.contents.here == .Some(0)
+        let last: u64 = 0
+        let seen: u64 = 1
+        for _ in 0..2000 {
+            r.send(.Wheel { x: page.x + 100.0, y: page.y + 200.0, dy: 60.0 })
+            let now = r.a.s.contents.here ?? 0
+            assert now == last || now == last + 1
+            if now != last { seen += 1; last = now }
+            let row = (r.a.s.contents.marked() ?? 0).to_f32() * TREE_ROW_H + 8.0 - r.a.s.contents.scroll
+            assert row >= 0.0 && row + TREE_ROW_H <= r.a.s.win_h - TOPBAR_H
+            if last == 59 { break }
+        }
+        assert seen == 60
+        // The list can be looked through without moving the page, and stays there.
+        let at = r.a.s.docs[0].scroll
+        let list = r.heading("P29")
+        r.send(.Wheel { x: list.x + 50.0, y: list.y, dy: -9000.0 })
+        r.frames(3)
+        assert r.a.s.contents.scroll == 0.0 && r.a.s.docs[0].scroll == at
+        // Only rows in sight are drawn.
+        assert r.heading("C0").w > 0.0 && r.heading("P29").w == 0.0
+        r.go("C2")
+        assert r.a.s.contents.here == .Some(4) && r.head().line == 20
+        r.sh.close()
+    }
+}
+
+test "the list follows what is typed, undone and changed on disk" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = beside(t.path(), GUIDE)?
+        r.go("Two")
+        r.key(.End, ui.Mods {})
+        r.type(" ação")
+        assert r.list().contains("17:2 Two ação ; 21:1 End")
+        r.key(.Enter, ui.Mods {})
+        r.type("### New")
+        assert r.list().contains("17:2 Two ação ; 18:3 New ; 22:1 End")
+        assert r.a.s.docs[0].layout.listed
+        r.key(.Enter, ui.Mods {})
+        r.type("```")
+        assert r.list().contains("18:3 New") && !r.list().contains("End")
+        for _ in 0..12 { r.cmd('z') }
+        assert r.text() == GUIDE && r.list().contains("17:2 Two ; 21:1 End")
+        r.turn("One bold")
+        assert !r.list().contains("Deep")
+        // Saved, so that this is no conflict.
+        r.frames(60)
+        std.sys.write_text("${r.dir}/Two.md", "# Before\n$GUIDE".replace("---\n# not this\n---\n", ""))?
+        r.a.s.disk_changed()
+        r.send_tick()
+        assert r.list().replace("*", "").contains("0:1 Before ; 1:1 Título ; 5:2 One bold ; 15:2 Two ; 19:1 End")
+        // Another note has its own list, and what was collapsed waits here.
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        assert r.list() == "*0:1 One"
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        r.send_tick()
+        assert r.a.s.contents.rows.is_empty() && r.w.rect_of(aside_id().child("none")) is .Some(_)
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        assert !r.list().contains("Deep") && r.list().contains("One bold")
+        r.sh.close()
+    }
+}
+
+test "collapsing in the list and folding on the page leave each other alone" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = beside(t.path(), GUIDE)?
+        r.turn("Título")
+        assert r.list() == "*3:1 Título ; 21:1 End" && !r.a.s.docs[0].layout.any_fold
+        r.turn("Título")
+        assert r.list().contains("Deep")
+        r.right_heading("One bold")
+        assert r.menu() == "Go to heading, Copy link to heading, Fold section in note, (Unfold section in note), (Expand all in list), Collapse all in list"
+        assert r.a.s.is_ringed(.Heading(HeadSpot { doc: r.a.s.docs[0].id, line: 7 }))
+        r.choose("Fold section in note")
+        assert r.a.s.docs[0].layout.lines[7].fold_to == 17 && r.list().contains("Deep")
+        r.right_heading("One bold")
+        assert r.menu().contains("(Fold section in note), Unfold section in note")
+        r.key(.Escape, ui.Mods {})
+        // What the page hides can't be folded further.
+        r.right_heading("Deep")
+        assert r.menu().contains("(Fold section in note), (Unfold section in note)")
+        r.choose("Go to heading")
+        assert r.head().line == 11 && !r.a.s.docs[0].layout.any_fold
+        r.right_heading("Two")
+        r.choose("Collapse all in list")
+        assert r.a.s.contents.rows == [0, 4] && !r.a.s.docs[0].layout.any_fold
+        r.right_heading("End")
+        assert r.menu().contains("Fold section in note, (Unfold section in note), Expand all in list, (Collapse all in list)")
+        r.key(.Escape, ui.Mods {})
+        // Beside the rows, only what is about the whole list.
+        let row = r.heading("End")
+        r.right(row.x + 50.0, row.y + 200.0)
+        assert r.menu() == "Expand all in list, (Collapse all in list)"
+        r.choose("Expand all in list")
+        assert r.a.s.contents.rows.len() == 5
+        assert r.text() == GUIDE
+        r.type("x")
+        assert r.text() != GUIDE
+        r.sh.close()
+    }
+}
+
+test "a link to a heading leads there, and copying it works in read-only mode" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = beside(t.path(), "# A\n## Notes\n# B: [[One|x]]\n## Notes\n# \n")?
+        r.a.s.set_read_only(true)
+        r.right_heading("A")
+        r.choose("Copy link to heading")
+        assert r.clip() == "[[Two#A]]"
+        r.a.s.act(.Heading(HeadSpot { doc: r.a.s.docs[0].id, line: 3 }), .CopyLink)
+        let to = r.clip()[2..r.clip().len() - 2].clone()
+        assert to.starts_with("Two#B") && to.ends_with("#Notes")
+        assert core.sections.place(to) is .Heading(name) && core.sections.find(r.text(), name) is .Some(p) && p.line == 3
+        r.a.s.act(.Heading(HeadSpot { doc: r.a.s.docs[0].id, line: 4 }), .CopyLink)
+        assert r.clip() == "[[Two]]"
+        // One that is gone does nothing.
+        r.a.s.act(.Heading(HeadSpot { doc: r.a.s.docs[0].id, line: 99 }), .GoTo)
+        assert r.head().line == 0
+        r.sh.close()
+    }
+}
+
+test "with panes, the list is that of the pane in use" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = beside(t.path(), GUIDE)?
+        r.apply(.Run(.SplitRight))
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        assert r.list() == "*0:1 One"
+        r.key(.Left, ui.Mods { cmd: true, opt: true })
+        assert r.list().contains("Título")
+        r.a.s.close_tab(r.a.s.cur)
+        r.send_tick()
+        assert r.list() == "*0:1 One"
+        r.cmd('w')
+        r.frames(2)
+        assert !r.a.s.has_doc() && r.w.rect_of(aside_id().child("none")) is .Some(_)
+        r.sh.close()
+    }
+}
+
+test "after random edits the list is that of the note read afresh" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = beside(t.path(), GUIDE.replace("\n", "\r\n"))?
+        let seed: u64 = 41
+        let pieces = ["# ", "## N", "x", " ", "```", "ção", "-", "#"]
+        for _ in 0..400u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let k = seed >> 33
+            let lines = r.a.s.docs[0].buf.line_count()
+            if k % 4 == 0 { r.a.s.docs[0].buf.set_caret(core.buffer.Pos { line: k / 4 % lines, col: 0 }, k % 16 == 0) }
+            match k / 64 % 10 {
+                0 | 1 => r.apply(.Enter)
+                2 => r.apply(.Erase(.Left))
+                3 => r.apply(.Run(.Undo))
+                4 => r.apply(.Run(.Redo))
+                5 => r.apply(.Run(.LineDown))
+                6 => r.apply(.Contents(.Turn(k / 640 % 8)))
+                7 => r.apply(.Run(.Heading((k / 640 % 4).to_u8())))
+                _ => r.apply(.Insert(pieces[k / 640 % pieces.len()].clone()))
+            }
+            assert r.a.s.docs[0].layout.listed
+            let fresh = core.outline.headings(r.a.s.docs[0].buf)
+            assert fresh.len() == r.a.s.docs[0].layout.headings.len()
+            for i in 0..fresh.len() {
+                let h = r.a.s.docs[0].layout.headings[i].clone()
+                assert h.line == fresh[i].line && h.level == fresh[i].level && h.text == fresh[i].text
+            }
+        }
+        r.sh.close()
+    }
+}

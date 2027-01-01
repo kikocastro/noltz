@@ -1,0 +1,334 @@
+/// Which notes a mind map shows and how they hang together: the notes of each level's folder, the
+/// links between them, and what filters, closed branches and focus leave in sight.
+namespace core.mindmap
+
+/// A coloured count under a card, and a coloured tag.
+@derive(Eq, Show) pub struct Bar { pub name: str, pub count: u64, pub color: str }
+@derive(Eq, Show) pub struct Tag { pub text: str, pub color: str }
+
+@derive(Copy, Eq, Show) pub struct Kid { pub at: u64, pub secondary: bool }
+
+/// A note on the map. Other nodes are named by their place in `Graph.nodes`.
+@derive(Eq, Show)
+pub struct Node {
+    pub path: str, pub base: str
+    pub level: u64
+    /// Its place among the notes of the level's folder.
+    pub order: u64
+    pub title: str, pub sub: str, pub meta: str
+    pub progress: Option<f64>
+    pub bars: Vec<Bar>, pub tags: Vec<Tag>
+    pub color: str
+    pub fields: Value
+    pub kids: Vec<Kid>, pub parents: Vec<u64>
+    /// The first parent that is not a secondary one. The node is drawn and folded with it.
+    pub parent: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct Graph { pub nodes: Vec<Node>, pub levels: Vec<Vec<u64>>, pub places: Map<str, u64> }
+
+/// More cards than this are no map any more.
+pub const MOST_CARDS: u64 = 4_000
+
+pub fn in_folder(path: str, folder: str) -> bool {
+    let f = std.text.trim_bytes(folder, { c => c == '/' })
+    f.is_empty() || (path.len() > f.len() && path.starts_with(f) && path.byte(f.len()) == '/')
+}
+
+/// The name of a note without folders and `.md`.
+priv fn base_of(path: str) -> str {
+    let slash: Option<u64> = try std.text.rfind(path, "/")
+    let name = if slash is .Some(at) { path[at + 1..].clone() } else { path.clone() }
+    std.text.strip_suffix(name, ".md") ?? name
+}
+
+pub fn matches(fields: Value, keep: Vec<Pair>) -> bool {
+    for k in keep {
+        if field_text(fields, k.key) != (if k.value is .Null { "" } else { k.value.text() }) { return false }
+    }
+    true
+}
+
+/// What is in the last brackets of `s`, if they end it.
+priv fn in_brackets(s: str) -> Option<str> {
+    let t = s.trim().clone()
+    if !t.ends_with(")") { return .None }
+    let b: [u8] = t
+    let end = t.len() - 1
+    // The text in brackets has no `)`, and starts at the first `(` that allows that.
+    let from = end
+    while from > 0 && b[from - 1] != ')' { from -= 1 }
+    let open = std.text.find_byte_in(t, from, end, '(')
+    if open + 1 >= end { .None } else { .Some(t[open + 1..end].clone()) }
+}
+
+/// The items of a list by kind, the most first.
+pub fn count_kinds(fields: Value, bars: Bars) -> Vec<(str, u64)> {
+    let counts: Map<str, u64> = Map.new()
+    for v in fields.at(bars.field).items() {
+        let s = v.text().trim().clone()
+        if s.is_empty() { continue }
+        let kind = if bars.whole { s } else { in_brackets(s) ?? s }
+        let k = std.text.lower(kind.trim())
+        let n = counts.lookup(k) ?? 0
+        counts.insert(k, n + 1)
+    }
+    let out: Vec<(Order, u64)> = []
+    for (k, n) in counts.entries() { out.push((order_of(k), n)) }
+    out.sort_by { a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } }
+    [(x.0.text.clone(), x.1) for x in out]
+}
+
+pub fn kind_color(kind: str, i: u64, colors: Option<Vec<(str, str)>>) -> str {
+    match colors {
+        .Some(own) => { for c in own { if c.0 == kind && !c.1.is_empty() { return c.1.clone() } } }
+        .None => match kind { "client" | "customer" => return "#2ecc71", "prospect" => return "#f39c12", "trial" => return "#3498db", _ => {} }
+    }
+    color_at(i)
+}
+
+/// Whether the notes of this path can be on the map at all.
+pub fn Config.reaches(c: Config, path: str) -> bool {
+    for l in c.levels { if in_folder(path, l.from) { return true } }
+    false
+}
+
+/// The folder that `from:` starts at for a block in `note`: "" for the vault, as in the plugin, or else a
+/// folder around the note, as when a vault inside this one was written to be opened by itself. It is the one
+/// with notes for the most levels; if several are, the vault, and then the folder closest to the note.
+pub fn Config.base(c: Config, paths: Vec<str>, note: str) -> str {
+    let bases: Vec<str> = [""]
+    let b: [u8] = note
+    for i in 0..b.len() {
+        let k = b.len() - 1 - i
+        if b[k] == '/' && k > 0 { bases.push(note[..k].clone()) }
+    }
+    let best = ""
+    let most: u64 = 0
+    for base in bases {
+        let there = c.under(base)
+        let count: u64 = 0
+        for l in there.levels { for p in paths { if in_folder(p, l.from) { count += 1; break } } }
+        if count > most { most = count; best = base.clone() }
+        if most == c.levels.len() { break }
+    }
+    best
+}
+
+/// The same settings with the folders of the levels inside `base`.
+pub fn Config.under(c: Config, base: str) -> Config {
+    let out = c.clone()
+    if base.is_empty() { return out }
+    for i in 0..out.levels.len() {
+        let from = std.text.trim_bytes(c.levels[i].from, { x => x == '/' }).clone()
+        out.levels[i].from = if from.is_empty() { base.clone() } else { "$base/$from" }
+    }
+    out
+}
+
+/// Finds the notes of each level. A note is in the first level that takes it. `fields` reads the
+/// properties of the note at a place of `paths`; it is asked only about notes in the levels' folders.
+pub fn collect(c: Config, paths: Vec<str>, fields: |u64| -> Value) -> Graph fails { Bad } {
+    let g = Graph { nodes: [], levels: [], places: Map.new() }
+    let near: Vec<(Order, u64)> = []
+    for i in 0..paths.len() { if c.reaches(paths[i]) { near.push((order_of(paths[i]), i)) } }
+    near.sort_by { a, b => a.0.cmp(b.0) }
+    let known: Map<u64, Value> = Map.new()
+    for li in 0..c.levels.len() {
+        let color = if c.levels[li].color.is_empty() { color_at(li) } else { c.levels[li].color.clone() }
+        let row: Vec<u64> = []
+        let order: u64 = 0
+        for n in near {
+            let path = paths[n.1].clone()
+            if !in_folder(path, c.levels[li].from) { continue }
+            order += 1
+            if g.places.contains(path) { continue }
+            if !known.contains(n.1) { known.insert(n.1, fields(n.1)) }
+            let f = known.get(n.1) ?? .Null
+            if !matches(f, c.levels[li].keep) { continue }
+            if g.nodes.len() >= MOST_CARDS { fail Bad { why: "more than ${MOST_CARDS} notes: narrow the levels with `from:` or `where:`" } }
+            g.places.insert(path.clone(), g.nodes.len())
+            row.push(g.nodes.len())
+            g.nodes.push(node_of(c.levels[li].card, path, move f, li, order - 1, color))
+        }
+        g.levels.push(move row)
+    }
+    g
+}
+
+priv fn node_of(card: CardFields, path: str, move fields: Value, level: u64, order: u64, color: str) -> Node {
+    let base = base_of(path)
+    let title = field_text(fields, card.title)
+    let tags: Vec<Tag> = []
+    for i in 0..card.labels.len() {
+        let t = field_text(fields, card.labels[i])
+        if !t.is_empty() { tags.push(Tag { text: move t, color: color_at(i) }) }
+    }
+    let bars: Vec<Bar> = []
+    if card.bars is .Some(b) {
+        let kinds = count_kinds(fields, b)
+        for i in 0..kinds.len() { bars.push(Bar { name: kinds[i].0.clone(), count: kinds[i].1, color: kind_color(kinds[i].0, i, b.colors) }) }
+    }
+    let meta: Vec<str> = []
+    for k in card.meta { let t = field_text(fields, k); if !t.is_empty() { meta.push(move t) } }
+    Node {
+        title: if title.is_empty() { base.clone() } else { title }, sub: field_text(fields, card.sub), meta: std.text.join(meta, "  ·  ")
+        progress: if card.progress.is_empty() { .None } else { number(fields.at(card.progress)) }
+        path: path.clone(), base, level, order, bars: move bars, tags: move tags, color: color.clone()
+        fields: move fields, kids: [], parents: [], parent: .None
+    }
+}
+
+priv struct Names { base: Map<str, u64>, title: Map<str, u64>, id: Map<str, u64> }
+
+/// Links the nodes. `resolve` says which path a link's name leads to from another path, as a click on it
+/// would; then come the names, titles and ids of the notes in the level.
+pub fn Graph.connect(mut g: Graph, c: Config, resolve: |str, str| -> Option<str>) {
+    let names: Vec<Names> = []
+    for row in g.levels {
+        let n = Names { base: Map.new(), title: Map.new(), id: Map.new() }
+        for i in row {
+            n.base.insert(g.nodes[i].base.clone(), i)
+            let title = g.nodes[i].fields.get("title").text().trim().clone()
+            if !title.is_empty() { n.title.insert(move title, i) }
+            let id = g.nodes[i].fields.get("id").text().trim().clone()
+            if !id.is_empty() { n.id.insert(move id, i) }
+        }
+        names.push(move n)
+    }
+    let levels: Map<str, u64> = Map.new()
+    for i in 0..c.levels.len() { levels.insert(c.levels[i].id.clone(), i) }
+    // Where in its parent's `kids` a pair is.
+    let pairs: Map<u64, u64> = Map.new()
+    for e in c.links {
+        let .Some(from) = levels.lookup(e.from) else { continue }
+        let .Some(to) = levels.lookup(e.to) else { continue }
+        if e.via.is_empty() { continue }
+        let (has, wants) = if e.reverse { (from, to) } else { (to, from) }
+        for i in g.levels[has].clone() {
+            for v in g.nodes[i].fields.at(e.via).items() {
+                let key = link_name(v)
+                if key.is_empty() { continue }
+                let found: Option<u64> = .None
+                if resolve(key, g.nodes[i].path) is .Some(p) && g.places.lookup(p) is .Some(j) && g.nodes[j].level == wants { found = .Some(j) }
+                if found is .None { found = names[wants].base.lookup(key) }
+                if found is .None { found = names[wants].title.lookup(key) }
+                if found is .None { found = names[wants].id.lookup(key) }
+                if found is .Some(j) { if e.reverse { g.link(mut pairs, i, j, e.secondary) } else { g.link(mut pairs, j, i, e.secondary) } }
+            }
+        }
+    }
+}
+
+priv fn Graph.link(mut g: Graph, mut pairs: Map<u64, u64>, parent: u64, kid: u64, secondary: bool) {
+    if parent == kid { return }
+    let key = parent * MOST_CARDS + kid
+    if pairs.lookup(key) is .Some(at) {
+        if !secondary { g.nodes[parent].kids[at].secondary = false }
+    } else {
+        pairs.insert(key, g.nodes[parent].kids.len())
+        g.nodes[parent].kids.push(Kid { at: kid, secondary })
+        g.nodes[kid].parents.push(parent)
+    }
+    if !secondary && g.nodes[kid].parent is .None { g.nodes[kid].parent = .Some(parent) }
+}
+
+/// The kids that are drawn and folded with `i`.
+pub fn Graph.own_kids(g: Graph, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in g.nodes[i].kids { if g.nodes[k.at].parent == .Some(i) { out.push(k.at) } }
+    out
+}
+
+pub fn Graph.find(g: Graph, path: str) -> Option<u64> { g.places.lookup(path) }
+
+// ---- In sight
+
+priv fn picked_for(picks: Vec<Picked>, prop: str) -> Vec<str> {
+    for p in picks { if p.prop == prop { return p.values.clone() } }
+    []
+}
+
+/// Whether filters let a note through. One that lacks the property passes, unless `must_have`.
+pub fn passes(fields: Value, picks: Vec<Picked>, c: Config, must_have: bool) -> bool {
+    for prop in c.filter {
+        let want = picked_for(picks, prop)
+        if want.is_empty() { continue }
+        let own = field_list(fields, prop)
+        if own.is_empty() && !must_have { continue }
+        let hit = false
+        for v in own { if want.contains(v) { hit = true } }
+        if !hit { return false }
+    }
+    true
+}
+
+/// Marks everything under `from` as `on`, and does not go on from what is marked already.
+priv fn Graph.mark_under(g: Graph, from: u64, mut on: Vec<bool>) {
+    let stack = g.own_kids(from)
+    while stack.try_pop() is .Some(i) {
+        if on[i] { continue }
+        on[i] = true
+        for k in g.own_kids(i) { stack.push(k) }
+    }
+}
+
+/// Which nodes filters and closed branches leave: a closed one hides what is under it, one filtered out hides
+/// itself too. With `filterKeepsHierarchy` a match also keeps what is above and under it.
+pub fn Graph.visible(g: Graph, c: Config, closed: Set<str>, picks: Vec<Picked>) -> Vec<bool> {
+    let n = g.nodes.len()
+    let shut: Vec<bool> = std.Vec.filled(n, false)
+    for path in closed.items_view() { if g.find(path) is .Some(i) { g.mark_under(i, mut shut) } }
+    if !c.in_context {
+        let out: Vec<bool> = std.Vec.filled(n, false)
+        for i in 0..n { if !passes(g.nodes[i].fields, picks, c, false) { out[i] = true } }
+        let from = out.clone()
+        for i in 0..n { if from[i] { g.mark_under(i, mut out) } }
+        return [!out[i] && !shut[i] for i in 0..n]
+    }
+    let kept: Vec<bool> = [passes(x.fields, picks, c, false) for x in g.nodes]
+    for i in 0..n {
+        if !passes(g.nodes[i].fields, picks, c, true) { continue }
+        let steps: u64 = 0
+        let up = g.nodes[i].parent
+        while up is .Some(p) && steps < n { kept[p] = true; up = g.nodes[p].parent; steps += 1 }
+        g.mark_under(i, mut kept)
+    }
+    [kept[i] && !shut[i] for i in 0..n]
+}
+
+/// The line of parents of `i`, itself and everything under it.
+pub fn Graph.lineage(g: Graph, i: u64) -> Vec<bool> {
+    let on: Vec<bool> = std.Vec.filled(g.nodes.len(), false)
+    let here = Option.Some(i)
+    while here is .Some(p) && !on[p] { on[p] = true; here = g.nodes[p].parent }
+    g.mark_under(i, mut on)
+    on
+}
+
+/// The notes that share a parent with `i`.
+pub fn Graph.siblings(g: Graph, i: u64) -> Vec<u64> {
+    let on: Set<u64> = Set.new()
+    for p in g.nodes[i].parents { for k in g.nodes[p].kids { if k.at != i { let _ = on.insert(k.at) } } }
+    // Nodes are in order of level and folder already.
+    let out = on.items()
+    out.sort()
+    out
+}
+
+/// What there is to pick from, for each property to filter by.
+pub fn Graph.options(g: Graph, c: Config) -> Vec<Picked> {
+    let out: Vec<Picked> = []
+    for prop in c.filter {
+        let seen: Set<str> = Set.new()
+        for n in g.nodes { for v in field_list(n.fields, prop) { let _ = seen.insert(v.clone()) } }
+        let values = seen.items()
+        sort_names(mut values)
+        out.push(Picked { prop: prop.clone(), values: move values })
+    }
+    out
+}
+
+/// Whether `term`, in small letters, is in the title, sub or meta.
+pub fn Node.has(n: Node, term: str) -> bool { std.text.lower("${n.title} ${n.sub} ${n.meta}").contains(term) }

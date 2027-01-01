@@ -1,0 +1,150 @@
+/// Read-only checkout discovery, run on the existing Git worker only when requested.
+namespace app
+
+/// Full platform identity, serialized as three integers to avoid truncating IDs.
+@derive(Copy, Eq, std.Json)
+pub struct CheckoutId { pub dev: u64, pub low: u64, pub high: u64 }
+
+@derive(Eq, std.Json)
+pub struct DraftRef {
+    pub root: str
+    pub path: str = ""
+    pub home: str = ""
+    pub branch: str
+    pub home_branch: str = ""
+    pub heading: str = ""
+    pub identity: Option<CheckoutId>
+    pub base_id: Option<CheckoutId> = .None
+    pub store: str = ""
+    pub git_id: Option<CheckoutId> = .None
+}
+
+pub struct DraftChange { pub file: DraftRef, pub kind: core.git.Mark, pub committed: bool }
+pub struct DraftQuery { pub dirs: Vec<str>, pub near: str, pub choose: bool }
+pub struct Listing {
+    pub repo: str = ""
+    pub choices: Vec<str> = []
+    pub rows: Vec<DraftChange> = []
+    pub notes: Vec<str> = []
+    pub branches: Vec<str> = []
+}
+
+fn dir_identity(at: str) -> Option<CheckoutId> needs { std.sys.Fs } {
+    if !at.is_empty() && (try std.sys.Fs.lstat(at)).ok() is .Some(st) && st.kind is .Dir && st.file_id() is .Some(id) {
+        return .Some(CheckoutId { dev: id.dev, low: id.low, high: id.high })
+    }
+    .None
+}
+
+fn branch_at(store: str) -> str needs { std.sys.Fs } {
+    if store.is_empty() { return "External file" }
+    let .Some(st) = (try std.sys.Fs.lstat("$store/HEAD")).ok() else { return "" }
+    if !(st.kind is .File) || st.len > 16_384 { return "" }
+    let head = (try std.sys.Fs.read_text("$store/HEAD")).ok() ?? ""
+    let name = head.trim()
+    if name.starts_with("ref: refs/heads/") { name[16..].clone() }
+    else if name.len() >= 8 && core.checkouts.revision_id(name) { name[..8].clone() } else { "" }
+}
+
+fn DraftRef.valid(d: DraftRef) -> bool needs { std.sys.Fs } {
+    if d.identity.is_none() || dir_identity(d.root) != d.identity { return false }
+    if (std.sys.Fs.resolve(d.root) ?? "") != d.root { return false }
+    if d.store.is_empty() { return true }
+    let .Some(loc) = core.git.around(d.root) else { return false }
+    loc.0.store == d.store && d.git_id.is_some() && dir_identity(d.store) == d.git_id && branch_at(d.store) == d.branch
+}
+
+/// A branch switch at the other end also invalidates the displayed comparison.
+fn DraftRef.same_home(d: DraftRef) -> bool needs { std.sys.Fs } {
+    if d.home.is_empty() || d.base_id.is_none() || dir_identity(d.home) != d.base_id { return false }
+    let .Some(loc) = core.git.around(d.home) else { return false }
+    !d.home_branch.is_empty() && branch_at(loc.0.store) == d.home_branch
+}
+
+/// No inherited Git variables, network protocols, shell, hooks, pager or helper lookups.
+/// Never ask Git to read checkout *bytes* (status and diff-files can run clean filters).
+fn run_git(program: str, dir: str, args: Vec<str>, cap: u64 = 24_000_000) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_TERMINAL_PROMPT=0", "GIT_ATTR_NOSYSTEM=1"])
+    for a in ["--no-pager", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs", "--git-dir=.git", "--work-tree=.",
+              "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false",
+              "-c", "log.showSignature=false", "-c", "color.ui=false", "-c", "diff.autoRefreshIndex=false",
+              "-c", "core.untrackedCache=false", "-c", "core.precomposeUnicode=false"] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.timeout(mut cmd, GIT_TIMEOUT_NS)
+    let .Some(out) = (try std.sys.run_bytes(cmd, cap)).ok() else { return .None }
+    if out.timed_out || out.truncated || out.status != (std.sys.Exit.Code { code: 0 }) { return .None }
+    (try std.text.from_utf8(out.stdout)).ok()
+}
+
+/// Name changes on disk override committed changes for the same path. Do not mix the two sources.
+priv fn Listing.add_tree(mut list: Listing, git: str, tree: core.checkouts.Tree, base: core.checkouts.Tree, inside: str) needs { std.sys.Fs, std.sys.Process } {
+    let root = std.text.strip_suffix("${tree.root}/$inside", "/") ?? tree.root.clone()
+    let home = std.text.strip_suffix("${base.root}/$inside", "/") ?? base.root.clone()
+    if !review_linked(git, base.root, tree.root) { list.notes.push("${tree.branch} replaced"); return }
+    let .Some(place) = core.git.at(tree.root) else { list.notes.push("${tree.branch} unavailable"); return }
+    let file = DraftRef {
+        root: root.clone(), home: home.clone(), branch: tree.branch.clone(), home_branch: base.branch.clone()
+        identity: dir_identity(root), base_id: dir_identity(home), store: place.store.clone(), git_id: dir_identity(place.store)
+    }
+    if !file.valid() { list.notes.push("${tree.branch} unavailable"); return }
+    list.branches.push(tree.branch.clone())
+    let seen: Set<str> = Set.new()
+    for committed in [false, true] {
+        let changes: Vec<(str, core.git.Mark)> = []
+        if committed {
+            if tree.root == base.root || tree.revision == base.revision { continue }
+            let .Some(diff) = run_git(git, tree.root, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "--ignore-submodules=all", "--no-renames", "-z", "${base.revision}...${tree.revision}", "--"]) else {
+                list.notes.push("No local merge base for ${tree.branch}")
+                continue
+            }
+            changes = core.checkouts.committed(diff)
+        } else {
+            if review_status(git, tree.root, false) is .Some(status) { changes = status.files.clone() }
+            else { list.notes.push("Status unavailable for ${tree.branch}") }
+        }
+        for item in changes {
+            if !item.0.starts_with(inside) || !seen.insert(item.0.clone()) { continue }
+            let path = item.0[inside.len()..].clone()
+            list.rows.push(DraftChange { file: DraftRef { path, ..file.clone() }, kind: item.1, committed })
+        }
+    }
+}
+
+fn list_checkouts(program: Option<str>, dir: str, q: DraftQuery) -> Listing needs { std.sys.Fs, std.sys.Process } {
+    let list = Listing {}
+    let .Some(git) = program else { list.notes.push("Install Git to list changes"); return list }
+    // Probe only indexed folders. No recursive search or Git invocation for every project.
+    if core.git.around(dir).is_some() { list.choices.push(dir.clone()) }
+    for path in q.dirs {
+        let at = "$dir/$path"
+        if core.git.at(at).is_some() { list.choices.push(at) }
+    }
+    for path in list.choices {
+        if q.near == path || core.checkouts.within(path, q.near).is_some() {
+            if path.len() > list.repo.len() { list.repo = path.clone() }
+        }
+    }
+    if q.choose || list.choices.is_empty() { return list }
+    if list.repo.is_empty() {
+        if list.choices.len() != 1 { return list }
+        list.repo = list.choices[0].clone()
+    }
+    let .Some(found) = core.git.around(list.repo) else { list.notes.push("Repository unavailable"); return list }
+    let .Some(raw) = run_git(git, found.0.top, ["worktree", "list", "--porcelain", "-z"]) else {
+        list.notes.push("Git could not list worktrees")
+        return list
+    }
+    let trees = core.checkouts.trees(raw)
+    let base: Option<core.checkouts.Tree> = .None
+    for t in trees { if t.root == found.0.top { base = .Some(t.clone()) } }
+    let .Some(home) = base else { list.notes.push("Could not identify this checkout"); return list }
+    let start = std.perf.now_ns()
+    for t in trees {
+        if std.perf.now_ns() - start > GIT_TIMEOUT_NS { list.notes.push("Slow response. Showing partial results"); break }
+        list.add_tree(git, t, home, found.1)
+    }
+    list
+}

@@ -1,0 +1,997 @@
+namespace core.buffer
+
+// In these tests `|` is the caret (the selection's head) and `^` the other end, if there is one.
+
+priv fn doc(marked: str) -> Buffer {
+    let head = marked.find("|") ?? marked.len()
+    let anchor = marked.find("^") ?? head
+    let text = marked.replace("|", "").replace("^", "")
+    let b = Buffer.from_text(text)
+    let head_at = if anchor < head { head - 1 } else { head }
+    let anchor_at = if head < anchor { anchor - 1 } else { anchor }
+    b.sel = Sel { anchor: pos_at(b, anchor_at), head: pos_at(b, head_at) }
+    b
+}
+
+/// Only for text without CRLF.
+priv fn pos_at(b: Buffer, offset: u64) -> Pos {
+    let left = offset
+    let line: u64 = 0
+    while left > b.line(line).len() {
+        left -= b.line(line).len() + 1
+        line += 1
+    }
+    Pos { line, col: left }
+}
+
+priv fn shown(b: Buffer) -> str {
+    let out = ""
+    for i in 0..b.line_count() {
+        if i > 0 { out.push("\n") }
+        let s: view str = b.line(i)
+        for col in 0..=s.len() {
+            if b.sel.anchor != b.sel.head && b.sel.anchor == (Pos { line: i, col }) { out.push("^") }
+            if b.sel.head == (Pos { line: i, col }) { out.push("|") }
+            if col < s.len() && s.is_char_boundary(col) { out.push(s[col..col + std.text.decode_char(s, col).len]) }
+        }
+    }
+    out
+}
+
+@derive(Eq)
+priv struct Shadow { lines: Vec<str> }
+
+priv fn shadow_of(b: Buffer) -> Shadow {
+    let lines: Vec<str> = []
+    for i in 0..b.line_count() { lines.push(b.line(i).to_owned()) }
+    Shadow { lines: move lines }
+}
+
+/// Does to a copy of the lines what the app does with a change.
+priv fn follow(old: Shadow, b: Buffer, c: Option<Change>) -> Shadow {
+    let .Some(change) = c else { return old.clone() }
+    let lines: Vec<str> = []
+    for i in 0..change.first { lines.push(old.lines[i].clone()) }
+    for i in 0..change.new { lines.push(b.line(change.first + i).to_owned()) }
+    for i in change.first + change.old..old.lines.len() { lines.push(old.lines[i].clone()) }
+    Shadow { lines: move lines }
+}
+
+enum Edit { Insert(str), Newline, Delete(Move), Indent(bool), MoveLines(bool), Duplicate, DeleteLines, Wrap(str), Heading(u8), Task(u64), Bullet, Turn { to: Shape, cut: u64 }, Toggle(Shape), Callout(u64), Code(u64), Divider(u64), Table(u64) }
+
+priv fn apply(mut b: Buffer, e: Edit) -> Option<Change> {
+    match e {
+        .Insert(t) => b.insert(t)
+        .Newline => b.newline()
+        .Delete(m) => b.delete(m)
+        .Indent(out) => b.indent(out)
+        .MoveLines(down) => b.move_lines(down)
+        .Duplicate => b.duplicate_lines()
+        .DeleteLines => b.delete_lines()
+        .Wrap(m) => b.toggle_wrap(m)
+        .Heading(n) => b.set_heading(n)
+        .Task(line) => b.toggle_task(line)
+        .Bullet => b.toggle_bullet()
+        .Turn { to, cut } => b.turn_into(to, cut)
+        .Toggle(to) => b.toggle_shape(to)
+        .Callout(cut) => b.callout(cut)
+        .Code(cut) => b.code_block(cut)
+        .Divider(cut) => b.divider(cut)
+        .Table(cut) => b.table(cut)
+    }
+}
+
+/// Runs one edit and checks everything that holds for all of them: the change is exact, `rev` moves
+/// only with the text, undo and redo restore the text and the selection.
+priv fn check_edit(marked: str, e: Edit, want: str) needs { std.test.Asserts } {
+    let b = doc(marked)
+    let start = shown(b)
+    let text = b.text()
+    let old = shadow_of(b)
+    let c = apply(mut b, e)
+    let got = shown(b)
+    std.test.assert_eq(marked, got, want)
+    assert follow(old, b, c) == shadow_of(b)
+    assert (c is .Some(_)) == (b.text() != text)
+    assert (b.rev > 0) == (c is .Some(_))
+    if c is .Some(_) {
+        let edited = shadow_of(b)
+        let final_text = b.text()
+        let u = b.undo()
+        assert follow(edited, b, u) == shadow_of(b)
+        std.test.assert_eq("undo", shown(b), start)
+        assert b.text() == text
+        assert b.undo() is .None
+        let r = b.redo()
+        assert follow(old, b, r) == shadow_of(b)
+        std.test.assert_eq("redo", shown(b), want)
+        assert b.text() == final_text
+        assert b.rev == 3
+    }
+}
+
+priv fn check_move(marked: str, m: Move, extend: bool, want: str) needs { std.test.Asserts } {
+    let b = doc(marked)
+    b.move_to(m, extend)
+    std.test.assert_eq(marked, shown(b), want)
+    assert b.rev == 0
+}
+
+const FAMILY: str = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+
+// ---- Loading ----
+
+test "unedited text comes back byte for byte" {
+    let cases: Vec<str> = [
+        "", "\n", "\n\n", "\r\n", "a", "a\n", "a\r\n", "a\nb", "a\r\nb", "a\r\nb\r\n", "a\nb\r\nc\n", "a\r\nb\nc"
+        "a\rb", "a\r\r\nb", "\r", "a\r", "a\n\r\n\n", "\u{FEFF}# caf\u{E9}\r\n", "tab\there  \n  ", "\u{2028}x\u{85}y\n"
+    ]
+    for t in cases {
+        let b = Buffer.from_text(t)
+        std.test.assert_eq("text", b.text(), t)
+    }
+}
+
+test "random text with any line endings comes back, also after edit and undo" (seed: u64, mut t: std.Tape) {
+    let pieces: [str; 8] = ["a", "\r", "\n", "\r\n", " ", "\u{E9}", "- ", "\n\n"]
+    for _ in 0..40 {
+        let text = ""
+        for _ in 0..t.pick(14) { text.push(pieces[t.pick(8)]) }
+        let b = Buffer.from_text(text)
+        assert b.text() == text
+        b.select_all()
+        let _ = b.insert("x\ny")
+        let _ = b.undo()
+        assert b.text() == text
+    }
+}
+
+test "lines and selected text" {
+    let b = Buffer.from_text("one\r\ntwo\r\n")
+    assert b.line_count() == 3
+    assert b.line(0) == "one" && b.line(1) == "two" && b.line(2) == ""
+    assert b.selected_text() == ""
+    b.select_all()
+    assert b.selected_text() == "one\ntwo\n"
+    assert Buffer.from_text("").line_count() == 1
+    assert doc("a^bc\nd|e").selected_text() == "bc\nd"
+    assert doc("a|bc\nd^e").selected_text() == "bc\nd"
+}
+
+test "new lines use the document's ending and leave the others alone" {
+    let b = Buffer.from_text("a\r\nb\r\nc\n")
+    b.set_caret(Pos { line: 0, col: 1 }, false)
+    let _ = b.newline()
+    assert b.text() == "a\r\n\r\nb\r\nc\n"
+    let _ = b.insert("x\ny\r\nz")
+    assert b.text() == "a\r\nx\r\ny\r\nz\r\nb\r\nc\n"
+    let c = Buffer.from_text("a\r\nb")
+    c.set_caret(Pos { line: 9, col: 9 }, false)
+    let _ = c.insert("\n")
+    assert c.text() == "a\r\nb\r\n"
+    let _ = c.duplicate_lines()
+    assert c.text() == "a\r\nb\r\n\r\n"
+    let d = Buffer.from_text("a\r\nb\nc")
+    let _ = d.move_lines(true)
+    assert d.text() == "b\r\na\nc"
+}
+
+test "editing a line keeps that line's own ending" {
+    let edits: Vec<Edit> = [
+        .Insert("x"), .Delete(.Left), .Wrap("**"), .Heading(1), .Task(1), .Bullet, .Indent(false)
+    ]
+    for e in edits {
+        let b = Buffer.from_text("a\nbb\r\nc\nd")
+        b.set_caret(Pos { line: 1, col: 2 }, false)
+        assert apply(mut b, e) is .Some(_)
+        std.test.assert_eq("mixed", b.text(), "a\n${b.line(1)}\r\nc\nd")
+    }
+    let b = Buffer.from_text("a\nbb\r\nc\nd")
+    b.set_caret(Pos { line: 1, col: 1 }, false)
+    let _ = b.newline()
+    assert b.text() == "a\nb\nb\r\nc\nd"
+    let _ = b.delete(.Left)
+    let _ = b.insert("1\n2")
+    assert b.text() == "a\nb1\n2b\r\nc\nd"
+}
+
+// ---- Moving ----
+
+test "Left and Right go by grapheme and cross lines" {
+    check_move("a|b", .Left, false, "|ab")
+    check_move("|ab", .Left, false, "|ab")
+    check_move("ab|", .Right, false, "ab|")
+    check_move("ab\n|cd", .Left, false, "ab|\ncd")
+    check_move("ab|\ncd", .Right, false, "ab\n|cd")
+    check_move("|", .Left, false, "|")
+    check_move("|", .Right, false, "|")
+    check_move("|e\u{301}x", .Right, false, "e\u{301}|x")
+    check_move("e\u{301}|x", .Left, false, "|e\u{301}x")
+    check_move("|${FAMILY}x", .Right, false, "${FAMILY}|x")
+    check_move("${FAMILY}|x", .Left, false, "|${FAMILY}x")
+    check_move("\u{1F1E7}\u{1F1F7}\u{1F1F3}\u{1F1F1}|", .Left, false, "\u{1F1E7}\u{1F1F7}|\u{1F1F3}\u{1F1F1}")
+}
+
+test "a selection collapses to its edge, or grows" {
+    check_move("a^bc|d", .Left, false, "a|bcd")
+    check_move("a|bc^d", .Left, false, "a|bcd")
+    check_move("a^bc|d", .Right, false, "abc|d")
+    check_move("a|bc^d", .Right, false, "abc|d")
+    check_move("a^bc|d", .Right, true, "a^bcd|")
+    check_move("a^b|cd", .Left, true, "a|bcd")
+    check_move("aa\nb^b\nc|c\ndd", .Up, false, "a|a\nbb\ncc\ndd")
+    check_move("aa\nb^b\nc|c\ndd", .Down, false, "aa\nbb\ncc\nd|d")
+}
+
+test "word moves" {
+    check_move("|one two", .WordRight, false, "one| two")
+    check_move("one| two", .WordRight, false, "one two|")
+    check_move("one two|", .WordLeft, false, "one |two")
+    check_move("one |two", .WordLeft, false, "|one two")
+    check_move("|\u{E9}t\u{E9} no\u{308}el", .WordRight, false, "\u{E9}t\u{E9}| no\u{308}el")
+    check_move("cora\u{E7}\u{E3}o|", .WordLeft, false, "|cora\u{E7}\u{E3}o")
+    check_move("|don't go", .WordRight, false, "don't| go")
+    check_move("|'quoted' x", .WordRight, false, "'quoted|' x")
+    check_move("a (b.|", .WordLeft, false, "a (|b.")
+    check_move("one|\n\n  two", .WordRight, false, "one\n\n  two|")
+    check_move("one\n\n  |two", .WordLeft, false, "|one\n\n  two")
+    check_move("one|  \n", .WordRight, false, "one  \n|")
+    check_move("  |one", .WordLeft, false, "|  one")
+    check_move("o^ne two", .WordRight, true, "o^ne two|")
+}
+
+test "line and document moves" {
+    check_move("a\nbc|d\ne", .LineStart, false, "a\n|bcd\ne")
+    check_move("a\nbc|d\ne", .LineEnd, false, "a\nbcd|\ne")
+    check_move("a\nbc|d\ne", .DocStart, true, "|a\nbc^d\ne")
+    check_move("a\nbc|d\ne", .DocEnd, false, "a\nbcd\ne|")
+}
+
+test "Up and Down keep the preferred column" {
+    let b = doc("abcd|ef\nab\n\n\u{E9}\u{E9}\u{E9}\u{E9}\u{E9}\u{E9}")
+    b.move_to(.Down, false)
+    assert shown(b) == "abcdef\nab|\n\n\u{E9}\u{E9}\u{E9}\u{E9}\u{E9}\u{E9}"
+    b.move_to(.Down, false)
+    b.move_to(.Down, false)
+    assert b.sel.head == (Pos { line: 3, col: 8 })
+    b.move_to(.Up, true)
+    b.move_to(.Up, true)
+    b.move_to(.Up, true)
+    assert b.sel.head == (Pos { line: 0, col: 4 }) && b.sel.anchor == (Pos { line: 3, col: 8 })
+    b.set_caret(Pos { line: 1, col: 1 }, false)
+    b.move_to(.Up, false)
+    assert b.sel.head == (Pos { line: 0, col: 1 })
+    check_move("a|b\ncd", .Up, false, "|ab\ncd")
+    check_move("ab\nc|d", .Down, false, "ab\ncd|")
+}
+
+test "set_caret clamps to a character" {
+    let b = Buffer.from_text("ae\u{301}b\n${FAMILY}")
+    b.set_caret(Pos { line: 0, col: 2 }, false)
+    assert b.sel.head.col == 1
+    b.set_caret(Pos { line: 0, col: 3 }, false)
+    assert b.sel.head.col == 1
+    b.set_caret(Pos { line: 0, col: 4 }, true)
+    assert b.sel == (Sel { anchor: Pos { line: 0, col: 1 }, head: Pos { line: 0, col: 4 } })
+    b.set_caret(Pos { line: 1, col: 7 }, false)
+    assert b.sel.head == (Pos { line: 1, col: 0 })
+    b.set_caret(Pos { line: 7, col: 0 }, false)
+    assert b.sel.head == (Pos { line: 1, col: FAMILY.len() })
+}
+
+test "a selection set from outside is clamped before use" {
+    let b = Buffer.from_text("e\u{301}")
+    b.sel = Sel { anchor: Pos { line: 0, col: 1 }, head: Pos { line: 5, col: 5 } }
+    let _ = b.insert("x")
+    assert b.text() == "x"
+}
+
+test "select word, line and all" {
+    let b = Buffer.from_text("say \u{E9}t\u{E9}, ok  \n\nend")
+    b.select_word(Pos { line: 0, col: 6 })
+    assert b.selected_text() == "\u{E9}t\u{E9}"
+    b.select_word(Pos { line: 0, col: 9 })
+    assert b.selected_text() == "\u{E9}t\u{E9}"
+    b.select_word(Pos { line: 0, col: 14 })
+    assert b.selected_text() == "  "
+    b.select_word(Pos { line: 1, col: 0 })
+    assert b.selected_text() == ""
+    let c = Buffer.from_text("(( x")
+    c.select_word(Pos { line: 0, col: 1 })
+    assert c.selected_text() == "("
+    b.select_line(0)
+    assert b.sel == (Sel { anchor: Pos { line: 0, col: 0 }, head: Pos { line: 1, col: 0 } })
+    b.select_line(2)
+    assert b.selected_text() == "end"
+    b.select_line(99)
+    assert b.selected_text() == "end"
+    b.select_all()
+    assert b.selected_text() == b.text()
+}
+
+// ---- Typing and deleting ----
+
+test "insert" {
+    check_edit("|", .Insert("a"), "a|")
+    check_edit("a|c", .Insert("\u{E9}"), "a\u{E9}|c")
+    check_edit("a|b", .Insert(""), "a|b")
+    check_edit("a^b|c", .Insert(""), "a|c")
+    check_edit("a^b|c", .Insert("b"), "ab|c")
+    check_edit("a|b", .Insert("1\r\n2\r3\n4"), "a1\n2\n3\n4|b")
+    check_edit("x\na^b\ncd\ne|f\ny", .Insert("-"), "x\na-|f\ny")
+    check_edit("x\na|b\ncd\ne^f\ny", .Insert("1\n2"), "x\na1\n2|f\ny")
+    check_edit("|\u{301}", .Insert("e"), "e\u{301}|")
+}
+
+test "a change names only the lines that differ" {
+    let b = doc("a\nb|\nc")
+    assert b.insert("x") == .Some(Change { first: 1, old: 1, new: 1 })
+    assert b.newline() == .Some(Change { first: 2, old: 0, new: 1 })
+    assert b.delete(.Left) == .Some(Change { first: 2, old: 1, new: 0 })
+    assert b.delete_lines() == .Some(Change { first: 1, old: 1, new: 0 })
+    assert b.undo() == .Some(Change { first: 1, old: 0, new: 1 })
+}
+
+test "delete" {
+    check_edit("a|b", .Delete(.Left), "|b")
+    check_edit("|ab", .Delete(.Left), "|ab")
+    check_edit("ab|", .Delete(.Right), "ab|")
+    check_edit("a\n|b", .Delete(.Left), "a|b")
+    check_edit("a|\nb", .Delete(.Right), "a|b")
+    check_edit("x${FAMILY}|y", .Delete(.Left), "x|y")
+    check_edit("|e\u{301}y", .Delete(.Right), "|y")
+    check_edit("a^b\nc|d", .Delete(.WordLeft), "a|d")
+    check_edit("one two|", .Delete(.WordLeft), "one |")
+    check_edit("one\n|two", .Delete(.WordLeft), "one|two")
+    check_edit("one\n  |two", .Delete(.WordLeft), "one\n|two")
+    check_edit("|one two", .Delete(.WordRight), "| two")
+    check_edit("one|\ntwo", .Delete(.WordRight), "one|two")
+    check_edit("a\none t|wo", .Delete(.LineStart), "a\n|wo")
+    check_edit("a\n|b", .Delete(.LineStart), "a|b")
+    check_edit("one t|wo\nb", .Delete(.LineEnd), "one t|\nb")
+    check_edit("a|\nb", .Delete(.LineEnd), "a|b")
+    check_edit("ab\nc|d", .Delete(.Up), "a|d")
+    check_edit("a|b\ncd", .Delete(.Down), "a|d")
+    check_edit("ab\nc|d", .Delete(.DocStart), "|d")
+    check_edit("a|b\ncd", .Delete(.DocEnd), "a|")
+    check_edit("|", .Delete(.WordLeft), "|")
+}
+
+// ---- Newline ----
+
+test "newline splits and continues" {
+    check_edit("|", .Newline, "\n|")
+    check_edit("ab|cd", .Newline, "ab\n|cd")
+    check_edit("ab| cd", .Newline, "ab\n| cd")
+    check_edit("|- a", .Newline, "\n|- a")
+    check_edit("- a|", .Newline, "- a\n- |")
+    check_edit("* a|", .Newline, "* a\n* |")
+    check_edit("+ a|", .Newline, "+ a\n+ |")
+    check_edit("- a| b", .Newline, "- a\n- |b")
+    check_edit("9. a|", .Newline, "9. a\n10. |")
+    check_edit("1) a|", .Newline, "1) a\n2) |")
+    check_edit("- [x] a|", .Newline, "- [x] a\n- [ ] |")
+    check_edit("1. [ ] a|", .Newline, "1. [ ] a\n2. [ ] |")
+    check_edit("> a|", .Newline, "> a\n> |")
+    check_edit("> > - a|", .Newline, "> > - a\n> > - |")
+    check_edit("\t- a|", .Newline, "\t- a\n\t- |")
+    check_edit("    code|", .Newline, "    code\n    |")
+    check_edit("- a^b\nc|d", .Newline, "- a\n- |d")
+    check_edit("-a|", .Newline, "-a\n|")
+    check_edit("- - -|", .Newline, "- - -\n|")
+    check_edit("- [x](u)|", .Newline, "- [x](u)\n- |")
+    check_edit("2024. was|", .Newline, "2024. was\n2025. |")
+    check_edit("# a|", .Newline, "# a\n|")
+}
+
+test "newline on an empty item ends the list or goes up a level" {
+    check_edit("- a\n- |", .Newline, "- a\n|")
+    check_edit("- a\n- |\nb", .Newline, "- a\n|\nb")
+    check_edit("1. |", .Newline, "|")
+    check_edit("- [ ] |", .Newline, "|")
+    check_edit("> |", .Newline, "|")
+    check_edit("> > |", .Newline, "> |")
+    check_edit("> - |", .Newline, "> |")
+    check_edit("- a\n    - |", .Newline, "- a\n- |")
+    check_edit("- a\n  - b\n    - |", .Newline, "- a\n  - b\n  - |")
+    check_edit("1. a\n   - b\n   - |", .Newline, "1. a\n   - b\n2. |")
+    check_edit("- [x] a\n\t- |", .Newline, "- [x] a\n- [ ] |")
+    check_edit("text\n    - |", .Newline, "text\n- |")
+    check_edit("> - a\n>   - |", .Newline, "> - a\n> - |")
+}
+
+// ---- Line commands ----
+
+test "indent and outdent" {
+    check_edit("a|b", .Indent(false), "a    |b")
+    check_edit("\ta|b", .Indent(false), "\ta\t|b")
+    check_edit("- a|", .Indent(false), "    - a|")
+    check_edit("|- a", .Indent(false), "    |- a")
+    check_edit("\t- a|", .Indent(false), "\t\t- a|")
+    check_edit("> - a|", .Indent(false), ">     - a|")
+    check_edit("^a\n\n\tb|\nc", .Indent(false), "^    a\n\n\t\tb|\nc")
+    check_edit("^a\nb\n|c", .Indent(false), "^    a\n    b\n|c")
+    check_edit("a^b|", .Indent(false), "    a^b|")
+    check_edit("      a|", .Indent(true), "  a|")
+    check_edit("  |a", .Indent(true), "|a")
+    check_edit("|\t\ta", .Indent(true), "|\ta")
+    check_edit("  \ta|", .Indent(true), "a|")
+    check_edit("a|", .Indent(true), "a|")
+    check_edit("|", .Indent(true), "|")
+    check_edit("^  a\n    b\nc|", .Indent(true), "^a\nb\nc|")
+}
+
+test "move lines" {
+    check_edit("a|a\nb\nc", .MoveLines(true), "b\na|a\nc")
+    check_edit("a\nb\nc|c", .MoveLines(false), "a\nc|c\nb")
+    check_edit("a|\nb", .MoveLines(false), "a|\nb")
+    check_edit("a\nb|", .MoveLines(true), "a\nb|")
+    check_edit("a\nb|\n", .MoveLines(true), "a\nb|\n")
+    check_edit("x\n^a\nb\n|y", .MoveLines(true), "x\ny\n^a\nb|")
+    check_edit("x\na^a\nb|b\ny", .MoveLines(false), "a^a\nb|b\nx\ny")
+    check_edit("x|\nx\ny", .MoveLines(true), "x\nx|\ny")
+}
+
+test "duplicate lines" {
+    check_edit("|", .Duplicate, "\n|")
+    check_edit("a|b\nc", .Duplicate, "ab\na|b\nc")
+    check_edit("a^\nb|\nc", .Duplicate, "a\nb\na^\nb|\nc")
+    check_edit("^a\n|b", .Duplicate, "a\n^a\n|b")
+}
+
+test "delete lines" {
+    check_edit("a\nb|b\ncc", .DeleteLines, "a\nc|c")
+    check_edit("aaa\nbb|", .DeleteLines, "aa|a")
+    check_edit("a|", .DeleteLines, "|")
+    check_edit("|", .DeleteLines, "|")
+    check_edit("a\nb^\nc|\nd", .DeleteLines, "a\nd|")
+    check_edit("a|b\n${FAMILY}", .DeleteLines, "|${FAMILY}")
+    check_edit("^a\nb|", .DeleteLines, "|")
+}
+
+test "headings" {
+    check_edit("a|b", .Heading(2), "## a|b")
+    check_edit("|", .Heading(1), "# |")
+    check_edit("|ab", .Heading(1), "# |ab")
+    check_edit("## a|b", .Heading(2), "a|b")
+    check_edit("## a|b", .Heading(3), "### a|b")
+    check_edit("## a|b", .Heading(0), "a|b")
+    check_edit("a|b", .Heading(0), "a|b")
+    check_edit("#tag|", .Heading(1), "# #tag|")
+    check_edit("- [ ] a|", .Heading(1), "# a|")
+    check_edit("> a|", .Heading(1), "> # a|")
+    check_edit("a|", .Heading(9), "###### a|")
+    check_edit("^a\n\n# b|", .Heading(1), "^# a\n\n# b|")
+    check_edit("^# a\n\n# b|", .Heading(1), "^a\n\nb|")
+}
+
+test "tasks" {
+    check_edit("- [ ] a|", .Task(0), "- [x] a|")
+    check_edit("- [x] a|", .Task(0), "- [ ] a|")
+    check_edit("- [X] a|", .Task(0), "- [ ] a|")
+    check_edit("- [ç]| a", .Task(0), "- [ ]| a")
+    check_edit("- [y] a|", .Newline, "- [y] a\n- [ ] |")
+    check_edit("- a|", .Task(0), "- [ ] a|")
+    check_edit("1. a|", .Task(0), "1. [ ] a|")
+    check_edit("a|", .Task(0), "- [ ] a|")
+    check_edit("|", .Task(0), "- [ ] |")
+    check_edit("x|\n  - [ ] a", .Task(1), "x|\n  - [x] a")
+    check_edit("> - [ ]| a", .Task(0), "> - [x]| a")
+    check_edit("a|", .Task(4), "a|")
+}
+
+test "bullets" {
+    check_edit("a|", .Bullet, "- a|")
+    check_edit("|", .Bullet, "- |")
+    check_edit("- a|", .Bullet, "a|")
+    check_edit("- [x] a|", .Bullet, "a|")
+    check_edit("1. a|", .Bullet, "- a|")
+    check_edit("## a|", .Bullet, "- a|")
+    check_edit("^a\n\n- b\n1. c|", .Bullet, "^- a\n\n- b\n- c|")
+    check_edit("^- a\n\n  * b|", .Bullet, "^a\n\n  b|")
+}
+
+// ---- Wrapping ----
+
+test "wrap and unwrap" {
+    check_edit("a ^bc| d", .Wrap("**"), "a **^bc|** d")
+    check_edit("a **^bc|** d", .Wrap("**"), "a ^bc| d")
+    check_edit("a ^**bc**| d", .Wrap("**"), "a ^bc| d")
+    check_edit("a |bc^ d", .Wrap("`"), "a `|bc^` d")
+    check_edit("a^ bc |d", .Wrap("~~"), "a ~~^bc|~~ d")
+    check_edit("a b|c d", .Wrap("=="), "a ==b|c== d")
+    check_edit("a bc| d", .Wrap("**"), "a **bc|** d")
+    check_edit("a **bc|** d", .Wrap("**"), "a bc| d")
+    check_edit("**two w|ords**", .Wrap("**"), "two w|ords")
+    check_edit("a | b", .Wrap("**"), "a **|** b")
+    check_edit("a **|** b", .Wrap("**"), "a | b")
+    check_edit("|", .Wrap("*"), "*|*")
+    check_edit("a^  |b", .Wrap("*"), "a^  |b")
+    check_edit("\u{E9}t|\u{E9}", .Wrap("*"), "*\u{E9}t|\u{E9}*")
+}
+
+test "italic and bold do not get mixed up" {
+    check_edit("**^bold|**", .Wrap("*"), "***^bold|***")
+    check_edit("***^bold|***", .Wrap("*"), "**^bold|**")
+    check_edit("***^bold|***", .Wrap("**"), "*^bold|*")
+    check_edit("**b|old**", .Wrap("*"), "***b|old***")
+    check_edit("*it|alic*", .Wrap("**"), "***it|alic***")
+    check_edit("* it|em", .Wrap("*"), "* *it|em*")
+    check_edit("**a *b|* c**", .Wrap("*"), "**a b| c**")
+}
+
+test "wrapping joins spans that it meets" {
+    check_edit("^**a** b|", .Wrap("**"), "**^a b|**")
+    check_edit("**a ^b** c|", .Wrap("**"), "**a ^b c|**")
+    check_edit("^*a* and *b*|", .Wrap("*"), "*^a and b|*")
+    check_edit("^a `**` b|", .Wrap("**"), "**^a `**` b|**")
+}
+
+test "wrapping many lines goes line by line, after list marks" {
+    check_edit("^- one\n\n# two|", .Wrap("**"), "- **^one**\n\n# **two|**")
+    check_edit("- **^one**\n\n# **two|**", .Wrap("**"), "- ^one\n\n# two|")
+    check_edit("^**a**\nb|", .Wrap("**"), "^**a**\n**b|**")
+}
+
+// ---- Undo ----
+
+priv fn type_all(mut b: Buffer, text: str) {
+    for i in 0..text.len() { let _ = b.insert(text[i..i + 1]) }
+}
+
+test "typing is undone word by word" {
+    let b = Buffer.from_text("")
+    type_all(mut b, "one two")
+    let _ = b.undo()
+    assert shown(b) == "one |"
+    let _ = b.undo()
+    assert shown(b) == "|"
+    assert b.undo() is .None
+    let _ = b.redo()
+    let _ = b.redo()
+    assert shown(b) == "one two|" && b.redo() is .None
+}
+
+test "moves, newlines, deletes and pastes break the group" {
+    let b = Buffer.from_text("")
+    type_all(mut b, "ab")
+    b.move_to(.Left, false)
+    b.move_to(.Right, false)
+    type_all(mut b, "cd")
+    let _ = b.undo()
+    assert shown(b) == "ab|"
+    let _ = b.newline()
+    type_all(mut b, "x")
+    let _ = b.insert("paste")
+    type_all(mut b, "y")
+    let _ = b.delete(.Left)
+    let _ = b.delete(.Left)
+    type_all(mut b, "z")
+    let steps: Vec<str> = ["ab\nxpast|", "ab\nxpastey|", "ab\nxpaste|", "ab\nx|", "ab\n|", "ab|", "|"]
+    for want in steps {
+        let _ = b.undo()
+        std.test.assert_eq("step", shown(b), want)
+    }
+}
+
+test "a caret set from outside breaks the group" {
+    let b = Buffer.from_text("")
+    type_all(mut b, "ab")
+    b.sel = Sel { anchor: Pos { line: 0, col: 0 }, head: Pos { line: 0, col: 0 } }
+    type_all(mut b, "c")
+    let _ = b.undo()
+    assert shown(b) == "|ab"
+}
+
+test "typing over a selection is one step with what follows" {
+    let b = doc("a ^word| b")
+    type_all(mut b, "new")
+    assert shown(b) == "a new| b"
+    let _ = b.undo()
+    assert shown(b) == "a ^word| b"
+}
+
+test "an edit after undo drops redo" {
+    let b = Buffer.from_text("")
+    type_all(mut b, "a")
+    let _ = b.undo()
+    type_all(mut b, "b")
+    assert b.redo() is .None && b.text() == "b"
+}
+
+test "history is bounded and keeps the newest steps" {
+    let b = Buffer.from_text("")
+    let big = "x".repeat(1000)
+    for _ in 0..100 { let _ = b.insert(big) }
+    assert b.held == held_by(b)
+    trim_history(mut b, 500_000)
+    assert b.held <= 500_000 && b.held == held_by(b) && !b.undos.is_empty()
+    let len = b.text().len()
+    let _ = b.undo()
+    assert b.text().len() == len - 1000
+    trim_history(mut b, 0)
+    assert b.undos.len() == 1 && b.held == held_by(b)
+}
+
+priv fn held_by(b: Buffer) -> u64 {
+    let n: u64 = 0
+    for e in b.undos { n += weight(e) }
+    for e in b.redos { n += weight(e) }
+    n
+}
+
+// ---- Anything goes ----
+
+priv fn on_boundary(b: Buffer, p: Pos) -> bool {
+    if p.line >= b.line_count() || p.col > b.line(p.line).len() { return false }
+    let s: view str = b.line(p.line)
+    let at: u64 = 0
+    while at < p.col { at = std.text.next_grapheme(s, at) }
+    at == p.col
+}
+
+const BITS: [str; 24] = [
+    "a", "b", " ", "\n", "\r\n", "\r", "- ", "* ", "1. ", "> ", "# ", "[ ] ", "**", "*", "`", "\t", "    ", "\u{E9}", "\u{301}"
+    "\u{1F468}\u{200D}\u{1F469}", "\u{1F1E7}", "\u{200D}", "word", "=="
+]
+const MOVES: [Move; 10] = [.Left, .Right, .WordLeft, .WordRight, .LineStart, .LineEnd, .Up, .Down, .DocStart, .DocEnd]
+const MARKS: [str; 5] = ["**", "*", "`", "~~", "=="]
+
+priv fn random_text(mut t: std.Tape, max: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(max + 1) { out.push(BITS[t.pick(24)]) }
+    out
+}
+
+priv fn random_edit(mut t: std.Tape, lines: u64) -> Edit {
+    match t.pick(18) {
+        16 => {
+            let shapes: [Shape; 7] = [.Text, .Heading(1), .Heading(4), .Bullet, .Ordered, .Task, .Quote]
+            let to = shapes[t.pick(7)]
+            if t.bool() { .Toggle(to) } else { .Turn { to, cut: t.pick(4) } }
+        }
+        17 => match t.pick(4) { 3 => .Callout(t.pick(4)), 0 => .Code(t.pick(4)), 1 => .Divider(t.pick(4)), _ => .Table(t.pick(4)) }
+        0 | 1 | 2 | 3 => .Insert(BITS[t.pick(24)].clone())
+        4 => .Insert(random_text(mut t, 8))
+        5 | 6 => .Newline
+        7 | 8 => .Delete(MOVES[t.pick(10)])
+        9 => .Indent(t.bool())
+        10 => .MoveLines(t.bool())
+        11 => if t.bool() { .Duplicate } else { .DeleteLines }
+        12 => .Wrap(MARKS[t.pick(5)].clone())
+        13 => .Bullet
+        14 => .Heading(t.pick(8).to_u8())
+        _ => .Task(t.pick(lines + 1))
+    }
+}
+
+priv fn random_move(mut b: Buffer, mut t: std.Tape) {
+    let p = Pos { line: t.pick(b.line_count() + 1), col: t.pick(12) }
+    match t.pick(8) {
+        0 => b.set_caret(p, t.bool())
+        1 => b.select_word(p)
+        2 => b.select_line(p.line)
+        3 => if t.pick(4) == 0 { b.select_all() }
+        _ => b.move_to(MOVES[t.pick(10)], t.bool())
+    }
+}
+
+test "random edits keep every promise" (seed: u64, mut t: std.Tape) {
+    for _ in 0..12 {
+        let original = random_text(mut t, 30)
+        let b = Buffer.from_text(original)
+        let lines = shadow_of(b)
+        for _ in 0..40 {
+            if t.bool() { random_move(mut b, mut t) }
+            assert on_boundary(b, b.sel.anchor) && on_boundary(b, b.sel.head)
+            let rev = b.rev
+            let text = b.text()
+            let c = match t.pick(12) {
+                0 => b.undo()
+                1 => b.redo()
+                _ => {
+                    let e = random_edit(mut t, b.line_count())
+                    apply(mut b, e)
+                }
+            }
+            lines = follow(lines, b, c)
+            assert lines == shadow_of(b)
+            assert on_boundary(b, b.sel.anchor) && on_boundary(b, b.sel.head)
+            assert (b.rev > rev) == (c is .Some(_))
+            assert c is .Some(_) || b.text() == text
+            assert b.held == held_by(b)
+        }
+        // Nothing may be left to redo, or the end state would not be the last one.
+        while b.redo() is .Some(_) {}
+        let end = b.text()
+        let sel = b.sel
+        lines = shadow_of(b)
+        while true {
+            let c = b.undo()
+            if c is .None { break }
+            lines = follow(lines, b, c)
+            assert lines == shadow_of(b)
+            assert on_boundary(b, b.sel.anchor) && on_boundary(b, b.sel.head)
+        }
+        assert b.text() == original
+        while b.redo() is .Some(_) {}
+        assert b.text() == end
+        assert b.undos.is_empty() || b.sel == b.undos[b.undos.len() - 1].after
+        assert on_boundary(b, sel.head)
+    }
+}
+
+// ---- Speed: a document of 100,000 lines ----
+
+priv fn big_doc() -> Buffer {
+    let text = ""
+    for i in 0..100_000 { text.push("- [ ] line $i of a long document with some **bold** text\n") }
+    Buffer.from_text(text)
+}
+
+/// One typed character; every 40th goes to another line, which starts a new undo step.
+pub fn bench_type_char(mut m: std.perf.Bencher) -> u64 {
+    let b = big_doc()
+    let i: u64 = 0
+    while m.step() {
+        if i % 40 == 0 { b.set_caret(Pos { line: i * 7919 % 100_000, col: 20 }, false) }
+        let _ = b.insert("a")
+        i += 1
+    }
+    b.rev
+}
+
+/// Enter in the middle of the document and the backspace that joins the lines again.
+pub fn bench_newline_and_join(mut m: std.perf.Bencher) -> u64 {
+    let b = big_doc()
+    b.set_caret(Pos { line: 50_000, col: 20 }, false)
+    while m.step() {
+        let _ = b.newline()
+        b.set_caret(Pos { line: 50_001, col: 0 }, false)
+        let _ = b.delete(.Left)
+        b.set_caret(Pos { line: 50_000, col: 20 }, false)
+        let _ = b.undo()
+        let _ = b.undo()
+    }
+    b.rev
+}
+
+/// Pasting three lines in the middle, and undo.
+pub fn bench_paste_and_undo(mut m: std.perf.Bencher) -> u64 {
+    let b = big_doc()
+    b.set_caret(Pos { line: 50_000, col: 20 }, false)
+    while m.step() {
+        let _ = b.insert("one\ntwo\nthree")
+        let _ = b.undo()
+    }
+    b.rev
+}
+
+/// Loading and saving the whole document.
+pub fn bench_load_and_save(mut m: std.perf.Bencher) -> u64 {
+    let text = big_doc().text()
+    let n: u64 = 0
+    while m.step() { n = n.wrapping_add(Buffer.from_text(text).text().len()) }
+    n
+}
+
+test "a line turns into each shape and back, without what was typed to ask for it" {
+    check_edit("- ação /quo|", .Turn { to: .Quote, cut: 4 }, "> - ação |")
+    check_edit("- /quote|", .Turn { to: .Quote, cut: 6 }, "> |")
+    check_edit("/h2|", .Turn { to: .Heading(2), cut: 3 }, "## |")
+    check_edit("# Olá /h2| mundo", .Turn { to: .Heading(2), cut: 3 }, "## Olá | mundo")
+    check_edit("## a|", .Turn { to: .Heading(2), cut: 0 }, "## a|")
+    check_edit("## a /h2|", .Turn { to: .Heading(2), cut: 3 }, "## a |")
+    check_edit("- [x] a|", .Turn { to: .Bullet, cut: 0 }, "- a|")
+    check_edit("* a|", .Turn { to: .Task, cut: 0 }, "* [ ] a|")
+    check_edit("3. a|", .Turn { to: .Task, cut: 0 }, "- [ ] a|")
+    check_edit("> ## a|", .Turn { to: .Ordered, cut: 0 }, "> 1. a|")
+    check_edit("> - [ ] a /text|", .Turn { to: .Text, cut: 5 }, "a |")
+    check_edit("  plain|", .Turn { to: .Text, cut: 0 }, "  plain|")
+    check_edit("|", .Turn { to: .Bullet, cut: 0 }, "- |")
+    check_edit("> - a|", .Toggle(.Bullet), "> a|")
+    check_edit("> > a|", .Toggle(.Quote), "> a|")
+    check_edit(">a|", .Toggle(.Quote), "a|")
+}
+
+test "numbered lists count on, and nested items count for themselves" {
+    check_edit("1. a\n/1|", .Turn { to: .Ordered, cut: 2 }, "1. a\n2. |")
+    check_edit("^a\n    b\n    - c\n\nd|", .Toggle(.Ordered), "^1. a\n    1. b\n    2. c\n\n2. d|")
+    check_edit("^1. a\n2. b|", .Toggle(.Ordered), "^a\nb|")
+    check_edit("^4. a\nb\n9) c|", .Toggle(.Ordered), "^4. a\n5. b\n6) c|")
+}
+
+test "a quote takes in blank lines, and leaves them as they were" {
+    check_edit("^a\n\n- b|\nc", .Toggle(.Quote), "^> a\n>\n> - b|\nc")
+    check_edit("^> a\n>\n> - b|\nc", .Toggle(.Quote), "^a\n\n- b|\nc")
+}
+
+test "shapes are told apart, and blank lines do not count" {
+    let b = doc("^- [ ] a\n\n- [x] b|\n- c")
+    assert b.has_shape(.Task) && !b.has_shape(.Bullet) && !b.has_shape(.Text) && !b.has_shape(.Quote)
+    b.select_all()
+    assert !b.has_shape(.Task) && !b.has_shape(.Bullet)
+    assert doc("> ## a|").has_shape(.Quote) && doc("> ## a|").has_shape(.Heading(2)) && doc("a|").has_shape(.Text)
+    assert !doc("^\n\n|").has_shape(.Text)
+}
+
+test "a code block goes around lines, or in place of an empty one" {
+    check_edit("a\n/code|\nb", .Code(5), "a\n```\n|\n```\nb")
+    check_edit("- /code|", .Code(5), "```\n|\n```")
+    check_edit("let x = 1 /code|", .Code(5), "```\nlet x = 1 |\n```")
+    check_edit("^a\n```\nb|\nc", .Code(0), "````\n^a\n```\nb|\n````\nc")
+    check_edit("^a\n|b", .Code(0), "```\n^a|\n```\nb")
+    check_edit("> a|", .Code(0), "> ```\n> a|\n> ```")
+}
+
+test "dividers and tables go below the text, apart from it" {
+    check_edit("a\n/div|\nb", .Divider(4), "a\n\n---\n|\nb")
+    check_edit("a /div|\n\nb", .Divider(4), "a\n\n---\n|\nb")
+    // `---` on the first line would start the properties.
+    check_edit("/div|", .Divider(4), "***\n|")
+    check_edit("a\n\n/t|", .Table(2), "a\n\n| ^Column 1| | Column 2 |\n| --- | --- |\n|  |  |\n")
+    check_edit("^one\ntwo|\nb", .Divider(0), "one\ntwo\n\n---\n|\nb")
+}
+
+test "a callout starts a box of its own" {
+    check_edit("/callout|", .Callout(8), "> [!note] |")
+    check_edit("a\n- ção /ca| b\nc", .Callout(3), "a\n> [!note] ção | b\nc")
+    check_edit("## a|", .Callout(0), "> [!note] a|")
+    check_edit("> a\n/ca|", .Callout(3), "> a\n\n> [!note] |")
+    check_edit("> a\n> /ca|", .Callout(3), "> a\n> > [!note] |")
+    check_edit("> > a\n> /ca|", .Callout(3), "> > a\n>\n> > [!note] |")
+    check_edit("> /ca|", .Callout(3), "> [!note] |")
+    check_edit("> [!tip] a /ca|", .Callout(3), "> [!tip] a |")
+}
+
+test "a callout leaves no mark behind, and keeps it while it is one" {
+    check_edit("^> [!tip]- Olá\n> b|", .Toggle(.Quote), "^Olá\nb|")
+    check_edit("^> [!tip]- Olá\n> - b|", .Turn { to: .Text, cut: 0 }, "^Olá\nb|")
+    check_edit("> [!tip]|", .Toggle(.Quote), "|")
+    check_edit("> [!tip] a /text|", .Turn { to: .Text, cut: 5 }, "a |")
+    check_edit("^> > [!tip] a\n> > b|", .Toggle(.Quote), "^> [!tip] a\n> b|")
+    // Only text on the second line of a quote.
+    check_edit("> a\n> [!tip] b|", .Toggle(.Quote), "> a\n[!tip] b|")
+    check_edit("^> [!tip] a\n> b|", .Toggle(.Bullet), "^> [!tip] a\n> - b|")
+    check_edit("^> [!tip] a\n> - b|", .Toggle(.Bullet), "^> [!tip] a\n> b|")
+    check_edit("> [!tip] a /h1|", .Turn { to: .Heading(1), cut: 3 }, "> [!tip] a |")
+    check_edit("^> [!tip] a\n> b|", .Bullet, "^> [!tip] a\n> - b|")
+    check_edit("^> [!tip] a\n> b|", .Heading(2), "^> [!tip] a\n> ## b|")
+    check_edit("> [!tip] a|", .Task(0), "> [!tip] a|")
+    check_edit("^> [!tip] a|", .Wrap("**"), "> [!tip] **^a|**")
+}
+
+test "blocks keep the line breaks of the file" {
+    let b = Buffer.from_text("um\r\n/x\r\ndois\r\n")
+    for k in 0..4u64 {
+        b.set_caret(Pos { line: 1, col: 2 }, false)
+        let c = match k { 0 => b.table(2), 1 => b.divider(2), 2 => b.code_block(2), _ => b.turn_into(.Quote, 2) }
+        assert c is .Some(_)
+        let t = b.text()
+        assert t.starts_with("um\r\n") && t.ends_with("\r\ndois\r\n") && !t.replace("\r\n", "").contains("\n")
+        let _ = b.undo()
+        assert b.text() == "um\r\n/x\r\ndois\r\n"
+    }
+}
+
+test "wrapped text and the word at a place are told" {
+    assert doc("a **^b|** c").is_wrapped("**") && doc("a ^**b**| c").is_wrapped("**") && !doc("a ^**b** c|").is_wrapped("**")
+    assert doc("- ^*a*\n\n- *b*|").is_wrapped("*") && !doc("- ^*a*\n- b|").is_wrapped("*") && !doc("*a|*").is_wrapped("*")
+    assert !doc("^#| a").is_wrapped("**") && !doc("^\n\n|").is_wrapped("`") && !doc("^- |*a*").is_wrapped("*")
+    let b = doc("a ção.|")
+    assert b.word_at(Pos { line: 0, col: 4 }) == (2, 7) && b.word_at(Pos { line: 0, col: 8 }) == (8, 8) && b.word_at(Pos { line: 9, col: 9 }) == (8, 8)
+}
+
+test "splice changes only its bytes and keeps the caret on its text" {
+    let b = Buffer.from_text("a\r\nbcd\ne")
+    b.set_caret(Pos { line: 2, col: 1 }, false)
+    let c = b.splice(Pos { line: 1, col: 1 }, Pos { line: 1, col: 2 }, "x\ny\r\nz")
+    assert b.text() == "a\r\nbx\ny\r\nzd\ne" && c == .Some(Change { first: 1, old: 1, new: 3 })
+    assert b.sel.head == (Pos { line: 4, col: 1 })
+    let _ = b.undo()
+    assert b.text() == "a\r\nbcd\ne" && b.sel.head == (Pos { line: 2, col: 1 })
+    b.set_caret(Pos { line: 1, col: 3 }, false)
+    let _ = b.splice(Pos { line: 0, col: 1 }, Pos { line: 1, col: 2 }, "")
+    assert b.text() == "ad\ne" && b.sel.head == (Pos { line: 0, col: 2 })
+    b.set_caret(Pos { line: 0, col: 1 }, false)
+    assert b.splice(Pos { line: 0, col: 0 }, Pos { line: 0, col: 2 }, "ad") is .None
+    assert b.splice(Pos { line: 1, col: 0 }, Pos { line: 0, col: 0 }, "x") is .None && b.text() == "ad\ne"
+}
+
+test "line breaks can be asked for" {
+    let b = Buffer.from_text("a\r\nb\r\nc\nd")
+    assert b.eol() == "\r\n" && b.eol_after(0) == "\r\n" && b.eol_after(2) == "\n" && Buffer.from_text("").eol() == "\n"
+}
+
+test "a locked buffer refuses every edit and still moves" {
+    let b = Buffer.from_text("- [ ] one\r\ntwo\n")
+    let _ = b.insert("x")
+    let _ = b.undo()
+    let rev = b.rev
+    b.locked = true
+    for k in 0..23u64 {
+        b.refused = false
+        b.set_caret(Pos { line: 0, col: 7 }, false)
+        let c = match k {
+            0 => b.insert("x"), 1 => b.newline(), 2 => b.delete(.Left), 3 => b.indent(false), 4 => b.move_lines(true)
+            5 => b.duplicate_lines(), 6 => b.delete_lines(), 7 => b.toggle_wrap("**"), 8 => b.paste("x"), 9 => b.set_heading(1)
+            10 => b.toggle_task(0), 11 => b.toggle_bullet(), 12 => b.undo(), 13 => b.redo(), 14 => b.delete(.WordRight)
+            15 => b.splice(Pos { line: 0, col: 0 }, Pos { line: 1, col: 1 }, "x"), 16 => b.turn_into(.Quote, 0)
+            17 => b.toggle_shape(.Ordered), 18 => b.code_block(0), 19 => b.divider(0), 20 => b.table(0), 21 => b.callout(0), _ => b.insert("a\nb")
+        }
+        assert c is .None && b.refused && b.rev == rev && b.text() == "- [ ] one\r\ntwo\n"
+    }
+    b.refused = false
+    b.move_to(.DocEnd, true)
+    assert b.selected_text() == "ne\ntwo\n" && !b.refused
+    b.locked = false
+    assert b.redo() is .Some(_) && b.text() == "x- [ ] one\r\ntwo\n"
+}
+
+// ---- pasting ----
+
+test "a paste is a step of its own, even one letter" {
+    let b = Buffer.from_text("x\r\ny\r\n")
+    let _ = b.insert("a")
+    let _ = b.paste("é")
+    let _ = b.insert("b")
+    assert b.text() == "aébx\r\ny\r\n"
+    let _ = b.undo()
+    assert b.text() == "aéx\r\ny\r\n"
+    let _ = b.undo()
+    assert b.text() == "ax\r\ny\r\n"
+    let _ = b.paste("1\n2")
+    assert b.text() == "a1\r\n2x\r\ny\r\n"
+    assert b.paste("") is .None
+}
+
+test "a link over the selection is one step and keeps the line break" {
+    let b = Buffer.from_text("- ação\r\nnext\r\n")
+    b.select_line(0)
+    assert b.link_selection(2, "https://e.com") is .Some(_)
+    assert b.text() == "- [ação](https://e.com)\r\nnext\r\n"
+    let _ = b.undo()
+    assert b.text() == "- ação\r\nnext\r\n"
+    b.select_all()
+    assert b.link_selection(2, "https://e.com") is .None && b.text() == "- ação\r\nnext\r\n"
+    b.set_caret(Pos { line: 1, col: 0 }, false)
+    assert b.link_selection(0, "https://e.com") is .None
+    b.set_caret(Pos { line: 1, col: 4 }, true)
+    b.locked = true
+    assert b.link_selection(0, "https://e.com") is .None && b.refused
+}
+
+test "whole lines are replaced as one step and keep their line breaks" {
+    let b = Buffer.from_text("a\r\nb\nc\r\nd")
+    let at = Sel { anchor: Pos { line: 1, col: 0 }, head: Pos { line: 1, col: 1 } }
+    assert b.set_lines(1, 2, ["c", "b"], at) == .Some(Change { first: 1, old: 2, new: 2 })
+    assert b.text() == "a\r\nc\nb\r\nd" && b.sel == at
+    let _ = b.undo()
+    assert b.set_lines(1, 2, ["c"], at) is .Some(_) && b.text() == "a\r\nc\r\nd"
+    let _ = b.undo()
+    assert b.set_lines(1, 2, ["b", "x", "c"], at) is .Some(_) && b.text() == "a\r\nb\nx\r\nc\r\nd"
+    let _ = b.undo()
+    assert b.set_lines(3, 1, ["d", "e"], at) is .Some(_) && b.text().ends_with("d\r\ne") || b.text().ends_with("d\ne")
+    let _ = b.undo()
+    assert b.set_lines(1, 2, ["b", "c"], at) is .None
+    assert b.set_lines(0, 4, [], at) is .Some(_) && b.text() == "" && b.line_count() == 1
+    b.locked = true
+    assert b.set_lines(0, 1, ["x"], at) is .None && b.refused && b.text() == ""
+}
+
+test "a new table goes below the text, apart from it, with the caret in its last cell" {
+    let b = doc("text|")
+    let _ = b.put_table(["| a | b |", "| --- | --- |", "| c | dé |"], 0)
+    assert shown(b) == "text\n\n| a | b |\n| --- | --- |\n| c | dé| |\n"
+}
+
+test "a status is put in its box, and nowhere else" {
+    let b = Buffer.from_text("- [ ] a\r\n- [é] b\n- c\n")
+    let _ = b.set_status(0, '/')
+    let _ = b.set_status(1, 'x')
+    assert b.set_status(2, 'x') is .None && b.set_status(9, 'x') is .None
+    let _ = b.set_status(0, '→')
+    assert b.text() == "- [→] a\r\n- [x] b\n- c\n"
+    let _ = b.undo()
+    assert b.text() == "- [/] a\r\n- [x] b\n- c\n"
+}

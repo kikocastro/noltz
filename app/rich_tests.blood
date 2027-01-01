@@ -1,0 +1,409 @@
+/// Editing with Markdown out of sight.
+namespace app
+
+/// The note with `|` at the caret, and `^` at the other end of a selection.
+fn Rig.shown_text(r: Rig) -> str {
+    let b = r.a.s.docs[r.a.s.cur].buf
+    let out = ""
+    for n in 0..b.line_count() {
+        if n > 0 { out.push("\n") }
+        let line = b.line(n)
+        for c in 0..line.len() + 1 {
+            if !line.is_char_boundary(c) { continue }
+            if b.sel.anchor != b.sel.head && b.sel.anchor == (core.buffer.Pos { line: n, col: c }) { out.push("^") }
+            if b.sel.head == (core.buffer.Pos { line: n, col: c }) { out.push("|") }
+            if c < line.len() { out.push(line[c..c + std.text.decode_char(line, c).len]) }
+        }
+    }
+    out
+}
+
+fn one_by_one(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() { let n = std.text.decode_char(text, i).len; out.push(text[i..i + n].clone()); i += n }
+    out
+}
+
+/// Opens a note, without what was typed in the one before.
+fn Rig.fresh(mut r: Rig, text: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    r.cmd('s')
+    r.open_text(text)?
+    assert r.text() == text
+}
+
+/// Opens a note with the caret at `|`.
+fn Rig.start(mut r: Rig, marked: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    let at = marked.find("|") ?? marked.len()
+    let text = "${marked[..at]}${marked[at + 1..]}"
+    r.fresh(text)?
+    let line: u64 = marked[..at].clone().split("\n").len() - 1
+    let from = marked[..at].rfind("\n") catch { std.NotFound {} => std.u64.MAX }
+    r.caret(line, if from == std.u64.MAX { at } else { at - from - 1 })
+}
+
+fn Rig.keys(mut r: Rig, key: ui.KeyIn, n: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } { for _ in 0..n { r.key(key, NONE) } }
+fn Rig.write(mut r: Rig, text: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } { for c in one_by_one(text) { r.type(c) } }
+
+test "the line with the caret looks like the others, and Show Markdown brings its marks back" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "# a **b**\n- [/] c\n> [!tip] d\n\n| *x* |\n|---|\n"
+        r.open_text(text)?
+        for n in 0..3u64 { r.caret(n, 0); assert !r.line(n).source }
+        r.caret(0, 0)
+        assert r.shown(0) == "a b"
+        r.caret(4, 2)
+        assert r.shown(4) == "x"
+        r.caret(0, 0)
+        r.key(.Char { ch: 'm' }, ui.Mods { cmd: true, ctrl: true })
+        assert r.a.s.markdown && r.a.s.session().markdown && r.line(0).source && r.shown(0) == "# a **b**"
+        r.key(.Char { ch: 'm' }, ui.Mods { cmd: true, ctrl: true })
+        assert !r.a.s.markdown && !r.line(0).source && r.text() == text && !r.a.s.docs[r.a.s.cur].dirty()
+        r.sh.close()
+    }
+}
+
+test "arrows go from what shows to what shows" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.start("|# a **b** [c](u)\n- e")?
+        r.key(.Right, NONE)
+        r.key(.Left, NONE)
+        let seen = ""
+        for _ in 0..8u64 { seen.push("${r.head().line}:${r.head().col} "); r.key(.Right, NONE) }
+        assert seen == "0:2 0:3 0:4 0:7 0:10 0:16 1:2 1:3 "
+        let back = ""
+        for _ in 0..8u64 { back.push("${r.head().line}:${r.head().col} "); r.key(.Left, NONE) }
+        assert back == "1:3 1:2 0:16 0:10 0:7 0:4 0:3 0:2 "
+        r.key(.Right, ui.Mods { opt: true })
+        r.key(.Right, ui.Mods { opt: true })
+        assert r.head().col == 7
+        r.key(.End, ui.Mods { shift: true })
+        r.cmd('c')
+        assert r.clip() == " [c](u)"
+        r.sh.close()
+    }
+}
+
+test "typed Markdown formats, and typing goes on in the style of what is before" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        for (keys, want) in [
+            ("# a", "# a|"), ("- a", "- a|"), ("[] a", "- [ ] a|"), ("[x] a", "- [x] a|"), ("> a", "> a|"), ("1. a", "1. a|")
+            ("**a** b", "**a** b|"), ("a *b* c", "a *b* c|"), ("***a*** b", "***a*** b|"), ("a `b` c", "a `b` c|"), ("[[Two]] x", "[[Two]] x|"), ("~~a~~ ==b==", "~~a~~ ==b==|")
+        ] {
+            r.start("|")?
+            for c in one_by_one(keys) { r.type(c); if r.a.s.complete is .Some(_) && c != "[" { r.key(.Escape, NONE) } }
+            assert r.shown_text() == want
+        }
+        r.start("a **b|** c")?
+        r.write("x y")
+        assert r.shown_text() == "a **bx y|** c"
+        r.keys(.Backspace, 4)
+        assert r.shown_text() == "a | c"
+        r.sh.close()
+    }
+}
+
+test "the keys for styles switch what is typed next" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.start("|")?
+        r.write("a ")
+        r.cmd('b')
+        assert r.text() == "a "
+        r.write("b c")
+        r.cmd('b')
+        r.write(" d ")
+        r.cmd('i')
+        r.write("e")
+        assert r.shown_text() == "a **b c** d *e|*"
+        r.cmd('i')
+        r.write("f")
+        assert r.shown_text() == "a **b c** d *e*f|"
+        // A selection takes it and gives it back, as one step each.
+        r.start("- one |two\n- three")?
+        r.key(.Down, SHIFT)
+        r.key(.End, SHIFT)
+        let was = r.text()
+        r.cmd('b')
+        assert r.text() == "- one **two**\n- **three**"
+        r.cmd('b')
+        assert r.text() == was
+        r.cmd('z')
+        r.cmd('z')
+        assert r.text() == was
+        r.sh.close()
+    }
+}
+
+test "every tool of the toolbar has a shortcut" {
+    for t in TOOLS { let n: u64 = 0; for e in COMMANDS { if e.cmd == t.cmd && !e.keys.is_empty() { n += 1 } }; assert "${t.name} $n" == "${t.name} 1" }
+}
+
+test "Backspace at the start takes the marker, then joins" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        for mark in ["# ", "### ", "- ", "1. ", "- [ ] ", "- [x] ", "- [/] ", "> ", "> [!tip] "] {
+            r.start("a\n$mark|b **c**")?
+            r.key(.Backspace, NONE)
+            assert r.shown_text() == "a\n|b **c**" || (mark == "> [!tip] " && r.head().line == 1)
+            r.cmd('z')
+            assert r.text() == "a\n${mark}b **c**"
+        }
+        r.start("a **b**\n|**c** d")?
+        r.key(.Backspace, NONE)
+        assert r.text() == "a **bc** d"
+        r.start("a\n\n|b")?
+        r.key(.Backspace, NONE)
+        assert r.shown_text() == "a\n|b"
+        r.start("a\n***\n|b")?
+        r.key(.Backspace, NONE)
+        assert r.shown_text() == "a\n|b"
+        r.start("a|\n- b")?
+        r.key(.Delete, NONE)
+        assert r.shown_text() == "a|b"
+        r.sh.close()
+    }
+}
+
+test "code is a block that keeps its ends" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.start("a\n|")?
+        r.write("```")
+        assert r.line(1).source
+        r.write("rus")
+        assert r.a.s.complete is .Some(_)
+        r.key(.Enter, NONE)
+        assert r.text() == "a\n```rust"
+        r.key(.Enter, NONE)
+        assert r.shown_text() == "a\n```rust\n|\n```" && !r.line(1).source && r.shown(1) == "rust"
+        r.write("x")
+        r.key(.Left, NONE)
+        // To the language, not into the marks before it.
+        r.key(.Backspace, NONE)
+        assert r.shown_text() == "a\n```rust|\nx\n```"
+        r.key(.Backspace, NONE)
+        assert r.text() == "a\n```rus\nx\n```"
+        r.write("`")
+        assert r.text() == "a\n```rus\nx\n```"
+        // Below its end is a line of its own.
+        r.caret(3, 3)
+        r.write("z")
+        assert r.shown_text() == "a\n```rus\nx\n```\nz|"
+        r.key(.Left, NONE)
+        r.key(.Backspace, NONE)
+        assert r.text() == "a\n```rus\nx\n```\nz" && r.head() == (core.buffer.Pos { line: 2, col: 1 })
+        // An empty block goes.
+        r.start("a\n```js\n|\n```\nb")?
+        r.key(.Backspace, NONE)
+        assert r.shown_text() == "a\n|\nb"
+        // Moving a line can't leave half of it behind.
+        r.start("a\n```j|s\nx\n```\nb")?
+        r.key(.Up, ui.Mods { opt: true })
+        assert r.text() == "```js\nx\n```\na\nb"
+        r.sh.close()
+    }
+}
+
+test "the language of code changes by keys and by mouse" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.start("a\r\n```js\r\nx|\r\n```\r\n")?
+        r.key(.Char { ch: 'l' }, ui.Mods { cmd: true, ctrl: true })
+        assert r.a.s.complete is .Some(c) && c.language && c.items.len() == LANGUAGES.len() && r.head().line == 1
+        r.key(.Escape, NONE)
+        r.keys(.Backspace, 2)
+        r.write("py")
+        r.key(.Enter, NONE)
+        assert r.text() == "a\r\n```python\r\nx\r\n```\r\n"
+        r.key(.Enter, NONE)
+        assert r.head() == core.buffer.Pos { line: 2, col: 0 }
+        let page = r.page()
+        r.click(page.x + r.a.s.text_x(r.a.s.focus) + r.line(1).inset + 4.0, page.y + PAGE_TOP + r.a.s.docs[r.a.s.cur].layout.tops[1] + r.line(1).rows[0].y + 5.0)
+        assert r.a.s.complete is .Some(c) && c.items[c.pick].label == "python"
+        r.key(.Escape, NONE)
+        r.a.s.set_read_only(true)
+        r.key(.Char { ch: 'l' }, ui.Mods { cmd: true, ctrl: true })
+        assert r.a.s.complete is .None && r.a.s.toast == READ_ONLY
+        r.sh.close()
+    }
+}
+
+test "find sees words across marks, and copies are Markdown" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.start("|- re**ação** [link](http://acao)\n| **a**ção |\n|---|")?
+        r.cmd('f')
+        r.type("reacao")
+        assert r.a.s.found.len() == 1
+        r.key(.Enter, NONE)
+        r.key(.Escape, NONE)
+        r.cmd('c')
+        assert r.clip() == "re**ação**"
+        r.cmd('f')
+        r.cmd('a')
+        r.type("acao")
+        assert "${r.a.s.query}" == "acao"
+        // Not in the address, which does not show.
+        assert r.a.s.found.len() == 2
+        r.key(.Escape, NONE)
+        r.sh.close()
+    }
+}
+
+test "a click on a link follows it, but on the caret's line places the caret" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.start("|a\nsee [[Two]] x")?
+        let (x, y) = r.point(1, 7)
+        r.caret(1, 0)
+        r.click(x + 1.0, y)
+        assert r.head() == (core.buffer.Pos { line: 1, col: 7 })
+        r.key(.End, NONE)
+        r.keys(.Left, 2)
+        assert r.head().col == 11
+        r.key(.Enter, ui.Mods { cmd: true })
+        assert r.a.s.docs[r.a.s.cur].path == "Two.md"
+        r.sh.close()
+    }
+}
+
+const PIECES: [str; 22] = [
+    "one **two** three", "- *a* b", "- [/] t\u{E9}st", "# head **x**", "> [!note] title", "> quote", "", "```js\nlet a = 1\n\n```", "***", "| a | **b** |\n|---|---|\n| c |  |"
+    "[[Two]] ~~x~~ \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "[li **n** k](u) ==z==", "![[Two]]", "```mermaid\ngraph TD; A-->B\n```", "1. x", "<b>html</b> **open", "a\\*b `c`", "e\u{301}**e\u{301}**", "$$x$$ #tag", "    deep", "```\n```", "- - x"
+]
+
+test "random keys never leave the caret where it can't be seen, and undo brings back every byte" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let seed: u64 = 0xDEADBEEF12345677
+        let bits = ["a", " ", "*", "**", "`", "[", "\u{E9}", "x", "-", "#", "/", "|", "\u{301}"]
+        let keys: [ui.KeyIn; 11] = [.Left, .Right, .Up, .Down, .Backspace, .Delete, .Home, .End, .Enter, .Backspace, .Tab]
+        for _ in 0..14u64 {
+            let text = "top"
+            for _ in 0..9u64 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                text.push(if seed >> 60 < 5 { "\r\n" } else { "\n" })
+                text.push(PIECES[(seed >> 24) % PIECES.len()])
+            }
+            r.fresh(text)?
+            let trail = ""
+            for _ in 0..70u64 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                let dice = seed >> 24
+                let n = (dice >> 12) % 1000
+                let rev = r.a.s.docs[r.a.s.cur].buf.rev
+                let was = r.text()
+                let moves = false
+                match dice % 9 {
+                    0 | 1 => { trail.push("'${bits[n % bits.len()]}' "); r.type(bits[n % bits.len()]) }
+                    2 | 3 | 4 | 5 => {
+                        let k = keys[n % keys.len()]
+                        moves = k is .Left | .Right | .Up | .Down | .Home | .End
+                        let mods = ui.Mods { shift: (dice >> 6) % 3 == 0 && !(k is .Enter), opt: (dice >> 8) % 7 == 0 && !(k is .Up | .Down | .Enter | .Tab) }
+                        trail.push("${n % keys.len()}${if mods.shift { "s" } else { "" }}${if mods.opt { "o" } else { "" }} ")
+                        r.key(k, mods)
+                    }
+                    6 => { trail.push("style$n "); r.apply(.Run([Cmd.Bold, .Italic, .InlineCode, .Highlight, .Strike][n % 5])) }
+                    7 => { trail.push("undo "); r.apply(.Run(.Undo)) }
+                    _ => { trail.push("caret$n "); let count = r.a.s.docs[r.a.s.cur].buf.line_count(); r.caret(n % count, (dice >> 30) % 12); moves = true }
+                }
+                if r.a.s.context is .Some(_) || r.a.s.complete is .Some(_) { r.key(.Escape, NONE) }
+                if r.a.s.picked is .Some(_) { r.key(.Enter, NONE) }
+                let d = r.a.s.cur
+                assert "$trail: ${if moves && rev != r.a.s.docs[d].buf.rev { was } else { "" }}" == "$trail: "
+                assert "$trail: ${r.a.s.docs[d].layout.tidy(r.a.s.docs[d].buf, r.a.s.docs[d].held) is .None} ${r.shown_text()}" == "$trail: true ${r.shown_text()}"
+            }
+            for _ in 0..200 { r.apply(.Run(.Undo)) }
+            assert "$trail ${r.text()}" == "$trail $text"
+        }
+        r.sh.close()
+    }
+}
+
+test "in read-only mode the caret moves as before and nothing changes" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.start("|# a **b**\n- c")?
+        let was = r.text()
+        r.a.s.set_read_only(true)
+        r.keys(.Right, 3)
+        assert r.head().col == 7
+        r.type("x")
+        r.keys(.Backspace, 3)
+        r.key(.Enter, NONE)
+        r.cmd('b')
+        assert r.text() == was && r.a.s.toast == READ_ONLY
+        r.sh.close()
+    }
+}
+
+test "images and embeds are one place, before and after" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        put_image("${t.path()}/p.png", 100, 50)?
+        let r = Rig.open(t.path())?
+        r.start("|a\n![[p.png]]\nb")?
+        r.key(.Right, NONE)
+        r.key(.Right, NONE)
+        assert r.head() == (core.buffer.Pos { line: 1, col: 0 }) && r.line(1).pics.len() == 1
+        let x = r.a.s.docs[r.a.s.cur].caret.x
+        r.key(.Right, NONE)
+        assert r.head() == (core.buffer.Pos { line: 1, col: 10 }) && r.a.s.docs[r.a.s.cur].caret.x > x + 90.0
+        r.key(.Backspace, NONE)
+        assert r.shown_text() == "a\n|\nb"
+        r.sh.close()
+    }
+}
+
+test "the source of a drawing and of a list of tasks opens for the caret, and closes behind it" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.clock = .Some(std.time.utc(std.time.parse_rfc3339("2026-12-31T12:00:00Z")?))
+        for (name, body) in [("mermaid", "graph TD; A-->B"), ("mindmap", "levels:\n  - { id: a, label: A, from: Pasta }"), ("tasks", "not done")] {
+            r.start("a|\n\n```$name\n$body\n```\n\nb")?
+            let was = r.text()
+            r.frames(3)
+            assert "$name ${r.a.s.docs[r.a.s.cur].layout.drawing_box(2) is .Some(_)}" == "$name true"
+            r.keys(.Down, 3)
+            r.frames(2)
+            assert "$name ${r.head().line >= 3} ${r.a.s.docs[r.a.s.cur].layout.drawing_box(2) is .Some(_)}" == "$name true false"
+            r.key(.End, NONE)
+            r.type("z")
+            assert r.text().contains("z\n")
+            r.key(.Backspace, NONE)
+            r.caret(0, 0)
+            r.frames(60)
+            assert "$name ${r.a.s.docs[r.a.s.cur].layout.drawing_box(2) is .Some(_)} ${r.text()}" == "$name true $was"
+        }
+        r.sh.close()
+    }
+}

@@ -1,0 +1,224 @@
+/// Column widths someone dragged. They belong to the app, never to the note: Markdown has nowhere to keep
+/// them. A table is known by a hash of its heading line, and its widths are in hundredths of the text size,
+/// so they follow the zoom. Without them, columns fit their text.
+namespace app
+
+@derive(Eq, Show)
+pub struct TableWidths { pub mark: u64, pub widths: Vec<u64> }
+
+/// How many tables of one note keep their widths.
+priv const MOST_TABLES: u64 = 50
+
+/// A column's right border: which pane, the table's first line and the column.
+@derive(Copy, Eq)
+pub struct ColumnEdge { pub pane: u64, pub top: u64, pub at: u64 }
+
+pub struct ColumnSizer {
+    pub edge: ColumnEdge
+    pub path: str
+    /// Where the pointer was pressed, and the widths then.
+    pub start: f32
+    pub cols: Vec<f32>
+    /// What was kept before, for Escape.
+    pub was: Vec<TableWidths>
+    pub moved: bool = false
+}
+
+@derive(Copy)
+pub enum ColumnResizeMsg { Down(ColumnEdge, f32), Move(f32), Up, Cancel, Fit(ColumnEdge) }
+
+/// The narrowest a column gets: still wide enough to click.
+fn Layout.least_column(l: Layout, count: u64) -> f32 { std.num.min(l.size * 2.5, l.width / count.to_f32()) }
+
+/// The widths after the border of column `k` moved by `dx`. The columns to its left stay. The page is
+/// `room` wide: once it is full, the columns to the right give way, the nearest first.
+fn drag_columns(start: Vec<f32>, k: u64, dx: f32, least: f32, room: f32) -> Vec<f32> {
+    let w = start.clone()
+    if k >= w.len() { return w }
+    w[k] = std.num.max(least, w[k] + dx)
+    let over = 0.0f32 - room
+    for x in w { over += x }
+    for j in k + 1..w.len() {
+        if over <= 0.0 { break }
+        let take = std.num.min(over, std.num.max(0.0, w[j] - least))
+        w[j] -= take
+        over -= take
+    }
+    if over > 0.0 { w[k] = std.num.max(least, w[k] - over) }
+    w
+}
+
+priv fn Layout.kept_at(l: Layout, mark: u64) -> Option<u64> {
+    for i in 0..l.chosen.len() { if l.chosen[i].mark == mark { return .Some(i) } }
+    .None
+}
+
+/// Puts the widths kept for the table whose heading is line `from` in place of the fitted ones in
+/// `l.cols`. An edit to the heading takes the widths along.
+fn Layout.use_chosen(mut l: Layout, b: core.buffer.Buffer, from: u64) {
+    if l.chosen.is_empty() { l.lines[from].chosen = 0; return }
+    let mark = mark_of(b.line(from))
+    let count = l.cols.len()
+    let was = l.lines[from].chosen
+    if was != 0 && was != mark && l.kept_at(mark) is .None && l.kept_at(was) is .Some(i) && l.chosen[i].widths.len() == count {
+        l.chosen[i].mark = mark
+    }
+    l.lines[from].chosen = mark
+    let .Some(i) = l.kept_at(mark) else { return }
+    if l.chosen[i].widths.len() != count { return }
+    let least = l.least_column(count)
+    let sum = 0.0f32
+    let slack = 0.0f32
+    for c in 0..count {
+        l.cols[c] = std.num.max(least, l.chosen[i].widths[c].to_f32() * l.size / 100.0)
+        sum += l.cols[c]
+        slack += l.cols[c] - least
+    }
+    // A narrower page takes from each column by what it has to spare.
+    let over = sum - l.width
+    if over > 0.0 && slack > 0.0 { for c in 0..count { l.cols[c] -= over * (l.cols[c] - least) / slack } }
+}
+
+/// Lays the table at line `from` out again.
+priv fn Layout.stale_table(mut l: Layout, from: u64) {
+    let (top, to) = l.table_around(from)
+    for n in top..to { l.lines[n].ready = false }
+    l.cols_to = 0
+}
+
+/// Keeps `widths` for the table at line `from`, or fits it to its text again with `.None`.
+fn Layout.choose_widths(mut l: Layout, mark: u64, from: u64, widths: Option<Vec<f32>>) {
+    l.chosen.retain { t => t.mark != mark }
+    if widths is .Some(w) {
+        l.chosen.push(TableWidths { mark, widths: [(x * 100.0 / l.size).round().to_u64() for x in w] })
+        if l.chosen.len() > MOST_TABLES { l.chosen.drop_front(l.chosen.len() - MOST_TABLES) }
+    }
+    l.lines[from].chosen = mark
+    l.stale_table(from)
+}
+
+/// The widths on the page of the table that starts at line `from`; empty if none of it is laid out.
+fn Layout.column_widths(l: Layout, from: u64) -> Vec<f32> {
+    let (top, to) = l.table_around(from)
+    for n in top..to { if !l.lines[n].cells.is_empty() { return [c.w for c in l.lines[n].cells] } }
+    []
+}
+
+fn State.can_size_columns(s: State) -> bool {
+    !s.home && !s.drawer && s.panel is .None && s.context.is_none() && s.field is .None && s.link is .None &&
+        s.carry is .None && !s.dragging && s.sizing_files.is_none() && s.sizing_panes.is_none()
+}
+
+/// The tab a captured border belongs to, if it still shows that table.
+fn State.sized_tab(s: State, e: ColumnEdge, path: str) -> Option<u64> {
+    let .Some(i) = s.front(e.pane) else { return .None }
+    let lay = s.docs[i].layout
+    if s.docs[i].path != path || e.top >= lay.lines.len() || !(lay.lines[e.top].kind.block is .Table) { return .None }
+    let (from, _) = lay.table_around(e.top)
+    if from == e.top { .Some(i) } else { .None }
+}
+
+fn State.size_columns_by_hand(mut s: State, m: ColumnResizeMsg) {
+    s.drop_tip()
+    match m {
+        .Down(e, at) => {
+            if !s.can_size_columns() { return }
+            let .Some(i) = s.front(e.pane) else { return }
+            if e.top >= s.docs[i].layout.lines.len() { return }
+            let cols = s.docs[i].layout.column_widths(e.top)
+            if e.at >= cols.len() { return }
+            s.sizing_cols = .Some(ColumnSizer { edge: e, path: s.docs[i].path.clone(), start: at, cols, was: s.docs[i].layout.chosen.clone() })
+        }
+        .Move(at) => {
+            let .Some(d) = std.mem.replace(mut s.sizing_cols, .None) else { return }
+            if s.sized_tab(d.edge, d.path) is .Some(i) {
+                let dx = at - d.start
+                if d.moved || dx >= 1.0 || dx <= -1.0 {
+                    d.moved = true
+                    let lay = s.docs[i].layout
+                    let w = drag_columns(d.cols, d.edge.at, dx, lay.least_column(d.cols.len()), lay.width)
+                    let mark = mark_of(s.docs[i].buf.line(d.edge.top))
+                    s.docs[i].layout.choose_widths(mark, d.edge.top, .Some(move w))
+                }
+                s.sizing_cols = .Some(move d)
+            }
+        }
+        .Up => if std.mem.replace(mut s.sizing_cols, .None) is .Some(d) && d.moved { s.spaces.changes += 1 }
+        .Cancel => {
+            let .Some(d) = std.mem.replace(mut s.sizing_cols, .None) else { return }
+            if d.moved && s.sized_tab(d.edge, d.path) is .Some(i) {
+                s.docs[i].layout.chosen = d.was.clone()
+                s.docs[i].layout.stale_table(d.edge.top)
+            }
+        }
+        .Fit(e) => {
+            s.sizing_cols = .None
+            if s.front(e.pane) is .Some(i) && e.top < s.docs[i].layout.lines.len() { s.fit_table(i, e.top) }
+        }
+    }
+}
+
+priv fn State.fit_table(mut s: State, i: u64, top: u64) {
+    let mark = mark_of(s.docs[i].buf.line(top))
+    s.docs[i].layout.choose_widths(mark, top, .None)
+    s.spaces.changes += 1
+}
+
+/// The command: fits the table with the caret to its text again.
+fn State.fit_columns(mut s: State) {
+    let i = s.cur
+    if i >= s.docs.len() { return }
+    let line = s.docs[i].buf.sel.head.line
+    let lay = s.docs[i].layout
+    if line >= lay.lines.len() || !(lay.lines[line].kind.block is .Table) { return s.say("Put the caret in a table first", false) }
+    let (top, _) = lay.table_around(line)
+    s.fit_table(i, top)
+}
+
+/// A border at the right of each column of the tables on screen, to drag. `from..to`: the lines drawn.
+fn draw_column_edges(s: State, p: Palette, d: u64, x0: f32, y0: f32, from: u64, to: u64, mut v: ui.View<Msg>) {
+    if !s.can_size_columns() { return }
+    let n = from
+    while n < to {
+        let lay = s.docs[d].layout
+        if !(lay.lines[n].kind.block is .Table) || lay.lines[n].away { n += 1; continue }
+        let (top, end) = lay.table_around(n)
+        n = end
+        let y = std.num.max(0.0, y0 + lay.tops[top] + lay.lines[top].top)
+        let h = y0 + lay.tops[end - 1] + lay.lines[end - 1].h - y
+        if h <= 0.0 { continue }
+        for m in top..end {
+            if lay.lines[m].cells.is_empty() { continue }
+            for k in 0..lay.lines[m].cells.len() {
+                let c = lay.lines[m].cells[k]
+                draw_column_edge(s, p, ColumnEdge { pane: s.docs[d].pane, top, at: k }, x0 + c.x + c.w - 4.0, y, h, mut v)
+            }
+            break
+        }
+    }
+}
+
+priv fn draw_column_edge(s: State, p: Palette, e: ColumnEdge, x: f32, y: f32, h: f32, mut v: ui.View<Msg>) {
+    let name = "Resize column ${e.at + 1} of the table at line ${e.top + 1}"
+    let hint = "Double-click to fit"
+    let active = s.sizing_cols is .Some(a) && a.edge == e
+    let hot = s.has_tip(name, hint)
+    let place = v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } })
+    v.col_at("columnEdge", e.top * 1000 + e.at, ui.Box { w: .Hug, h: .Hug, style: place }) { mut v =>
+        v.stack("edge", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: h } }) { mut v =>
+            if active || hot { mark(mut v, 3.0, 0.0, 2.0, h, if active { p.accent } else { p.accent.with_alpha(0.65) }, 0.0) }
+        }
+        v.describe_label("$name. $hint.")
+        v.on_input_masked(tip_mask().with(.Down).with(.Up).with(.Cancel)) { move event =>
+            let at = event.rect.x + event.x
+            match event.kind {
+                .Down { button: .Left, clicks } => if clicks == 2 { .Send(.ResizeColumns(.Fit(e))) } else { .Send(.ResizeColumns(.Down(e, at))) }
+                .Move => if active { .Send(.ResizeColumns(.Move(at))) } else { tip_input(hot, name, hint, event, .ResizeEW) }
+                .Up { button: .Left, .. } => .Send(.ResizeColumns(.Up))
+                .Cancel => .Send(.ResizeColumns(.Cancel))
+                .Leave => tip_input(hot, name, hint, event, .ResizeEW)
+                _ => .Pass
+            }
+        }
+    }
+}

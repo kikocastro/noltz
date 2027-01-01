@@ -1,0 +1,1250 @@
+/// Dispatches messages, applies edits and coordinates saves.
+namespace app
+
+priv const AUTOSAVE_NS: u64 = 500_000_000
+pub const READ_ONLY: str = "Read-only mode is on. ⌥⌘R turns editing on."
+
+pub layer Os = { std.sys.SystemFs, std.sys.Clock.Live }
+
+/// Writes tab `i` if it has edits. A note that changed on disk is never overwritten.
+pub fn State.save_doc(mut s: State, i: u64, tell: bool) needs { std.sys.Fs } {
+    if s.docs[i].conflict { return }
+    if !s.docs[i].dirty() {
+        if tell { s.say("Saved", false) }
+        return
+    }
+    let text = s.docs[i].buf.text()
+    let path = s.docs[i].path.clone()
+    let rev = s.docs[i].buf.rev
+    let seen = s.docs[i].seen
+    match (try s.vault.save(path, text, seen)) {
+        .Ok(stamp) => {
+            s.docs[i].seen = .Some(stamp)
+            s.docs[i].saved_rev = rev
+            s.git.touched(path)
+            if tell { s.say("Saved", false) }
+        }
+        .Err(e) => match e {
+            .Conflict => s.docs[i].conflict = true
+            .Io(why) => {
+                // Try again on the next pause, not on every tick.
+                s.docs[i].edited_ns = s.now_ns + 5_000_000_000
+                s.say("Not saved: $why", true)
+            }
+        }
+    }
+}
+
+pub fn State.close_tab(mut s: State, i: u64) needs { std.sys.Fs } {
+    if i >= s.docs.len() { return }
+    s.save_doc(i, false)
+    if s.docs[i].dirty() {
+        s.show(i)
+        s.say("This note has edits that are not saved yet", true)
+        return
+    }
+    if i == s.cur { s.remember_here() }
+    s.closed.push(s.docs[i].path.clone())
+    s.keep_folds(i)
+    s.drop_tab(i)
+}
+
+/// Picks up changes made by other apps or by sync.
+pub fn State.disk_changed(mut s: State) needs { ui.WindowHost, std.sys.Fs } { let _ = s.reread() }
+
+/// The same, saying whether anything had changed, or `.None` if the folder could not be read.
+pub fn State.reread(mut s: State) -> Option<bool> needs { ui.WindowHost, std.sys.Fs } {
+    s.reread_paths([])
+}
+
+pub fn State.reread_paths(mut s: State, files: Vec<str>) -> Option<bool> needs { ui.WindowHost, std.sys.Fs } {
+    s.tasks.recheck = true
+    let got = (try s.vault.refresh_paths(files)).ok()
+    let changed = got ?? false
+    let redrawn = s.pics.recheck(s.vault.folder())
+    if changed || redrawn { s.forget_pictures() }
+    if got is .None { return .None }
+    if !changed { return .Some(redrawn) }
+    s.git.recheck()
+    s.plant()
+    for i in 0..s.docs.len() { s.check_disk(i) }
+    s.refresh_links()
+    s.refresh_results()
+    .Some(true)
+}
+
+/// Looks for the images of every open note again.
+pub fn State.forget_pictures(mut s: State) { for i in 0..s.docs.len() { s.docs[i].layout.forget_pictures() } }
+
+pub fn State.check_disk(mut s: State, i: u64) needs { ui.WindowHost, std.sys.Fs } {
+    let path = s.docs[i].path.clone()
+    let got = (try s.vault.read(path)).ok()
+    let .Some(pair) = move got else {
+        if s.docs[i].seen is .Some(_) { s.docs[i].conflict = true }
+        return
+    }
+    let (text, stamp) = move pair
+    if s.docs[i].seen == .Some(stamp) {
+        // It was gone for a moment, as when another app replaces a file, and is back as it was.
+        if !s.docs[i].dirty() { s.docs[i].conflict = false }
+        return
+    }
+    // Text in a property field is an edit too.
+    let typing = i == s.cur && s.field is .Some(f) && f.text != f.was
+    if s.docs[i].dirty() || typing { s.docs[i].conflict = true } else { s.reload(i, text, stamp) }
+}
+
+pub fn State.reload(mut s: State, i: u64, text: str, stamp: core.vault.Stamp) needs { ui.WindowHost } {
+    let at = s.docs[i].buf.sel.head
+    let folds = s.docs[i].layout.folds(s.docs[i].buf)
+    // A menu on the page may be about what is no longer there.
+    if i == s.cur && s.context is .Some(c) && (c.thing is .Link(_) | .Drawing(_) | .Heading(_) | .Block(_) | .Page) { s.context = .None; s.want_page = true }
+    if i == s.cur { s.drop_field(); s.drop_link(); s.picked = .None; s.complete = .None }
+    s.docs[i].buf = core.buffer.Buffer.from_text(text)
+    s.docs[i].saved_rev = s.docs[i].buf.rev
+    s.docs[i].seen = .Some(stamp)
+    s.docs[i].conflict = false
+    s.docs[i].buf.set_caret(at, false)
+    let b = s.docs[i].buf.clone()
+    s.docs[i].layout.rebuild(b)
+    s.docs[i].layout.restore_folds(b, folds)
+    // The new buffer counts its edits from the start again.
+    for k in 0..s.docs.len() { s.docs[k].layout.doubt_embeds() }
+    if s.panel is .Find && i == s.cur { s.find_all() }
+    // Its lines may have moved.
+    if s.panel is .Outline && i == s.cur { s.fill_items() }
+}
+
+/// Saves my version beside the one on disk, then shows theirs in the original.
+pub fn State.keep_both(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    let i = s.cur
+    let base = std.text.strip_suffix(s.docs[i].path, ".md") ?? s.docs[i].path
+    let stem = base.clone()
+    let text = s.docs[i].buf.text()
+    for n in 1..100u64 {
+        let path = if n == 1 { "$stem (my copy).md" } else { "$stem (my copy $n).md" }
+        if s.tab_with(path) is .Some(_) { continue }
+        match (try s.vault.save(path, text, .None)) {
+            .Ok(saved) => {
+                s.plant()
+                if !((try s.vault.read(path)) is .Ok((_, stamp)) && stamp == saved) {
+                    s.say("Could not verify the new copy. Your edits are still open.", true)
+                    return
+                }
+                match (try s.vault.read(s.docs[i].path)) {
+                    .Ok((theirs, stamp)) => {
+                        s.reload(i, theirs, stamp)
+                        s.open_note(path, .None)
+                    }
+                    .Err(e) => {
+                        // The original may have moved. Follow the verified copy,
+                        // leaving the external file alone and no stale dirty tab.
+                        s.docs[i].path = path.clone()
+                        s.docs[i].title = s.title_of(path)
+                        s.docs[i].saved_rev = s.docs[i].buf.rev
+                        s.docs[i].seen = .Some(saved)
+                        s.docs[i].conflict = false
+                        s.docs[i].layout.forget_pictures()
+                        s.after_switch()
+                        if !(e.kind is .NotFound) { s.say("Your copy is saved. The original could not be read.", true); return }
+                    }
+                }
+                s.say("Your version is saved as a copy", false)
+                return
+            }
+            .Err(e) => if e is .Io(why) { s.say("Not saved: $why", true); return }
+        }
+    }
+    s.say("Could not find a free copy name", true)
+}
+
+// ---- Editing
+
+/// Applies what an edit changed to the layout, then keeps the caret in view.
+pub fn State.edited(mut s: State, change: Option<core.buffer.Change>) needs { ui.WindowHost } {
+    if change is .None { return }
+    s.changed(change)
+    s.reveal(false)
+}
+
+/// `edited` for typing outside the cells of a table. A row that this makes shows as text while it is typed.
+priv fn State.edited_by_hand(mut s: State, change: Option<core.buffer.Change>) needs { ui.WindowHost } {
+    if change is .None { return }
+    s.changed(change)
+    let i = s.cur
+    let n = s.docs[i].buf.sel.head.line
+    if s.docs[i].layout.lines[n].kind.block is .Table { s.docs[i].layout.write_by_hand(.Some(n)) }
+    s.reveal(false)
+}
+
+/// `edited` without moving the page, for edits away from the caret.
+pub fn State.changed(mut s: State, change: Option<core.buffer.Change>) {
+    let .Some(c) = change else { return }
+    let i = s.cur
+    let doc = std.mem.replace(mut s.docs[i].layout, Layout {})
+    doc.apply(s.docs[i].buf, c)
+    s.docs[i].layout = move doc
+    s.docs[i].edited_ns = s.now_ns
+    s.stir()
+    // The old matches may now be out of place, or inside a character.
+    if s.panel is .Find { s.find_all() }
+    s.goal_x = .None
+}
+
+/// Scrolls just enough to show the caret; `center` puts it a third of the way down.
+pub fn State.reveal(mut s: State, center: bool) needs { ui.WindowHost } {
+    let i = s.cur
+    s.show_caret(i)
+    s.docs[i].layout.leave_by_hand(s.docs[i].buf)
+    s.seat_caret()
+    let lay = std.mem.replace(mut s.docs[i].layout, Layout {})
+    lay.fold(!s.props_open(i))
+    lay.show_markdown(s.markdown)
+    if lay.tidy(s.docs[i].buf, s.docs[i].held) is .Some(p) { s.docs[i].buf.set_caret(p, false) }
+    let sel = s.docs[i].buf.sel
+    let (from, to) = if sel.anchor < sel.head { (sel.anchor.line, sel.head.line) } else { (sel.head.line, sel.anchor.line) }
+    if s.field is .None && s.picked is .None && !s.docs[i].reading { lay.show_source(from, to + 1); lay.show_live(s.docs[i].buf, lay.live_cell(s.docs[i].buf, s.docs[i].held), mut s.ruler) }
+    // When a drawing opens or closes, `settle_doc` needs to see how the page was before.
+    // Without a caret there is nothing to show but a selection, or the place someone went to.
+    let still = s.docs[i].reading && !center && sel.anchor == sel.head
+    if !lay.turned && !still {
+        lay.ensure(s.docs[i].buf, mut s.ruler, sel.head.line)
+        let c = lay.caret(s.docs[i].buf.line(sel.head.line), sel.head.line, sel.head.col, mut s.ruler)
+        let (y, h) = lay.caret_span(sel.head.line, c, s.page_h(s.docs[i].pane))
+        s.docs[i].scroll = aimed(s.docs[i].scroll, y, h, s.page_h(s.docs[i].pane), lay.height(), center)
+    }
+    s.docs[i].layout = move lay
+    if !still { s.docs[i].aim = if center { .Center } else { .Show } }
+}
+
+/// The scroll nearest to `top` that shows a caret at `y`, on a page `h` high with `all` to show.
+pub fn aimed(top: f32, y: f32, caret_h: f32, h: f32, all: f32, center: bool) -> f32 {
+    let to = if center { y - h / 3.0 } else if y < top + 24.0 { y - 24.0 } else if y + caret_h > top + h - 48.0 { y + caret_h - h + 48.0 } else { top }
+    in_reach(to, all, h)
+}
+
+priv fn in_reach(top: f32, all: f32, h: f32) -> f32 { std.num.clamp(top, 0.0, std.num.max(0.0, all - h * 0.4)) }
+
+pub fn State.clamp_scroll(mut s: State, i: u64) {
+    s.docs[i].scroll = in_reach(s.docs[i].scroll, s.docs[i].layout.height(), s.page_h(s.docs[i].pane))
+}
+
+/// Up and down move by drawn row, so wrapped paragraphs behave. They step from row to row, not by
+/// distance: rows differ in height, and a heading has a gap above it.
+priv fn State.vertical(mut s: State, down: bool, extend: bool, pages: f32) needs { ui.WindowHost } {
+    let i = s.cur
+    let head = s.docs[i].buf.sel.head
+    let lay = std.mem.replace(mut s.docs[i].layout, Layout {})
+    lay.ensure(s.docs[i].buf, mut s.ruler, head.line)
+    let c = lay.caret(s.docs[i].buf.line(head.line), head.line, head.col, mut s.ruler)
+    let x = s.goal_x ?? (c.x + lay.lines[head.line].inset)
+    let y = lay.tops[head.line] + c.y
+    let top = lay.first_line()
+    let to = if down { y + pages } else { y - pages }
+    let step: Option<(u64, u64)> = if pages > 0.0 { .None } else { lay.next_row(s.docs[i].buf, mut s.ruler, head.line, c.y, down) }
+    let pos = if step is .Some(at) {
+        let (n, k) = at
+        core.buffer.Pos { line: n, col: lay.hit(s.docs[i].buf.line(n), n, x - lay.lines[n].inset, lay.lines[n].rows[k].y + 1.0, mut s.ruler) }
+    } else if !down && (pages == 0.0 || to < lay.tops[top]) {
+        core.buffer.Pos { line: top, col: 0 }
+    } else if pages == 0.0 || to >= lay.height() {
+        let last = lay.in_sight(s.docs[i].buf.line_count() - 1)
+        core.buffer.Pos { line: last, col: s.docs[i].buf.line(last).len() }
+    } else {
+        let n = lay.line_at(to)
+        lay.ensure(s.docs[i].buf, mut s.ruler, n)
+        core.buffer.Pos { line: n, col: lay.hit(s.docs[i].buf.line(n), n, x - lay.lines[n].inset, to - lay.tops[n], mut s.ruler) }
+    }
+    s.docs[i].layout = move lay
+    s.point_to(pos, x, extend)
+    s.reveal(false)
+    s.goal_x = .Some(x)
+}
+
+/// The place in the note under a point on the page.
+pub fn State.place_at(mut s: State, x: f32, y: f32) -> core.buffer.Pos needs { ui.WindowHost } {
+    let i = s.cur
+    let at = std.num.max(0.0, y + s.docs[i].scroll - PAGE_TOP)
+    let n = s.docs[i].layout.line_at(at)
+    let inset = s.docs[i].layout.lines[n].inset
+    let col = s.docs[i].layout.hit(s.docs[i].buf.line(n), n, x - s.text_x(s.docs[i].pane) - inset, at - s.docs[i].layout.tops[n], mut s.ruler)
+    core.buffer.Pos { line: n, col }
+}
+
+priv fn State.press(mut s: State, x: f32, y: f32, clicks: u32, extend: bool, follow: bool) needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    let i = s.cur
+    s.complete = .None
+    s.slash = .None
+    s.goal_x = .None
+    let p = s.place_at(x, y)
+    let at = y + s.docs[i].scroll - PAGE_TOP
+    let header = s.docs[i].layout.on_header(at)
+    let on_title = s.docs[i].layout.lead > 0.0 && at < s.docs[i].layout.tops[0]
+    let spot = s.docs[i].layout.spot_at(p.line, x - s.text_x(s.docs[i].pane), at - s.docs[i].layout.tops[p.line])
+    let door = s.docs[i].layout.door_at(p.line, x - s.text_x(s.docs[i].pane), at - s.docs[i].layout.tops[p.line])
+    let fold = s.docs[i].layout.fold_at(p.line, s.text_x(s.docs[i].pane), x - s.text_x(s.docs[i].pane), at - s.docs[i].layout.tops[p.line])
+    // Only now, because it can move what was clicked.
+    let open = s.field.clone()
+    let count = if open is .Some(f) { s.stops(f.prop) } else { 0 }
+    if s.leave_field() is .Some(c) {
+        if p.line >= c.first + c.old { p.line = p.line - c.old + c.new }
+        if spot is .Some(q) && open is .Some(f) && f.prop == q.prop { spot = s.spot_after(q, f.item, count) }
+        p.line = std.num.min(p.line, s.docs[i].buf.line_count() - 1)
+    }
+    if on_title {
+        s.docs[i].buf.set_caret(core.buffer.Pos { line: s.docs[i].layout.first_line(), col: 0 }, extend)
+        return s.reveal(false)
+    }
+    if fold { return s.toggle_fold(p.line) }
+    if spot is .Some(q) && !extend && s.press_spot(q, p) { return }
+    if clicks == 1 && !extend && door is .Some(d) { s.visit(d.path, d.line); return }
+    // A tick can bring the next task under the mouse, so the second press of a double click does nothing.
+    if clicks > 1 && s.docs[i].layout.is_tasks(p.line) && s.docs[i].layout.drawing_box(p.line) is .Some(q) && holds(q, x - s.text_x(s.docs[i].pane), at - s.docs[i].layout.tops[p.line]) { return }
+    if clicks == 1 && !extend && s.press_drawing(p.line, x - s.text_x(s.docs[i].pane), at - s.docs[i].layout.tops[p.line]) { return }
+    if header { return s.toggle_props() }
+    let kind = s.docs[i].layout.lines[p.line].kind
+    let source = s.docs[i].layout.lines[p.line].source
+    if kind.block is .Task(_) && !source && x < s.text_x(s.docs[i].pane) + s.docs[i].layout.lines[p.line].inset {
+        s.toggle_task(p.line)
+        return
+    }
+    let column = x - s.text_x(s.docs[i].pane)
+    // In the cell being edited, a click on a link places the caret.
+    let editing = s.docs[i].layout.live is .Some(v) && v.line == p.line && s.docs[i].layout.column_at(p.line, column) == .Some(v.cell)
+    // The same on the line with the caret.
+    let now = s.docs[i].buf.sel
+    if !s.markdown && !(kind.block is .Table) && now.anchor == now.head && now.head.line == p.line && !s.docs[i].reading { editing = true }
+    if clicks == 1 && !extend && (follow || !source && !editing) {
+        if s.link_at(p) is .Some(target) { s.follow(target); return }
+    }
+    if clicks == 2 { s.select_word_at(p, column) }
+    else if clicks >= 3 { if !s.select_cell_at(p, column) { s.select_line(p.line) } }
+    else { s.point_to(p, column, extend); s.dragging = true }
+    s.reveal(false)
+    // The name of the language of code is there to be changed.
+    if clicks == 1 && !extend && kind.block is .Fence && kind.starts { let _ = s.offer_languages(true) }
+}
+
+pub fn State.create_note(mut s: State, name: str) needs { ui.WindowHost, std.sys.Fs } {
+    let path = if name.ends_with(".md") { name.clone() } else { "$name.md" }
+    match (try s.vault.create(path)) {
+        .Ok(_) => { s.plant(); s.visit(path, .None); s.say("Created $path", false) }
+        .Err(e) => match e {
+            .Conflict => s.visit(path, .None)
+            .Io(why) => s.say("Could not create the note: $why", true)
+        }
+    }
+}
+
+// ---- Read-only mode, and files that are not shown
+
+/// Turns read-only mode on or off. Edits are saved first, so none can be left waiting behind it.
+pub fn State.set_read_only(mut s: State, on: bool) needs { std.sys.Fs } {
+    if on {
+        for i in 0..s.docs.len() {
+            s.save_doc(i, false)
+            if s.docs[i].dirty() { s.show(i); s.after_switch(); s.say("This note has edits that are not saved yet", true); return }
+        }
+    }
+    s.vault.read_only = on
+    s.composing = ""
+    s.complete = .None
+    s.say(if on { "Read only: nothing in this folder will be changed" } else { "Editing is on" }, false)
+}
+
+/// Shows a file that is no note in Finder, or makes one of what an interrupted save left.
+fn State.open_unseen(mut s: State, k: u64) needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    if k >= s.vault.skipped.len() { return }
+    let path = s.vault.skipped[k].path.clone()
+    if s.vault.skipped[k].why is .Unfinished {
+        match (try s.vault.recover(path)) {
+            .Ok(to) => { s.disk_changed(); s.visit(to, .None); s.say("Recovered as $to", false) }
+            .Err(e) => if e is .Io(why) { s.say("Not recovered: $why", true) }
+        }
+        return
+    }
+    // Its own name can't be passed on.
+    let at = if s.vault.skipped[k].why is .BadName { folder_of(path) } else { path.clone() }
+    if (try ui.desktop.reveal_file(s.vault.disk_path(at))).is_err() { s.say("Could not show $path", true) }
+}
+
+// ---- Daily notes and templates
+
+/// Reads the settings from disk, so that a change to them counts at once. False if they are damaged.
+pub fn State.read_daily(mut s: State) -> bool needs { std.sys.Fs } {
+    s.daily_bad = ""
+    s.daily = core.daily.Settings {}
+    s.daily = core.daily.Settings.read(s.vault) catch {
+        core.daily.BadSettings { why } => { s.daily_bad = why.clone(); return false }
+    }
+    true
+}
+
+/// Opens the note for the local date, creating it from its template if it is missing.
+priv fn State.open_today(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    let .Some(now) = s.clock else { return s.say("Could not tell today's date", true) }
+    if !s.read_daily() { return s.say(s.daily_bad, true) }
+    // An open tab may hold what the disk does not.
+    let path = s.daily.path(now)
+    for i in 0..s.docs.len() {
+        if !std.text.eq_ignore_ascii_case(s.docs[i].path, path) { continue }
+        let open = s.docs[i].path.clone()
+        if i == s.cur { s.want_page = true } else { s.visit(open, .None) }
+        return
+    }
+    // The template may be the note in front.
+    if s.has_doc() { s.save_doc(s.cur, false) }
+    match (try core.daily.open_today(mut s.vault, s.daily, now)) {
+        .Ok(today) => {
+            if today.made { s.plant() } else if s.vault.find(today.path) is .None { s.disk_changed() }
+            s.visit(today.path, .None)
+            if !today.made { return }
+            match today.template {
+                .Missing => s.say("Created ${today.path}, empty: there is no template ${s.daily.template}", false)
+                .Unreadable => s.say("Created ${today.path}, empty: could not read the template ${s.daily.template}", true)
+                _ => s.say("Created ${today.path}", false)
+            }
+        }
+        .Err(e) => match e {
+            .Conflict => s.say("There is already something at $path", true)
+            .Io(why) => s.say("Could not create today's note: $why", true)
+        }
+    }
+}
+
+priv fn State.ask_template(mut s: State) needs { std.sys.Fs } {
+    if !s.read_daily() { return s.say(s.daily_bad, true) }
+    s.show_panel(.Template)
+}
+
+/// Puts the template at `path` in the open note, in place of the selection, as one undo step.
+fn State.insert_template(mut s: State, path: str) needs { ui.WindowHost, std.sys.Fs } {
+    let .Some(now) = s.clock else { return s.say("Could not tell today's date", true) }
+    if !s.has_doc() { return }
+    if s.fold_stops_selection() { return }
+    let title = s.docs[s.cur].title.clone()
+    // The template may be open in another tab, with edits not saved yet.
+    for i in 0..s.docs.len() { if s.docs[i].path == path { s.save_doc(i, false) } }
+    let text = core.daily.from_template(s.vault, path, now, title) catch {
+        std.sys.IoError { kind, .. } => return s.say("Could not read $path: ${kind.message()}", true)
+    }
+    if text.is_empty() { return s.say("That template is empty", false) }
+    // Setting the caret on both sides keeps typing before and after out of the step.
+    let sel = s.docs[s.cur].buf.sel
+    s.docs[s.cur].buf.set_caret(sel.anchor, false)
+    s.docs[s.cur].buf.set_caret(sel.head, true)
+    s.edited(s.put_text(text))
+    let end = s.docs[s.cur].buf.sel.head
+    s.docs[s.cur].buf.set_caret(end, false)
+}
+
+/// Opens `.noltz.json` in the person's text editor, creating it first if it is missing.
+fn State.edit_settings(mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    if s.daily.from != core.daily.FILE && !s.daily_bad.contains(core.daily.FILE) {
+        let failed = (try s.daily.create(s.vault)).err()
+        // One that turned up meanwhile is as good.
+        if failed is .Some(e) && e is .Io(why) { return s.say("Could not create ${core.daily.FILE}: $why", true) }
+    }
+    let cmd = std.sys.command("/usr/bin/open")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, s.vault.disk_path(core.daily.FILE))
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return s.say("Could not open ${core.daily.FILE} in a text editor", true)
+    }
+}
+
+// ---- Rename, move and Trash
+
+/// Opens `p` for the note in front.
+priv fn State.ask_about_note(mut s: State, p: Panel) { let path = s.docs[s.cur].path.clone(); s.ask_about(path, p) }
+
+/// Opens `p` for the note at `path`, open or not.
+pub fn State.ask_about(mut s: State, path: str, p: Panel) {
+    s.subject = path.clone()
+    s.show_panel(p)
+    if p is .Rename {
+        s.query = s.title_of(path)
+        s.fill_items()
+    }
+}
+
+/// Saves every tab and rereads the folder, so that files and index hold what the person sees.
+/// Returns false, and says why, if a tab can't be saved.
+pub fn State.bring_up_to_date(mut s: State) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    for i in 0..s.docs.len() { s.save_doc(i, false) }
+    s.disk_changed()
+    for i in 0..s.docs.len() {
+        if !s.docs[i].dirty() && !s.docs[i].conflict { continue }
+        s.show(i)
+        s.after_switch()
+        s.say("This note has edits that are not saved yet", true)
+        return false
+    }
+    true
+}
+
+/// Moves the subject to `to`, after showing the changes if any other note has to be written.
+fn State.start_move(mut s: State, to: str) needs { ui.WindowHost, std.sys.Fs } {
+    let from = s.subject.clone()
+    if to == from || !s.bring_up_to_date() { return }
+    match (try s.vault.plan_move(from, to)) {
+        .Ok(plan) => s.go_through(move plan)
+        .Err(e) => match e {
+            .Conflict => s.say("There is already something at $to", true)
+            .Io(why) => s.say("Not moved: $why", true)
+        }
+    }
+}
+
+/// Carries out `plan`, after showing it if any other note has to be written.
+pub fn State.go_through(mut s: State, move plan: core.vault.MovePlan) {
+    let others = false
+    for e in plan.links { if e.path != plan.from { others = true } }
+    s.plan = .Some(move plan)
+    if others { s.show_panel(.Review) } else { s.finish_move() }
+}
+
+/// Only the event boundary has the host's exclusive rename service.
+fn State.finish_move(mut s: State) { s.move_ready = true }
+
+pub fn State.commit_move(mut s: State) needs { ui.WindowHost, std.sys.Fs, core.vault.ExclusiveMove } {
+    if !s.move_ready { return }
+    s.move_ready = false
+    let .Some(plan) = std.mem.replace(mut s.plan, .None) else { return }
+    let beside = s.beside
+    let left: Vec<str> = []
+    match (try s.vault.apply_move_with(plan)) {
+        .Ok(paths) => left = move paths
+        .Err(e) => {
+            match e {
+                .Conflict => s.say("Not moved: a note changed on disk meanwhile. Try again.", true)
+                .Io(why) => s.say("Not moved: $why", true)
+            }
+            return
+        }
+    }
+    for i in 0..s.docs.len() {
+        if s.docs[i].path == plan.from {
+            s.docs[i].path = plan.to.clone()
+            s.docs[i].layout.forget_pictures()
+            s.docs[i].title = s.title_of(plan.to)
+        }
+        s.check_disk(i)
+    }
+    for i in 0..s.folds.len() { if s.folds[i].path == plan.from { s.folds[i].path = plan.to.clone() } }
+    s.places.renamed(plan.from, plan.to)
+    for i in 0..s.closed.len() { if s.closed[i] == plan.from { s.closed[i] = plan.to.clone() } }
+    for i in 0..s.back.len() { if s.back[i].path == plan.from { s.back[i].path = plan.to.clone() } }
+    for i in 0..s.forward.len() { if s.forward[i].path == plan.from { s.forward[i].path = plan.to.clone() } }
+    s.plant()
+    s.after_switch()
+    s.beside = beside
+    if s.tree_pick == plan.from { s.tree_pick = plan.to.clone(); if beside is .Some(.Files) { s.show_path(plan.to) } }
+    if left.is_empty() {
+        s.say("Now at ${plan.to}", false)
+    } else {
+        s.say("Moved, but links could not be updated in ${std.text.join(left, ", ")}", true)
+    }
+    s.tidy_folders(plan)
+    let made = std.mem.replace(mut s.vault.made, [])
+    s.offer_undo(.Move { plan: move plan, made: move made })
+}
+
+/// Hands the subject to macOS, so that Finder can put it back.
+fn State.trash_note(mut s: State) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let path = s.subject.clone()
+    if !s.bring_up_to_date() { return }
+    let at = s.vault.path_to_change(path) catch {
+        core.vault.SaveError.Io(why) => return s.say("Not moved to Trash: $why", true)
+        core.vault.SaveError.Conflict => return
+    }
+    let mark = (try s.vault.mark(path)).ok()
+    let cmd = std.sys.command("/usr/bin/trash")
+    // Says where the file went.
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, at)
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let why = ""
+    let ran = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => { why = kind.message(); return s.say("Not moved to Trash: $why", true) }
+        std.sys.Nonzero { output } => { why = output.stderr.trim().clone(); return s.say("Not moved to Trash: $why", true) }
+    }
+    if std.sys.Fs.exists(s.vault.disk_path(path)) ?? true {
+        s.say("Could not move $path to Trash", true)
+        return
+    }
+    let (beside, row) = (s.beside, s.row_in(.Files))
+    let open = false
+    for d in s.docs { if d.path == path { open = true } }
+    let kept = s.forget_note(path)
+    for i in 0..s.docs.len() { if s.docs[i].path == path { s.drop_tab(i); break } }
+    s.disk_changed()
+    s.beside = beside
+    // The row that took its place.
+    if row is .Some(k) && s.tree_pick == path && !s.tree.is_empty() { s.tree_pick = s.tree[std.num.min(k, s.tree.len() - 1)].path.clone() }
+    s.say("Moved $path to Trash", false)
+    // Only the very file that was handed over is ever put back.
+    let at = trash_place(ran.stdout) ?? ""
+    if mark is .Some(m) && m.is_at(at) { s.offer_undo(.Trash { mark: m, at, open, list: beside is .Some(.Files), kept: move kept }) } else {
+        s.undo = .None
+        s.say("Moved $path to Trash. To get it back, use Finder.", false)
+    }
+}
+
+/// Every folder that holds notes, at any depth, by name.
+pub fn State.folders(s: State) -> Vec<str> {
+    s.catalog.folders.clone()
+}
+
+/// The folder of `path`, without its last `/`; empty at the top.
+priv fn folder_of(path: str) -> str { (try std.path.parent(path)).ok() ?? "" }
+
+priv fn in_folder(folder: str, path: str) -> str {
+    let here = folder_of(path)
+    let name = if here.is_empty() { path.clone() } else { path[here.len() + 1..].clone() }
+    if folder.is_empty() { name } else { "$folder/$name" }
+}
+
+/// What was typed as a folder, without slashes or spaces around it.
+priv fn typed_folder(query: str) -> str {
+    std.text.join([p.trim().clone() for p in query.split("/") if !p.trim().is_empty()], "/")
+}
+
+pub fn count(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+fn State.rename_to(mut s: State, name: str) needs { ui.WindowHost, std.sys.Fs } {
+    let path = s.subject.clone()
+    // Keeps the ending as it is spelled, `.md` or `.MD`.
+    let ending = path[path.len() - 3..].clone()
+    let file = if name.ends_with(ending) { name.clone() } else { "$name$ending" }
+    s.start_move(in_folder(folder_of(path), file))
+}
+
+// ---- Commands
+
+pub fn State.show_tab(mut s: State, i: u64) needs { std.sys.Fs } {
+    if i >= s.docs.len() { return }
+    if s.has_doc() { s.save_doc(s.cur, false) }
+    s.show(i)
+    s.after_switch()
+}
+
+/// Shows the `k`th tab of the pane in use.
+priv fn State.show_nth(mut s: State, k: u64) needs { std.sys.Fs } {
+    let tabs = s.tabs(s.focus)
+    if k < tabs.len() { s.show_tab(tabs[k]) } else { s.say("This pane has ${count(tabs.len(), "tab")}", false) }
+}
+
+priv fn State.split_and_pick(mut s: State, down: bool) {
+    if s.split(down) && !(s.panel is .Files) { s.show_panel(.Files) }
+}
+
+pub fn State.run(mut s: State, c: Cmd) needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    if s.panel is .TaskList && c is .ToggleTask { return s.tick_row() }
+    let i = s.cur
+    let tabs = s.tabs(s.focus)
+    let n = tabs.len()
+    let at: u64 = 0
+    while at < n && tabs[at] != i { at += 1 }
+    if s.vault.read_only && (c is .NewNote | .InsertTemplate | .EditProps | .AddProp | .RenameNote | .MoveNote | .TrashNote | .UndoFile | .DuplicateNote) { return s.say(READ_ONLY, true) }
+    if s.reading() {
+        if c.edits() { return s.say(s.why_shut(), true) }
+        s.seat_in_sight(false)
+    }
+    match c {
+        .ReadOnly => { s.set_read_only(!s.vault.read_only); return }
+        .Unseen => { s.show_panel(.Unseen); return }
+        .QuickOpen => { s.show_panel(.Files); return }
+        .Palette => { s.show_panel(.Commands); return }
+        .SearchAll => { s.show_panel(.Search); return }
+        .Shortcuts => { s.show_panel(.Shortcuts); return }
+        .Worktrees => { s.review.active = false; s.show_worktrees(); return }
+        .Changes | .DiffNote | .Timeline | .ResumeReview | .BufferDiff => { let path = s.here(); s.review_command(c, path); return }
+        .CopiedPath => { s.draft_msg(.PastePath); return }
+        .Graph => { s.toggle_graph(); return }
+        .NewNote => { s.show_panel(.NewNote); if s.panel is .NewNote && !s.top.is_empty() { s.query = s.top.clone(); s.fill_items() }; return }
+        .OnlyFolder => { s.only_folder(.None); return }
+        .FolderAbove => { if s.top.is_empty() { s.say("The file list shows all folders", false) } else { s.show_only(above(s.top)) }; return }
+        .AllFolders => { if s.top.is_empty() { s.say("The file list shows all folders", false) } else { s.show_only("") }; return }
+        .OpenToday => { s.open_today(); return }
+        .Capture => { s.capture_msg(.Open); return }
+        .UndoFile => { s.undo_file(); return }
+        .Settings => { let _ = s.read_daily(); s.show_panel(.Settings); return }
+        .Home => { s.show_home(!s.home); return }
+        .Pin => { let path = s.here(); s.toggle_pin(path); return }
+        .ClearHistory => { s.navigate(.Clear); return }
+        .FolderOverview => {
+            let folder = if s.has_doc() { with_slash(folder_of(s.here())) } else { s.top.clone() }
+            s.navigate(.Overview(folder))
+            return
+        }
+        .ToggleSidebar => {
+            if s.compact() { return s.navigate(.Drawer) }
+            if s.focus_mode { s.focus_mode = false; s.sidebar = true } else { s.sidebar = !s.sidebar }
+            s.want_page = true
+            return
+        }
+        .StickyHeadings => {
+            s.sticky_headings = !s.sticky_headings
+            s.spaces.changes += 1
+            s.say(if s.sticky_headings { "Sticky headings on" } else { "Sticky headings off" }, false)
+            return
+        }
+        .ToggleContents => { s.toggle_aside(.Contents); return }
+        .ToggleLinks => { s.toggle_aside(.Links); return }
+        .FocusMode => { s.focus_mode = !s.focus_mode; return }
+        .ToggleTheme => { s.look = if s.is_dark() { .Light } else { .Dark }; return }
+        .SystemTheme => { s.look = .System; s.say("Following the system's light or dark theme", false); return }
+        .ZoomIn => { s.zoom = std.num.min(28.0, s.zoom + 1.0); return }
+        .ZoomOut => { s.zoom = std.num.max(11.0, s.zoom - 1.0); return }
+        .ZoomReset => { s.zoom = 16.0; return }
+        .WidthMore => { s.step_width(true); return }
+        .WidthLess => { s.step_width(false); return }
+        .WidthReset => { s.page_width = .None; s.say("Page width: automatic", false); return }
+        .PageFont(f) => { s.set_font(f); return }
+        .CloseTab => {
+            if s.has_doc() { s.close_tab(i) } else { s.drop_pane(s.focus); s.focus_pane(s.focus) }
+            return
+        }
+        .SplitRight => { s.split_and_pick(false); return }
+        .SplitDown => { s.split_and_pick(true); return }
+        .TabRight => { s.act_on_front(.SplitRight); return }
+        .TabDown => { s.act_on_front(.SplitDown); return }
+        .NextPane | .PrevPane => { if s.pane_ids().len() > 1 { s.step_pane(c is .NextPane) } else { s.say("There is only one pane. ⌥⌘\\ makes another.", false) }; return }
+        .GoFiles => { s.toggle_beside(true); return }
+        .GoAside => { s.toggle_beside(false); return }
+        .ShowMenu => { s.show_menu(); return }
+        .StartProps => { s.start_props(!s.show_props); return }
+        .ReopenTab => { if (try s.closed.pop()) is .Ok(path) { s.open_note(path, .None) } else { s.say("There is no closed tab to reopen", false) }; return }
+        .NextTab => { if n > 0 { s.show_nth((at + 1) % n) }; return }
+        .PrevTab => { if n > 0 { s.show_nth((at + n - 1) % n) }; return }
+        .Tab(k) => { if n > 0 { s.show_nth(if k == 9 { n - 1 } else { k.to_u64() - 1 }) }; return }
+        .GoBack => { s.travel(false); return }
+        .GoForward => { s.travel(true); return }
+        .OpenVault => { s.pick_vault(); return }
+        .SwitchSpace | .NewSpace | .RenameSpace | .DuplicateSpace | .DeleteSpace => { s.space_cmd(c); return }
+        .FollowNote => { s.set_follow(!s.follow); return }
+        .ShowMarkdown => { s.show_markdown(!s.markdown); return }
+        _ => {}
+    }
+    if !s.has_doc() || s.blocks_cmd(c) || s.fold_stops_cmd(c) || s.table_cmd(c) || s.rich_cmd(c) { return }
+    match c {
+        // ⌘G keeps the matches of the last time, and the text may have changed since.
+        .FindInNote => { s.show_panel(.Find); if s.panel is .Find { s.find_all() } }
+        .Outline => s.show_panel(.Outline)
+        .FindNext => s.find_step(true)
+        .FindPrev => s.find_step(false)
+        .KeepBoth | .TakeDisk => {
+            if !s.docs[i].conflict { return s.say("This note has no conflict", false) }
+            if c is .KeepBoth { s.keep_both() } else { s.compare_conflict() }
+        }
+        .MoveTab => s.move_tab()
+        .CloseOthers => s.act_on_front(.CloseOthers)
+        .CloseRight => s.act_on_front(.CloseRight)
+        .CloseLeft => s.act_on_front(.CloseLeft)
+        .CloseAll => s.act_on_front(.CloseAll)
+        .CopyPath => s.act_on_front(.CopyPath)
+        .CopyLink => s.act_on_front(.CopyLink)
+        .ShowInFinder => s.act_on_front(.Finder)
+        .RevealNote => s.act_on_front(.Reveal)
+        .DuplicateNote => s.act_on_front(.Duplicate)
+        .OpenBeside => s.act_on_front(.OpenBeside)
+        .Enlarge => { let line = if s.picked_run() is .Some(r) { r.first } else { s.docs[i].buf.sel.head.line }; if !s.enlarge(line) && !s.enlarge_in_sight() { s.say(if s.reading() { "There is no drawing in sight" } else { "Put the caret in a drawing first" }, false) } }
+        .InsertTemplate => s.ask_template()
+        .ToggleProps => s.toggle_props()
+        .EditProps => s.edit_props()
+        .AddProp => s.show_panel(.AddProp)
+        .RenameNote => s.ask_about_note(.Rename)
+        .MoveNote => s.ask_about_note(.MoveTo)
+        .TrashNote => s.ask_about_note(.Trash)
+        .ReadMode => s.set_reading(!s.docs[i].reading)
+        .Save => s.save_doc(i, true)
+        .FollowLink => { if s.link_at(s.docs[i].buf.sel.head) is .Some(t) { s.follow(t) } else { s.say("There is no link at the caret", false) } }
+        .Undo => { let change = s.docs[i].buf.undo(); if change is .None { s.say("Nothing to undo", false) }; s.edited(change) }
+        .Redo => { let change = s.docs[i].buf.redo(); if change is .None { s.say("Nothing to redo", false) }; s.edited(change) }
+        .PastePlain => s.paste(true)
+        .Bold => s.edited(s.docs[i].buf.toggle_wrap("**"))
+        .Italic => s.edited(s.docs[i].buf.toggle_wrap("*"))
+        .Strike => s.edited(s.docs[i].buf.toggle_wrap("~~"))
+        .Highlight => s.edited(s.docs[i].buf.toggle_wrap("=="))
+        .InlineCode => s.edited(s.docs[i].buf.toggle_wrap("`"))
+        .InsertLink => s.open_link()
+        .CodeLanguage => s.change_language()
+        .Heading(level) => { s.edited(s.docs[i].buf.set_heading(level)); s.tell_title(.Heading(level)) }
+        .ToggleTask => { let n = s.docs[i].buf.sel.head.line; s.toggle_task(n); s.tell_title(.Task) }
+        .ToggleBullet => { s.edited(s.docs[i].buf.toggle_bullet()); s.tell_title(.Bullet) }
+        .ToggleOrdered | .ToggleQuote | .CodeBlock => {
+            if s.in_verbatim() { return s.say(NOT_HERE, false) }
+            s.edited(match c {
+                .ToggleOrdered => s.docs[i].buf.toggle_shape(.Ordered)
+                .ToggleQuote => s.docs[i].buf.toggle_shape(.Quote)
+                _ => s.docs[i].buf.code_block(0)
+            })
+            if c is .ToggleOrdered { s.tell_title(.Ordered) }
+        }
+        .Indent => s.edited(s.docs[i].buf.indent(false))
+        .Outdent => s.edited(s.docs[i].buf.indent(true))
+        .LineUp => {
+            let sel = s.docs[i].buf.sel
+            // Not past folded properties.
+            let top = s.docs[i].layout.first_line()
+            if top == 0 || std.num.min(sel.anchor.line, sel.head.line) > top { s.shift_lines(false) }
+        }
+        .LineDown => s.shift_lines(true)
+        .DuplicateLine => s.edited(s.docs[i].buf.duplicate_lines())
+        .DeleteLine => s.edited(s.docs[i].buf.delete_lines())
+        .SelectLine => { s.select_line(s.docs[i].buf.sel.head.line); s.reveal(false) }
+        .ToggleFold => if s.docs[i].layout.lines[s.docs[i].buf.sel.head.line].fold_to > 0 { s.unfold_here() } else { s.fold_here() }
+        .FoldHere => s.fold_here()
+        .UnfoldHere => s.unfold_here()
+        .FoldAll => s.fold_all(true)
+        .UnfoldAll => s.fold_all(false)
+        .Table(_) => s.say("Put the caret in a table first", false)
+        .FitColumns => s.fit_columns()
+        _ => {}
+    }
+}
+
+pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    // From another window, or for one: nothing changes in this one.
+    if msg is .Capture(m) {
+        s.lock_notes()
+        let before = s.news
+        s.capture_msg(m.clone())
+        if before != s.news { s.refresh_results() }
+        if s.want_capture && m is .Focus { s.want_capture = false; cmds.focus(capture_id()) }
+        return
+    }
+    if s.panel is .Worktrees && !(msg is .Draft(_) | .Changes(_) | .Run(.Changes | .ResumeReview) | .Quit | .Tick | .Run(.Worktrees) | .Run(.QuickOpen) | .Run(.Palette) | .Run(.CopiedPath) | .Run(.ToggleTheme) | .Run(.Capture) | .Tip(_) | .Dismiss | .ClosePanel) { return }
+    // A handoff must never commit a field, abandon a dialog or discard composed text.
+    if msg is .Draft(.Layout(_)) && !s.layout_ready() {
+        return s.say("Finish the current edit or dialog before opening a layout", true)
+    }
+    if msg is .ResizePanes(m) {
+        s.size_panes(m)
+        if m is .Up | .Cancel | .Balance(_) { s.after_sizing(mut cmds) }
+        return
+    }
+    if s.sizing_panes.is_some() && msg is .Dismiss { s.sizing_panes = .None; s.after_sizing(mut cmds); return }
+    if msg is .ResizeColumns(m) {
+        s.size_columns_by_hand(m)
+        if m is .Up | .Cancel | .Fit(_) { s.after_sizing(mut cmds) }
+        return
+    }
+    if s.sizing_cols.is_some() && msg is .Dismiss { s.size_columns_by_hand(.Cancel); s.after_sizing(mut cmds); return }
+    if msg is .ResizeSidebar(right, m) {
+        s.size_sidebar(right, m)
+        if m is .Up | .Cancel | .Reset { s.after_sizing(mut cmds) }
+        return
+    }
+    if s.sizing_files.is_some() && msg is .Dismiss { s.sizing_files = .None; s.after_sizing(mut cmds); return }
+    if s.drawer && msg is .Dismiss && s.panel is .None && s.context.is_none() { s.navigate(.Drawer); s.rest_keys(mut cmds); return }
+    if s.home && s.panel is .None && s.context.is_none() {
+        if msg is .Dismiss | .Run(.GoBack | .CloseTab) { s.show_home(false); s.rest_keys(mut cmds); return }
+        if msg is .Paste | .Cut | .Insert(_) | .Compose(_) | .Enter | .Erase(_) | .TabKey(_) | .SelectAll { return }
+        if msg is .Run(c) && !(c is .QuickOpen | .SearchAll | .Changes | .ResumeReview | .Worktrees | .CopiedPath | .NewNote | .Capture | .Home | .ToggleSidebar | .GoFiles | .FolderAbove | .AllFolders | .OnlyFolder | .ClearHistory | .ToggleTheme | .SystemTheme) {
+            if c.edits() || c is .TrashNote | .RenameNote | .MoveNote { return }
+            s.show_home(false)
+        }
+    }
+    let had = s.panel
+    let menu = s.context is .Some(_)
+    let back = msg is .Dismiss || (had is .SearchFolders && msg is .Accept | .PickRow(_))
+    let stay = msg is .PickRow(_) | .KeepPage | .Discover(_)
+    if msg is .PickRow(k) { s.pick = k }
+    if had is .Search { s.discovery.last = s.research() }
+    let step = s.step_here()
+    if !msg.keeps_tip() { s.drop_tip() }
+    if s.beside is .Some(_) && !msg.keeps_beside() { s.beside = .None; s.want_page = true }
+    s.typing = s.typing_after(msg)
+    if msg is .Drag { pane, x, y } { s.pointer = .Some((pane, y)); s.pointer_x = x; s.over = .None }
+    s.lock_notes()
+    if s.context is .Some(_) && !msg.keeps_context() { s.context = .None; s.want_page = true }
+    if s.field is .Some(_) {
+        // These work on the caret in the page, which is out of sight.
+        if msg is .Run(c) && c.is_typing() { return }
+        if !msg.keeps_field() { let _ = s.leave_field() }
+    }
+    if s.link is .Some(_) {
+        if msg is .Run(c) && c.is_typing() { return }
+        if msg is .LinkText(_) | .LinkUrl(_) | .LinkFocus(_) | .LinkDone { s.link_msg(msg.clone()) } else if !msg.keeps_link() { s.drop_link() }
+    }
+    match move msg {
+        // What is in the list may not fit the text any more.
+        .Run(c) => { s.complete = .None; s.slash = .None; let at = s.chosen(); s.run_at(c, at) }
+        .Query(q) => {
+            // These only use the field for its keys.
+            if s.panel is .Review | .Trash | .Safety | .Settings | .DropSpace | .FindSpace { return }
+            s.query = move q
+            s.reset_page()
+            if s.panel is .Find { s.find = s.query.clone(); s.find_all() } else { s.fill_items() }
+        }
+        .Discover(m) => s.discover(move m)
+        .PickBy(d) => {
+            let n = s.items.len()
+            // A page at a time stops at the ends.
+            if n > 0 && d > 1 { s.pick = std.num.min(s.pick + d.to_u64(), n - 1) }
+            else if n > 0 && d < -1 { s.pick -= std.num.min(s.pick, (-d).to_u64()) }
+            else if n > 0 { s.pick = if d > 0 { (s.pick + 1) % n } else { (s.pick + n - 1) % n } }
+        }
+        .PickRow(k) => { s.pick = k; s.accept() }
+        .Accept => s.accept()
+        .Dismiss => {
+            if s.carry is .Some(_) { s.put_back() }
+            else if s.link is .Some(_) { s.drop_link() }
+            else if s.field is .Some(_) { s.drop_field() }
+            else if s.complete is .Some(_) { s.complete = .None; s.slash = .None }
+            else if s.panel is .None | .Drawing && s.close_card() {}
+            else if s.panel is .Shortcuts && !s.query.is_empty() { s.query = ""; s.fill_items() }
+            else if s.panel != .None { s.step_back() }
+            else if s.beside is .Some(_) { s.leave_beside() }
+            else if s.has_bar() { s.hide_bar() }
+            else if s.picked is .Some(_) { s.picked = .None }
+            else if s.focus_mode { s.focus_mode = false }
+            else if s.reading() { let head = s.docs[s.cur].buf.sel.head; s.docs[s.cur].buf.set_caret(head, false) }
+            else if s.has_doc() { s.pick_here() }
+        }
+        .ClosePanel => s.panel = .None
+        .KeepPage => s.want_page = true
+        .List(m) => s.list_msg(move m)
+        .Tip(m) => s.tip_msg(move m)
+        .ScrollLinks(d) => s.scroll_links(d)
+        .OpenNote(id) => { let path = s.vault.notes[id.to_u64()].path.clone(); s.visit(path, .None) }
+        .OpenAt { note, line } => { let path = s.vault.notes[note.to_u64()].path.clone(); s.visit(path, .Some(line)) }
+        .Places(m) => s.navigate(move m)
+        .ShowOnly(path) => s.show_only(path)
+        .Folder(path) => { s.turn_folder(path); s.beside = .Some(.Files); s.want_page = true }
+        .RevealTabs(pane) => {
+            for i in s.tabs(pane) { s.docs[i].tucked = false }
+            s.spaces.changes += 1
+            s.want_page = true
+        }
+        .ShowTab(i) => s.show_tab(i)
+        .CloseTab(i) => s.close_tab(i)
+        .ScrollTree(d) => s.scroll_tree(d)
+        .ScrollPick(d) => s.pick_scroll = std.num.clamp(s.pick_scroll + d, 0.0, std.num.max(0.0, s.sheet_h() - s.sheet_room()))
+        .Tick => { s.ask_for_folder(); s.carry_tick(); if std.mem.replace(mut s.dropped, .None) is .Some(d) { s.drop_files(d) } }
+        // Folds first: a paste that stops must not have saved an image.
+        .Paste => { s.slash = .None; s.picked = .None; if s.has_doc() && !s.fold_stops_msg(.Paste) { s.paste(false) } }
+        .Tool(k) => s.use_tool(k)
+        .FocusPane(pane) => s.focus_pane(pane)
+        .TitleBarDoubleClick => s.want_zoom = true
+        .Viewer(m) => s.viewer_msg(m)
+        .Map { id, cam, act } => s.map_msg(id, cam, move act)
+        .Changes(m) => s.review_msg(move m)
+        .Draft(m) => { if !(m is .Layout(_)) { s.review.active = false }; s.draft_msg(move m) }
+        .Graph(m) => s.graph_msg(move m)
+        .Context(m) => s.context_msg(move m, mut cmds)
+        .Contents(m) => s.contents_msg(m)
+        .Grab(m) => s.grab_msg(m, mut cmds)
+        .Compare(i) => { s.show_tab(i); s.compare_conflict() }
+        .KeepBoth(i) => { s.show_tab(i); if s.has_doc() { s.keep_both() } }
+        .Scroll { pane, by } => {
+            if s.front(pane) is .Some(i) { s.docs[i].scroll = s.docs[i].scroll + by; s.clamp_scroll(i) }
+        }
+        .Press { pane, x, y, clicks, extend, follow } => {
+            let away = pane != s.focus
+            if away { let _ = s.leave_field(); s.focus_pane(pane) }
+            // Holding shift to select only makes sense where the caret already was.
+            if s.has_doc() && !extend && s.handle_at(x, y) is .Some(_) {
+                let b = s.pane_box(pane)
+                s.open_context(.Page { pane, x, y }, s.side_w() + b.x + x, b.y + TOPBAR_H + y)
+                cmds.focus(context_id())
+            } else if s.has_doc() { s.picked = .None; s.press(x, y, clicks, extend && !away, follow) }
+        }
+        .FieldText(t) => s.type_in_field(t)
+        .LinkText(_) | .LinkUrl(_) | .LinkFocus(_) | .LinkDone => {}
+        .FieldKey(k) => s.field_key(k)
+        .Quit => if s.can_quit() { cmds.quit() }
+        m => { if s.has_doc() { s.edit_msg(move m) } }
+    }
+    if s.safety.discard { cmds.quit() }
+    for i in 0..s.docs.len() {
+        if s.docs[i].buf.refused { s.docs[i].buf.refused = false; s.say(s.why_shut(), true) }
+    }
+    if had != s.panel {
+        if s.panel is .None { s.steps.clear(); s.want_page = true } else {
+            if !back && step is .Some(q) { s.add_step(q) }
+            cmds.focus(if s.panel.is_whole() { viewer_id() } else { field_id() })
+        }
+    } else if stay && !(s.panel is .None) && !s.panel.is_whole() { cmds.focus(field_id()) }
+    if s.want_field {
+        s.want_field = false
+        if s.field is .Some(f) { s.want_page = false; cmds.focus(s.value_id(f)) }
+    }
+    if s.want_link {
+        s.want_link = false
+        if s.link is .Some(l) { s.want_page = false; cmds.focus(s.link_id(l.on_url)) }
+    }
+    if s.want_viewer {
+        s.want_viewer = false
+        if s.review.active && s.review.queue_focus && s.review.menu.is_empty() {
+            cmds.focus(viewer_id().child("desk").child("queue").child("find").child("text"))
+        } else if s.review.active && s.review.editing() { cmds.focus(viewer_id().child("options").child("input").child("text")) }
+        else { cmds.focus(viewer_id()) }
+    }
+    if s.want_name is .Some((id, cam)) { s.want_name = .None; s.want_page = false; cmds.focus(s.name_id(id, cam)) }
+    s.rest_keys(mut cmds)
+    if !menu && s.context is .Some(_) { cmds.focus(context_id()) }
+}
+
+pub fn State.edit_msg(mut s: State, move msg: Msg) needs { ui.WindowHost } {
+    let i = s.cur
+    if s.docs[i].reading && s.read_msg(msg) { return }
+    if msg is .Page { .. } | .SelectAll | .Cut { s.complete = .None; s.slash = .None }
+    if s.blocks_msg(msg) || s.fold_stops_msg(msg) || s.table_msg(msg) || s.rich_msg(msg) { return }
+    match move msg {
+        .Insert(t) => { s.composing = ""; s.edited_by_hand(s.docs[i].buf.insert(t)); s.suggest(t) }
+        .Compose(t) => if !s.vault.read_only { s.composing = move t }
+        .Enter => { if s.complete is .Some(_) { s.take_suggestion() } else { s.edited(s.docs[i].buf.newline()) } }
+        .Erase(m) => {
+            let sel = s.docs[i].buf.sel
+            let top = s.docs[i].layout.first_line()
+            // Would eat into folded properties.
+            if top > 0 && sel.anchor == sel.head && sel.head == (core.buffer.Pos { line: top, col: 0 }) && (m is .Left | .WordLeft | .LineStart) { return }
+            s.edited_by_hand(s.docs[i].buf.delete(m))
+            s.suggest("")
+        }
+        .TabKey(out) => { if s.complete is .Some(_) { s.take_suggestion() } else { s.edited(s.docs[i].buf.indent(out)) } }
+        .Go { to, extend } => {
+            if s.complete is .Some(c) && (to is .Up | .Down) {
+                let n = c.items.len()
+                let next = if to is .Down { (c.pick + 1) % n } else { (c.pick + n - 1) % n }
+                s.complete = .Some(Complete { pick: next, ..c.clone() })
+                return
+            }
+            s.complete = .None
+            s.slash = .None
+            match to {
+                .Up => s.vertical(false, extend, 0.0)
+                .Down => s.vertical(true, extend, 0.0)
+                m => { s.move_caret(m, extend); s.goal_x = .None; s.reveal(false) }
+            }
+        }
+        .Choose(k) => {
+            s.want_page = true
+            if s.complete.clone() is .Some(c) && k < c.items.len() { s.complete = .Some(Complete { pick: k, ..c }); s.take_suggestion() }
+        }
+        .Page { down, extend } => s.vertical(down, extend, s.page_h(s.focus) * 0.85)
+        .Drag { x, y, .. } => { if s.dragging { let p = s.place_at(x, y); s.point_to(p, x - s.text_x(s.docs[i].pane), true); s.reveal(false) } }
+        .Release => s.dragging = false
+        .SelectAll => {
+            s.docs[i].buf.select_all()
+            let top = s.docs[i].layout.first_line()
+            if top > 0 {
+                s.docs[i].buf.set_caret(core.buffer.Pos { line: top, col: 0 }, false)
+                s.docs[i].buf.move_to(.DocEnd, true)
+            }
+        }
+        .Copy => { let _ = s.keep_text(s.docs[i].buf.selected_text(), false) }
+        .Cut => {
+            let t = s.docs[i].buf.selected_text()
+            if s.keep_text(t, true) { s.edited(s.docs[i].buf.insert("")) }
+        }
+        _ => {}
+    }
+}
+
+/// Runs once per turn before drawing: autosave, then layout of what each pane shows.
+pub fn State.settle(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    if !s.compact() { s.drawer = false }
+    if s.sizing_files is .Some(d) && !s.can_size_sidebar(d.right) { s.sizing_files = .None }
+    if s.sizing_panes is .Some(d) && (!s.can_size_panes() || !s.valid_edge(d.edge)) { s.sizing_panes = .None }
+    if s.sizing_cols is .Some(d) && (!s.can_size_columns() || s.sized_tab(d.edge, d.path) is .None) { s.sizing_cols = .None }
+    if s.toast_until != 0 && s.now_ns > s.toast_until { s.toast = ""; s.toast_until = 0; s.toast_undo = false }
+    if s.marked_until != 0 && s.now_ns > s.marked_until { s.marked = ""; s.marked_until = 0 }
+    for i in 0..s.docs.len() {
+        if s.review.active && s.review.buffer.is_some() && s.vault.disk_path(s.docs[i].path) == s.review.query.path { continue }
+        if s.docs[i].dirty() && s.now_ns >= s.docs[i].edited_ns + AUTOSAVE_NS { s.save_doc(i, false) }
+    }
+    s.settle_tasks()
+    s.settle_picked()
+    s.found_rects.clear()
+    s.context_rects.clear()
+    s.pics.next_turn()
+    s.settle_viewer()
+    for pane in s.pane_ids() { if s.front(pane) is .Some(i) { s.settle_doc(i) } }
+    s.settle_maps()
+    s.settle_graph()
+    if s.panel is .Worktrees && s.review.active { s.settle_review() } else { s.review.active = false; s.settle_draft() }
+    s.settle_grab()
+    s.settle_slide()
+    s.place_bar()
+    s.settle_contents()
+    s.settle_links()
+    s.settle_discovery()
+    s.settle_tip()
+}
+
+/// Lays out what is on screen of tab `i`, then its caret and selection. Only the note with the
+/// keyboard shows Markdown, unless it is open for reading.
+priv fn State.settle_doc(mut s: State, i: u64) needs { ui.WindowHost, std.sys.Fs } {
+    s.show_caret(i)
+    let pane = s.docs[i].pane
+    let bottom = s.page_h(pane) + 200.0
+    let lay = std.mem.replace(mut s.docs[i].layout, Layout {})
+    lay.fold(!s.props_open(i))
+    lay.show_markdown(s.markdown)
+    lay.recolour(s.is_dark())
+    lay.rest(s.now_ns >= s.quiet_at)
+    // Another width, text size or font moves every line; the one the person looks at stays.
+    // Not a line without height: it is about to open below the start of its block, which stays.
+    let head = s.docs[i].buf.sel.head.line
+    let caret: Option<u64> = if i == s.cur && lay.lines[head].h > 0.0 { .Some(head) } else { .None }
+    let (still, still_y) = lay.anchor(s.docs[i].scroll - PAGE_TOP, s.page_h(pane), caret)
+    let at_top = s.docs[i].scroll == 0.0
+    let in_view = caret == .Some(still)
+    let lead = lay.lead
+    let resized = lay.resize(s.text_w(pane), s.zoom)
+    if lay.set_font(s.font) { resized = true }
+    if resized { lay.restack() }
+    lay.set_room(s.map_room(pane))
+    lay.set_title(s.docs[i].title, mut s.ruler)
+    if lay.lead != lead && !at_top { s.docs[i].scroll = std.num.max(0.0, s.docs[i].scroll + lay.lead - lead) }
+    // At the top the title pushes the page down instead.
+    if at_top { still_y += lay.lead - lead }
+    keep_below(mut s.docs[i].buf, lay.first_line())
+    lay.leave_by_hand(s.docs[i].buf)
+    if i == s.cur && lay.seat(s.docs[i].buf, s.docs[i].held) is .Some(p) { s.docs[i].buf.set_caret(p, false) }
+    if lay.tidy(s.docs[i].buf, s.docs[i].held) is .Some(p) { s.docs[i].buf.set_caret(p, false) }
+    let sel = s.docs[i].buf.sel
+    let (a, z) = if sel.anchor < sel.head { (sel.anchor, sel.head) } else { (sel.head, sel.anchor) }
+    let slot: Option<Slot> = if i == s.cur { s.slot() } else { .None }
+    lay.show_slot(slot)
+    let shows = i == s.cur && slot is .None && s.picked is .None && !s.docs[i].reading
+    if shows { lay.show_source(a.line, z.line + 1) } else { lay.show_source(0, 0) }
+    lay.show_live(s.docs[i].buf, if shows { lay.live_cell(s.docs[i].buf, s.docs[i].held) } else { .None }, mut s.ruler)
+    let aim = s.docs[i].aim
+    // The top of a note stays the top, as long as that leaves the caret in view.
+    if resized && at_top && in_view && aim is .None { aim = .Show }
+    s.docs[i].aim = .None
+    let back: Option<(u64, f32)> = if aim is .None { s.docs[i].back_at } else { .None }
+    // Without a window, words are not measured right yet.
+    if s.ruler.host != 0 || back is .None { s.docs[i].back_at = .None }
+    let path = s.docs[i].path.clone()
+    s.check_embeds(mut lay)
+    s.check_tasks(mut lay)
+    let renewed = resized && !at_top
+    // Again when an image or embed turned up, for its height, or when that pushed the caret out of view.
+    for _ in 0..8 {
+        let from = s.docs[i].scroll - PAGE_TOP
+        let (shift, _, _) = lay.place(s.docs[i].buf, mut s.ruler, from, from + bottom)
+        s.docs[i].scroll = s.docs[i].scroll + shift
+        let again = s.look_up_pictures(path, mut lay)
+        if s.look_up_embeds(path, mut lay, mut renewed) { again = true }
+        if s.look_up_tasks(path, mut lay, mut renewed) { again = true }
+        if aim != .None {
+            lay.ensure(s.docs[i].buf, mut s.ruler, sel.head.line)
+            let c = lay.caret(s.docs[i].buf.line(sel.head.line), sel.head.line, sel.head.col, mut s.ruler)
+            let (y, h) = lay.caret_span(sel.head.line, c, s.page_h(pane))
+            let to = aimed(s.docs[i].scroll, y, h, s.page_h(pane), lay.height(), aim is .Center)
+            if to != s.docs[i].scroll { again = true }
+            s.docs[i].scroll = to
+        }
+        if back is .Some((n, y)) {
+            let to = std.num.max(0.0, lay.tops[std.num.min(n, lay.lines.len() - 1)] - y + PAGE_TOP)
+            if to != s.docs[i].scroll { again = true }
+            s.docs[i].scroll = to
+        }
+        if !again { break }
+    }
+    let turned = std.mem.replace(mut lay.turned, false) && !(aim is .Center)
+    if back is .None && (turned || (renewed && aim is .None)) { s.docs[i].scroll = in_reach(lay.tops[still] - still_y + PAGE_TOP, lay.height(), s.page_h(pane)) }
+    if turned && aim is .Show {
+        let c = lay.caret(s.docs[i].buf.line(sel.head.line), sel.head.line, sel.head.col, mut s.ruler)
+        let (y, h) = lay.caret_span(sel.head.line, c, s.page_h(pane))
+        s.docs[i].scroll = aimed(s.docs[i].scroll, y, h, s.page_h(pane), lay.height(), false)
+    }
+    let from = s.docs[i].scroll - PAGE_TOP
+    s.docs[i].scroll = s.docs[i].scroll + lay.settle(s.docs[i].buf, mut s.ruler, from, from + bottom)
+    lay.put_off_embeds()
+    let top = s.docs[i].scroll - PAGE_TOP
+    lay.ensure(s.docs[i].buf, mut s.ruler, sel.head.line)
+    let c = lay.caret(s.docs[i].buf.line(sel.head.line), sel.head.line, sel.head.col, mut s.ruler)
+    let spot = lay.cell_spot(s.docs[i].buf, s.docs[i].held)
+    s.docs[i].cell_rect = .None
+    if spot is .Some(q) && q.inside() && !lay.lines[q.to.0].cells.is_empty() {
+        if !s.docs[i].reading { s.docs[i].cell_rect = lay.cell_rect(q.to.0, q.to.1, q.to.1) }
+        c = lay.cell_caret(s.docs[i].buf.line(q.to.0), q.to.0, q.to.1, sel.head.col, mut s.ruler)
+    }
+    s.docs[i].caret = ui.Rect { x: c.x + lay.lines[sel.head.line].inset, y: lay.tops[sel.head.line] + c.y, w: 2.0, h: c.h }
+    let from = lay.line_at(std.num.max(0.0, top))
+    let to = lay.line_at(top + bottom)
+    for n in from..std.num.min(to + 1, lay.lines.len()) { for p in lay.lines[n].pics { s.pics.want(p.id, p.w) }; s.want_embedded(lay, n) }
+    let rects: Vec<ui.Rect> = []
+    if spot is .Some(q) && !q.inside() { lay.range_rects(q.range(), from, to, mut rects) }
+    else if a != z {
+        let whole = if spot is .None { lay.snapped(s.docs[i].buf) } else { sel }
+        let (a, z) = if whole.anchor < whole.head { (whole.anchor, whole.head) } else { (whole.head, whole.anchor) }
+        select_rects(lay, s.docs[i].buf, a, z, from, to, mut s.ruler, mut rects)
+    }
+    s.docs[i].sel_rects = move rects
+    if i == s.cur { let rects: Vec<ui.Rect> = []; s.context_rects(i, lay, from, to, mut s.ruler, mut rects); s.context_rects = move rects }
+    if s.panel is .Find && i == s.cur {
+        for k in 0..s.found.len() {
+            let f = s.found[k]
+            if f.head.line < from || f.head.line > to { continue }
+            select_rects(lay, s.docs[i].buf, f.anchor, f.head, from, to, mut s.ruler, mut s.found_rects)
+        }
+    }
+    s.docs[i].layout = move lay
+}
+
+/// Finds the images that `lay`, with text of the note at `from`, met for the first time. True if any is to be shown.
+pub fn State.look_up_pictures(mut s: State, from: str, mut lay: Layout) -> bool needs { std.sys.Fs } {
+    if lay.unknown.is_empty() { return false }
+    let any = false
+    for (n, target) in std.mem.replace(mut lay.unknown, []) {
+        let found: Option<Found> = .None
+        if s.vault.picture(target, from) is .Some(path) { found = s.pics.open(s.vault.folder(), path) }
+        if found is .Some(_) { any = true }
+        lay.know_picture(n, target, found)
+    }
+    any
+}
+
+/// Moves the caret and selection out of the folded lines above `top`.
+priv fn keep_below(mut b: core.buffer.Buffer, top: u64) {
+    let sel = b.sel
+    let at = core.buffer.Pos { line: top, col: 0 }
+    if sel.anchor < at {
+        b.set_caret(at, false)
+        if sel.head > at { b.set_caret(sel.head, true) }
+    } else if sel.head < at {
+        b.set_caret(at, sel.anchor != at)
+    }
+}
+
+priv fn select_rects(lay: Layout, b: core.buffer.Buffer, a: core.buffer.Pos, z: core.buffer.Pos, from: u64, to: u64, mut r: Ruler, mut out: Vec<ui.Rect>) needs { ui.WindowHost } {
+    for n in std.num.max(a.line, from)..std.num.min(z.line, to) + 1 {
+        if n >= lay.lines.len() || !lay.lines[n].ready { continue }
+        let line = b.line(n)
+        if !lay.lines[n].cells.is_empty() {
+            let one = a.line == z.line && lay.column_of(n, a.col) == lay.column_of(n, z.col) && a.col > 0
+            if one { lay.cell_rects(line, n, a.col, z.col, mut r, mut out) }
+            else if n < z.line || z.col > 0 { out.push(ui.Rect { x: 0.0, y: lay.tops[n], w: lay.lines[n].wide, h: lay.lines[n].h }) }
+            continue
+        }
+        let c0 = if n == a.line { a.col } else { 0 }
+        let c1 = if n == z.line { z.col } else { line.len() }
+        let p = lay.caret(line, n, c0, mut r)
+        let q = lay.caret(line, n, c1, mut r)
+        let tail: f32 = if n < z.line { 6.0 } else { 0.0 }
+        let inset = lay.lines[n].inset
+        for k in 0..lay.lines[n].rows.len() {
+            let row = lay.lines[n].rows[k]
+            // A selected image or embed has an edge around it.
+            if row.to > 0 {
+                let w = lay.lines[n].pic_end(row.y)
+                if c0.to_u32() < row.to && c1.to_u32() > row.to { out.push(ui.Rect { x: inset - 4.0, y: lay.tops[n] + row.y + PIC_PAD - 4.0, w: w + 8.0, h: row.h - PIC_PAD * 2.0 + 8.0 }) }
+                continue
+            }
+            if row.y < p.y || row.y > q.y { continue }
+            let right: f32 = if row.end > row.first { let g = lay.lines[n].segs[row.end.to_u64() - 1]; g.x + g.w } else { 0.0 }
+            let x0 = if row.y == p.y { p.x } else { 0.0 }
+            let x1 = if row.y == q.y { q.x + tail } else { right }
+            if x1 > x0 { out.push(ui.Rect { x: x0 + inset, y: lay.tops[n] + row.y, w: x1 - x0, h: std.num.min(row.h, lay.lines[n].h - row.y) }) }
+        }
+    }
+}

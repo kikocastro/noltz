@@ -1,0 +1,150 @@
+/// Coalesce exact file hints. Keep the full walk for wake, overflow, unknown paths and periodic repair.
+/// `State.reread` finds out what, so a lost, late or needless event costs time and never a note.
+namespace app
+
+/// One look after a burst goes quiet, so that a file being replaced is not caught half-way..
+priv const SETTLE_NS: u64 = 100_000_000
+/// ..and one a second while it lasts.
+priv const BURST_NS: u64 = 1_000_000_000
+/// How often to look when events work, in case one was lost.
+priv const SAFETY_NS: u64 = 60_000_000_000
+/// How often to look without events, in front and behind.
+priv const FRONT_NS: u64 = 3_000_000_000
+priv const BEHIND_NS: u64 = 15_000_000_000
+priv const RETRY_NS: u64 = 30_000_000_000
+/// The clock on the wall gains this much on `now_ns` only if the Mac slept, or was set.
+priv const SLEPT_NS: i64 = 2_000_000_000
+
+pub extern service MacFolder {
+    fn is_local(path: [u8]) -> bool = "noltz_folder_is_local"
+}
+
+pub linear struct Watcher {
+    /// `.None` while there are no events, and the folder is polled.
+    pub live: Option<watch.Watch> = .None
+    /// The folder watched or polled.
+    pub dir: str = ""
+    pub scans: u64 = 0
+    pub last_refresh_ns: u64 = 0
+    priv pending: Vec<str> = []
+    priv full: bool = false
+    /// False never asks for events, as on a network volume.
+    pub events: bool = true
+    /// Found changes that no event had announced: events cannot be relied on in this folder.
+    pub deaf: bool = false
+    /// Look at once: a new folder, the window came to the front, or the Mac woke.
+    priv now_please: bool = false
+    /// When the first and last events not yet looked into arrived.
+    priv first_ns: Option<u64> = .None
+    priv last_ns: u64 = 0
+    priv scan_ns: u64 = 0
+    priv retry_ns: u64 = 0
+    priv front: bool = false
+    priv wall_gap: Option<i64> = .None
+}
+
+/// Called on every turn of the main loop. Never blocks. `wall_ns` is the time on the wall.
+pub fn Watcher.turn(mut w: Watcher, mut s: State, front: bool, wall_ns: i64) needs { ui.WindowHost, MacFolder, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let now = s.now_ns
+    let dir = s.vault.folder()
+    if dir != w.dir {
+        w.stop()
+        w.dir = move dir
+        w.deaf = false
+        w.first_ns = .None
+        w.start(now)
+        // Changes since the vault was read, before the events began.
+        w.now_please = true
+    } else if w.live is .None && now >= w.retry_ns {
+        w.start(now)
+        if w.live is .Some(_) { w.now_please = true }
+    }
+    w.listen(now)
+    if front && !w.front { w.now_please = true }
+    w.front = front
+    let gap = wall_ns - now.to_i64()
+    if w.wall_gap is .Some(was) && gap > was + SLEPT_NS { w.now_please = true }
+    w.wall_gap = .Some(gap)
+
+    // Never mid-word.
+    if s.has_doc() && now <= s.docs[s.cur].edited_ns + 1_000_000_000 { return }
+    let told = if w.first_ns is .Some(first) { now >= w.last_ns + SETTLE_NS || now >= first + BURST_NS } else { false }
+    let every = if w.live is .Some(_) && !w.deaf { SAFETY_NS } else if front { FRONT_NS } else { BEHIND_NS }
+    if !w.now_please && !told && now <= w.scan_ns + every { return }
+    let hinted = w.now_please || w.first_ns is .Some(_)
+    // Cleared first: whatever changes from here on sends its own event.
+    let files = std.mem.replace(mut w.pending, [])
+    if w.full || w.now_please || !told || now > w.scan_ns + every { files.clear() }
+    w.full = false
+    w.now_please = false
+    w.first_ns = .None
+    w.scan_ns = now
+    w.scans += 1
+    let start = std.perf.now_ns()
+    let result = s.reread_paths(files)
+    w.last_refresh_ns = std.perf.now_ns() - start
+    match result {
+        .Some(changed) => if changed && !hinted && w.live is .Some(_) { w.deaf = true }
+        .None => w.fail_over(now + RETRY_NS)
+    }
+}
+
+/// Goes back to polling, and tries for events again at `retry_ns`.
+priv fn Watcher.fail_over(mut w: Watcher, retry_ns: u64) needs { std.sys.Fs } {
+    w.stop()
+    w.retry_ns = retry_ns
+}
+
+priv fn Watcher.start(mut w: Watcher, now: u64) needs { MacFolder, std.sys.Fs } {
+    w.retry_ns = now + RETRY_NS
+    if !w.events || !MacFolder.is_local(w.dir) { return }
+    // The vault skips these too. `coalesce_ms` is 0 because `turn` does the waiting.
+    let opened = try watch.Watch.open(watch.Config { ignore: [".*", "node_modules"], coalesce_ms: 0, gitignore: false })
+    match move opened {
+        .Ok(got) => {
+            if got.attach(w.dir) is .Some(_) { w.put(.Some(move got)) } else { watch.Watch.close(move got) }
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Takes in the events that are waiting.
+priv fn Watcher.listen(mut w: Watcher, now: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let got = std.mem.replace(mut w.live, .None)
+    let .Some(live) = move got else { return }
+    let events: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    let broken = false
+    if (try live.next_batch(mut events, 0)) is .Err(_) { broken = true }
+    let _ = live.take_overflow(mut lost)
+    // Moving or deleting the folder itself ends its events.
+    let ended = broken || live.count() == 0
+    w.put(.Some(move live))
+    if ended || !lost.is_empty() { w.full = true }
+    for e in events {
+        if w.full { break }
+        if w.pending.contains(e.path) { continue }
+        if w.pending.len() >= 64 { w.full = true; break }
+        w.pending.push(e.path.clone())
+    }
+    if ended || events.len() > 0 || lost.len() > 0 {
+        if w.first_ns is .None { w.first_ns = .Some(now) }
+        w.last_ns = now
+    }
+    // At once, as another folder may already be in its place.
+    if ended { w.fail_over(now) }
+}
+
+/// Ends the events and frees what they used. Calling it again does nothing.
+pub fn Watcher.stop(mut w: Watcher) needs { std.sys.Fs } { w.put(.None) }
+
+/// Puts `live` in place of the events there are, which end.
+pub fn Watcher.put(mut w: Watcher, move live: Option<watch.Watch>) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut w.live, move live)
+    if move old is .Some(had) { watch.Watch.close(move had) }
+}
+
+pub fn Watcher.close(move w: Watcher) needs { std.sys.Fs } {
+    let Watcher { live, .. } = move w
+    if move live is .Some(had) { watch.Watch.close(move had) }
+}

@@ -1,0 +1,467 @@
+/// Mind maps, held to what the tests of the Obsidian plugin say: the notes and settings here are theirs.
+namespace core.mindmap
+
+/// A graph from a block and notes as `(path, properties)`. Links lead to notes by file name.
+priv fn build(block: str, notes: Vec<(str, str)>) -> (Config, Graph) fails { Bad } {
+    let c = read(block)?
+    let paths = [n.0.clone() for n in notes]
+    let g = collect(c, paths, { i => parse(notes[i].1) ?? .Null })?
+    g.connect(c) { key, _ =>
+        let hit: Option<str> = .None
+        for n in notes { if hit is .None && base_of(n.0) == key { hit = .Some(n.0.clone()) } }
+        hit
+    }
+    (move c, move g)
+}
+
+priv fn at(g: Graph, path: str) -> Node { match g.find(path) { .Some(i) => g.nodes[i].clone(), .None => g.nodes[g.nodes.len()].clone() } }
+
+priv fn parent(g: Graph, path: str) -> str { match at(g, path).parent { .Some(p) => g.nodes[p].path.clone(), .None => "-" } }
+
+priv fn paths(g: Graph, on: Vec<bool>) -> str { std.text.join([g.nodes[i].path.clone() for i in 0..on.len() if on[i]], " ") }
+
+priv fn names(g: Graph, some: Vec<u64>) -> str { std.text.join([g.nodes[i].path.clone() for i in some], " ") }
+
+priv fn pick(prop: str, values: Vec<str>) -> Vec<Picked> { [Picked { prop: prop.clone(), values: values.clone() }] }
+
+priv fn why(block: str) -> str { let _ = read(block) catch { Bad { why, .. } => return why.clone() }; "fine" }
+
+priv fn shut(some: Vec<str>) -> Set<str> { let s: Set<str> = Set.new(); for p in some { let _ = s.insert(p.clone()) }; s }
+
+test "values keep their kind, dates stay text, and numbers read as in JavaScript" {
+    let v = parse("a: 1.0\nb: 0.5\nc: 2026-06-09\nd: yes\ne: true\nf:\ng: ''\nh: [x, 2]\ni: {j: {k: deep}}\n")?
+    assert v.get("a").text() == "1"
+    assert v.get("b").text() == "0.5"
+    assert v.get("c").text() == "2026-06-09"
+    assert v.get("d").text() == "yes"
+    assert v.get("e").text() == "true"
+    assert v.get("f").is_null()
+    assert v.get("g") == .Text("")
+    assert v.get("h").text() == ""
+    assert v.at("i.j.k").text() == "deep"
+    assert v.at("h.1").text() == "2"
+    assert v.at("i.x.k").is_null()
+}
+
+test "an alias that grows without end is refused" {
+    let bomb = "a: &a [x,x,x,x,x,x,x,x,x,x]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\nd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c,*c]\ne: [*d,*d,*d,*d,*d,*d,*d,*d,*d,*d]\n"
+    assert why(bomb) == "too much to read"
+}
+
+test "the properties of a note, also with Windows line ends" {
+    assert fields_of("---\r\ntitle: Ação\r\ndeep:\r\n  x: 1\r\n---\r\nbody\r\n").at("deep.x").text() == "1"
+    assert fields_of("---\ntitle: Ação\n---\n").get("title").text() == "Ação"
+    assert fields_of("title: no\n") == .Map([])
+    assert fields_of("---\ntitle: never closed\n") == .Map([])
+    assert fields_of("---\na: [broken\n---\n") == .Map([])
+    assert fields_of("---\n---\nx") == .Map([])
+    assert fields_of("") == .Map([])
+}
+
+test "links are read by the name of the note they lead to" {
+    assert link_name(.Text("[[Note|alias]]")) == "Note"
+    assert link_name(.Text("[[Note#heading]]")) == "Note"
+    assert link_name(.Text("Just a title")) == "Just a title"
+    assert link_name(.Text("  spaced  ")) == "spaced"
+    assert link_name(.Text("[[ Inner Space ]]")) == "Inner Space"
+    assert link_name(.Null) == ""
+    assert link_name(.Num(42.0)) == "42"
+}
+
+test "fields as text and as lists" {
+    let f = parse("tags: ['[[A|x]]', '[[B#h]]', '', null]\ngoal: '[[Goal A]]'\nzero: 0\nempty: ''\n")?
+    assert field_text(f, "tags") == "A, B, , "
+    assert field_list(f, "tags") == ["A", "B"]
+    assert field_text(f, "goal") == "Goal A"
+    assert field_text(f, "") == ""
+    assert field_text(f, "zero") == "0"
+    assert field_list(f, "empty").is_empty()
+    assert field_list(f, "nothing").is_empty()
+}
+
+test "numbers" {
+    assert number(.Text("42")) == .Some(42.0)
+    assert number(.Num(7.0)) == .Some(7.0)
+    assert number(.Null) is .None
+    assert number(.Text("")) is .None
+    assert number(.Text("abc")) is .None
+    assert number(.Text("0")) == .Some(0.0)
+}
+
+test "lists are counted by the text in brackets, or whole" {
+    let b = Bars { field: "d" }
+    assert count_kinds(parse("d: [Acme (client), X (client), Y (prospect)]")?, b) == [("client", 2), ("prospect", 1)]
+    assert count_kinds(parse("d: [Alpha, alpha]")?, b) == [("alpha", 2)]
+    assert count_kinds(parse("d: []")?, b).is_empty()
+    assert count_kinds(parse("d: [a (x), '', b (x)]")?, b) == [("x", 2)]
+    assert count_kinds(parse("d: [Acme (client), Acme (client)]")?, Bars { field: "d", whole: true }) == [("acme (client)", 2)]
+    assert count_kinds(parse("d: ['A (b) c', 'A (b) (c d) ', 'A ()']")?, b) == [("a ()", 1), ("a (b) c", 1), ("c d", 1)]
+}
+
+test "colours of kinds" {
+    assert kind_color("client", 0, .None) == "#2ecc71"
+    assert kind_color("prospect", 5, .None) == "#f39c12"
+    assert kind_color("trial", 2, .None) == "#3498db"
+    assert kind_color("mystery", 1, .None) == COLORS[1]
+    assert kind_color("mystery", COLORS.len(), .None) == COLORS[0]
+    assert kind_color("client", 0, .Some([("client", "#abcdef")])) == "#abcdef"
+    assert kind_color("prospect", 1, .Some([("client", "#abcdef")])) == COLORS[1]
+}
+
+test "text wraps by the number of letters" {
+    let lines = wrap("one two three four five six", 80.0, 14.0, 5)
+    assert lines.len() > 1
+    assert std.text.join(lines, " ") == "one two three four five six"
+    assert wrap("a b c d e f g h i j k l m n o p", 20.0, 14.0, 3).len() == 3
+    assert wrap("hi", 200.0, 14.0, 4) == ["hi"]
+    assert wrap("", 100.0, 12.0, 2).is_empty()
+    assert wrap("   ", 100.0, 12.0, 2).is_empty()
+    // A long first word leaves an empty line above itself, as in the plugin.
+    assert wrap("abcdefghijkl", 20.0, 14.0, 3) == ["", "abcdefghijkl"]
+    // Letters are counted as JavaScript does, so accents are one each and emoji two.
+    assert wrap("ação ação", 60.0, 12.0, 3) == ["ação ação"]
+    assert units("é😀") == 3
+    assert is_clipped("a b c d e f g h i j k l m n o p", wrap("a b c d e f g h i j k l m n o p", 20.0, 14.0, 3))
+    assert !is_clipped("one  two", wrap("one  two", 200.0, 14.0, 3))
+}
+
+test "folders" {
+    assert in_folder("plan/a.md", "plan")
+    assert in_folder("plan/sub/a.md", "plan")
+    assert in_folder("anything/x.md", "")
+    assert in_folder("plan/a.md", "/plan/")
+    assert !in_folder("planning/x.md", "plan")
+}
+
+test "what a level keeps" {
+    let nothing: Vec<Pair> = [Pair { key: "parentId", value: .Null }]
+    assert matches(parse("parentId:")?, nothing)
+    assert matches(parse("parentId: ''")?, nothing)
+    assert matches(parse("a: 1")?, nothing)
+    assert !matches(parse("parentId: '[[Parent]]'")?, nothing)
+    assert matches(parse("status: '[[wip]]'")?, [Pair { key: "status", value: .Text("wip") }])
+    assert !matches(parse("status: done")?, [Pair { key: "status", value: .Text("wip") }])
+    assert matches(parse("customFields: {kind: lead}")?, [Pair { key: "customFields.kind", value: .Text("lead") }])
+    assert matches(parse("n: 1")?, [Pair { key: "n", value: .Num(1.0) }])
+    assert matches(parse("a: 1")?, [])
+}
+
+test "names are in the order of localeCompare" {
+    let v: Vec<str> = ["b", "a", "B", "A", "é", "e", "f", "10", "2", "_x", "a b", "ab", "a-b", "Z"]
+    sort_names(mut v)
+    assert std.text.join(v, "|") == "_x|10|2|a|A|a b|a-b|ab|b|B|e|é|f|Z"
+}
+
+test "a block says what it lacks" {
+    assert why("") == "config needs a non-empty `levels:` list."
+    assert why("levels: []") == "config needs a non-empty `levels:` list."
+    assert why("levels: [{id: a, from: a}]") == "fine"
+    assert why("levels: [{id: a}]").contains("from")
+    let line = { let r = try read("title: x\nlevels: [\n"); if r is .Err(e) { e.line } else { 0 } }
+    assert line > 0
+}
+
+test "every setting has its default" {
+    let c = read("levels:\n  - {id: a, from: x}\n")?
+    assert c.sizes == Sizes { card_w: 270.0, least_h: 44.0, col_gap: 150.0, row_gap: 12.0, top: 64.0, title_lines: 2, sub_lines: 1 }
+    assert c.height == 900.0 && c.width == 1.0 && c.mode == .Map
+    assert !c.in_context && !c.all_fields && c.gantt is .None && c.kanban is .None
+    let d = read("height: 400\nwidth: 80%\nview: kanban\nlayout: {cardWidth: 200, rowGap: 4, titleLines: 3, subLines: 3}\nlevels:\n  - {id: a, from: x}\ngantt: {start: s, end: e, density: comfortable, scale: week, groupRows: false}\nkanban: {groupBy: status}\n")?
+    assert d.height == 400.0 && d.width == 0.8 && d.mode == .Kanban
+    assert d.sizes == Sizes { card_w: 200.0, row_gap: 4.0, title_lines: 3, sub_lines: 3 }
+    let .Some(g) = d.gantt else { assert false; return }
+    assert g.scale == .Week && g.large && !g.grouped && g.by_start && g.labels && g.status == "status"
+}
+
+test "a width is a share, however it is written" {
+    for t in ["80%", "'80%'", "80", "' 80 % '"] { assert read("width: $t\nlevels: [{id: a, from: a}]")?.width == 0.8 }
+    for t in ["wide", "0", "-5%", "''"] { assert read("width: $t\nlevels: [{id: a, from: a}]")?.width == 1.0 }
+}
+
+test "notes come from the level's folder and those in it" {
+    let (_, g) = build("levels: [{id: lv, from: area}]", [("area/Direct.md", ""), ("area/sub/Nested.md", ""), ("other/Outside.md", ""), ("areaX/NotChild.md", "")])?
+    assert names(g, g.levels[0]) == "area/Direct.md area/sub/Nested.md"
+}
+
+test "a note is in the first level that takes it" {
+    let (_, g) = build("levels: [{id: all, from: ''}, {id: shared, from: shared}]", [("shared/Note.md", ""), ("loose/Other.md", "")])?
+    assert names(g, g.levels[0]) == "loose/Other.md shared/Note.md"
+    assert g.levels[1].is_empty()
+}
+
+test "a card shows the fields it is told to" {
+    let block = "levels: [{id: lv, from: c, card: {title: title, sub: kpi, meta: [status, owner, blank], progress: progress, labels: [kind, blank, stage]}}]"
+    let (_, g) = build(block, [("c/Note.md", "title: Real\nkpi: north star\nstatus: wip\nowner: '[[Alice|A]]'\nblank: ''\nprogress: '42'\nkind: driver\nstage: now"), ("c/None.md", "title: ''\nprogress: soon")])?
+    let n = at(g, "c/Note.md")
+    assert n.title == "Real" && n.sub == "north star" && n.meta == "wip  ·  Alice" && n.progress == .Some(42.0)
+    // A tag keeps the colour of its place in the list.
+    assert n.tags == [Tag { text: "driver", color: COLORS[0].clone() }, Tag { text: "now", color: COLORS[2].clone() }]
+    let e = at(g, "c/None.md")
+    assert e.title == "None" && e.progress is .None && e.tags.is_empty() && e.bars.is_empty()
+}
+
+test "bars take their colours from the block, then from the palette" {
+    let (_, g) = build("levels: [{id: lv, from: c, card: {bars: {field: stage, category: value, colors: {lead: '#111111'}}}}]", [("c/Note.md", "stage: [Lead (north), Lead (north), Won, lead]")])?
+    assert at(g, "c/Note.md").bars == [Bar { name: "lead (north)", count: 2, color: COLORS[0].clone() }, Bar { name: "lead", count: 1, color: "#111111" }, Bar { name: "won", count: 1, color: COLORS[2].clone() }]
+}
+
+test "levels take their colours in turn" {
+    let (_, g) = build("levels: [{id: a, from: a, color: '#abcdef'}, {id: b, from: b}]", [("a/A.md", ""), ("b/B.md", "")])?
+    assert at(g, "a/A.md").color == "#abcdef"
+    assert at(g, "b/B.md").color == COLORS[1]
+}
+
+test "a note's place counts the notes its level leaves out" {
+    let (_, g) = build("levels: [{id: lv, from: s, where: {parentId: null}}]", [("s/Bravo.md", ""), ("s/Alpha.md", "parentId: '[[X]]'")])?
+    assert g.find("s/Alpha.md") is .None
+    assert at(g, "s/Bravo.md").order == 1
+}
+
+priv const PAIR: str = "levels: [{id: P, from: p}, {id: C, from: c}]\n"
+
+test "a link leads where a click on it would, then to a file name, a title or an id" {
+    let c = read("${PAIR}edges: [{from: P, to: C, via: up}]")?
+    for (up, resolves) in [("[[known]]", true), ("[[Parent]]", false), ("[[Friendly Title]]", false), ("p-1", false)] {
+        let g = collect(c, ["p/Parent.md", "c/Child.md"], { i => if i == 0 { parse("title: Friendly Title\nid: p-1") ?? .Null } else { parse("up: '$up'") ?? .Null } })?
+        g.connect(c) { key, from => if resolves && key == "known" && from == "c/Child.md" { .Some("p/Parent.md") } else { .None } }
+        assert parent(g, "c/Child.md") == "p/Parent.md"
+    }
+    // A note of another level is no answer.
+    let g = collect(c, ["p/Parent.md", "c/Child.md", "c/Other.md"], { i => if i == 1 { parse("up: '[[Parent]]'") ?? .Null } else { .Null } })?
+    g.connect(c) { _, _ => .Some("c/Other.md") }
+    assert parent(g, "c/Child.md") == "p/Parent.md"
+}
+
+test "a list links to every note it names, the first as the main parent" {
+    let (_, g) = build("levels: [{id: g, from: g}, {id: p, from: p}]\nedges: [{from: g, to: p, via: goals}]", [("g/A.md", ""), ("g/B.md", ""), ("p/P.md", "goals: ['[[A]]', '[[B]]', '[[A]]']")])?
+    assert names(g, at(g, "p/P.md").parents) == "g/A.md g/B.md"
+    assert parent(g, "p/P.md") == "g/A.md"
+}
+
+test "a reverse link is read from the parent" {
+    let notes: Vec<(str, str)> = [("p/Parent.md", "children: '[[Child]]'"), ("c/Child.md", "")]
+    let (_, g) = build("${PAIR}edges: [{from: P, to: C, via: children, reverse: true}]", notes)?
+    assert parent(g, "c/Child.md") == "p/Parent.md"
+    let (_, h) = build("${PAIR}edges: [{from: P, to: C, via: children}]", notes)?
+    assert at(h, "c/Child.md").parents.is_empty()
+}
+
+test "a link can be inside a field" {
+    let (_, g) = build("${PAIR}edges: [{from: P, to: C, via: customFields.serves}]", [("p/Goal.md", ""), ("c/Proj.md", "customFields: {serves: '[[Goal]]'}")])?
+    assert parent(g, "c/Proj.md") == "p/Goal.md"
+}
+
+test "secondary links make no main parent, and a main link wins over one" {
+    let notes: Vec<(str, str)> = [("p/A.md", ""), ("p/B.md", ""), ("c/C.md", "soft: ['[[A]]', '[[B]]']\nsolid: '[[B]]'")]
+    let (_, g) = build("${PAIR}edges: [{from: P, to: C, via: soft, secondary: true}, {from: P, to: C, via: solid}]", notes)?
+    assert at(g, "p/A.md").kids[0].secondary
+    assert !at(g, "p/B.md").kids[0].secondary
+    assert parent(g, "c/C.md") == "p/B.md"
+    assert names(g, at(g, "c/C.md").parents) == "p/A.md p/B.md"
+    let (_, h) = build("${PAIR}edges: [{from: P, to: C, via: solid}, {from: P, to: C, via: solid, secondary: true}]", notes)?
+    assert !at(h, "p/B.md").kids[0].secondary
+    let (_, only) = build("${PAIR}edges: [{from: P, to: C, via: soft, secondary: true}]", notes)?
+    assert parent(only, "c/C.md") == "-"
+}
+
+test "a note is no parent of itself, and unknown levels link nothing" {
+    let (_, g) = build("levels: [{id: a, from: a}]\nedges: [{from: a, to: a, via: self}, {from: ghost, to: a, via: x}]", [("a/n.md", "self: '[[n]]'\nx: '[[n]]'")])?
+    assert at(g, "a/n.md").parents.is_empty()
+}
+
+priv const CHAIN: str = "levels:\n  - {id: goals, from: g, card: {title: title}}\n  - {id: projects, from: p, card: {title: title, meta: [status]}}\n  - {id: tasks, from: t, card: {title: title, meta: [status]}}\nedges:\n  - {from: goals, to: projects, via: goal}\n  - {from: projects, to: tasks, via: project}\nfilter: [status]\n"
+
+priv fn chain() -> (Config, Graph) fails { Bad } {
+    build(CHAIN, [("g/G.md", "title: G"), ("p/P1.md", "goal: '[[G]]'\nstatus: wip"), ("p/P2.md", "goal: '[[G]]'\nstatus: done"), ("t/T1.md", "project: '[[P1]]'\nstatus: wip"), ("t/T2.md", "project: '[[P1]]'\nstatus: done"), ("t/T3.md", "project: '[[P2]]'\nstatus: wip")])?
+}
+
+test "a closed branch hides what is under it" {
+    let (c, g) = chain()?
+    assert paths(g, g.visible(c, shut(["p/P1.md"]), [])) == "g/G.md p/P1.md p/P2.md t/T3.md"
+    assert paths(g, g.visible(c, shut(["t/T1.md", "ghost"]), [])) == "g/G.md p/P1.md p/P2.md t/T1.md t/T2.md t/T3.md"
+}
+
+test "only the main parent hides a note" {
+    let (c, g) = build("levels: [{id: tops, from: top}, {id: kids, from: kid}]\nedges: [{from: tops, to: kids, via: children, reverse: true}]", [("top/A.md", "children: ['[[C]]']"), ("top/B.md", "children: ['[[C]]']"), ("kid/C.md", "")])?
+    assert parent(g, "kid/C.md") == "top/A.md"
+    assert paths(g, g.visible(c, shut(["top/B.md"]), [])) == "top/A.md top/B.md kid/C.md"
+    assert paths(g, g.visible(c, shut(["top/A.md"]), [])) == "top/A.md top/B.md"
+}
+
+test "a filter hides a note and its branch, and spares those without the field" {
+    let (c, g) = chain()?
+    assert paths(g, g.visible(c, shut([]), pick("status", ["done"]))) == "g/G.md p/P2.md"
+    assert paths(g, g.visible(c, shut([]), pick("status", ["wip", "done"]))) == "g/G.md p/P1.md p/P2.md t/T1.md t/T2.md t/T3.md"
+    assert paths(g, g.visible(c, shut([]), pick("status", []))) == "g/G.md p/P1.md p/P2.md t/T1.md t/T2.md t/T3.md"
+    // A property the block does not filter by counts for nothing.
+    assert paths(g, g.visible(c, shut([]), pick("title", ["none"]))) == "g/G.md p/P1.md p/P2.md t/T1.md t/T2.md t/T3.md"
+}
+
+test "a note must pass the filter of every property" {
+    let (c, g) = build("levels: [{id: items, from: i}]\nfilter: [status, team]", [("i/Match.md", "status: wip\nteam: core"), ("i/WrongTeam.md", "status: wip\nteam: ops"), ("i/WrongStatus.md", "status: done\nteam: core"), ("i/Link.md", "status: '[[wip]]'\nteam: core")])?
+    assert paths(g, g.visible(c, shut([]), [Picked { prop: "status", values: ["wip"] }, Picked { prop: "team", values: ["core"] }])) == "i/Link.md i/Match.md"
+}
+
+test "a filter can keep what is above and under a match" {
+    let block = "levels: [{id: top, from: tasks, where: {parentId: null}, card: {title: title}}, {id: sub, from: tasks, card: {title: title}}]\nedges: [{from: top, to: sub, via: parentId}]\nfilter: [tags]\n"
+    let notes: Vec<(str, str)> = [
+        ("tasks/rearch.md", "id: p-rearch\nparentId: ''\ntags: [product]"), ("tasks/rearch-a11y.md", "id: t-a11y\nparentId: p-rearch\ntags: [frontend]")
+        ("tasks/rearch-tokens.md", "id: t-tokens\nparentId: p-rearch"), ("tasks/dns.md", "id: t-dns\nparentId: ''\ntags: [devops]")
+    ]
+    let (c, g) = build("${block}filterKeepsHierarchy: true", notes)?
+    assert paths(g, g.visible(c, shut([]), pick("tags", ["product"]))) == "tasks/rearch.md tasks/rearch-a11y.md tasks/rearch-tokens.md"
+    assert paths(g, g.visible(c, shut([]), pick("tags", ["frontend"]))) == "tasks/rearch.md tasks/rearch-a11y.md tasks/rearch-tokens.md"
+    assert paths(g, g.visible(c, shut(["tasks/rearch.md"]), pick("tags", ["product"]))) == "tasks/rearch.md"
+    assert paths(g, g.visible(c, shut(["tasks/ghost.md"]), pick("tags", []))) == "tasks/dns.md tasks/rearch.md tasks/rearch-a11y.md tasks/rearch-tokens.md"
+    let (d, h) = build(block, notes)?
+    assert paths(h, h.visible(d, shut([]), pick("tags", ["product"]))) == "tasks/rearch.md tasks/rearch-tokens.md"
+}
+
+test "notes that are each other's parent end no loop badly" {
+    for keeps in ["", "filterKeepsHierarchy: true"] {
+        let (c, g) = build("levels: [{id: a, from: a}, {id: b, from: b}]\nedges: [{from: a, to: b, via: up}, {from: b, to: a, via: down}]\n$keeps", [("a/A.md", "down: B"), ("b/B.md", "up: A")])?
+        assert paths(g, g.visible(c, shut(["a/A.md", "b/B.md"]), [])) == ""
+        assert paths(g, g.lineage(0)) == "a/A.md b/B.md"
+        let p = g.place(c, g.visible(c, shut([]), []))
+        assert p.shown.len() == 2
+    }
+}
+
+test "focus keeps the parents of a note and what is under it" {
+    let (_, g) = chain()?
+    let .Some(i) = g.find("p/P1.md") else { assert false; return }
+    assert paths(g, g.lineage(i)) == "g/G.md p/P1.md t/T1.md t/T2.md"
+}
+
+test "siblings share a parent" {
+    let (_, g) = chain()?
+    for (of, want) in [("p/P1.md", "p/P2.md"), ("t/T1.md", "t/T2.md"), ("g/G.md", "")] {
+        assert names(g, g.siblings(g.find(of) ?? 0)) == want
+    }
+}
+
+test "what there is to filter by is sorted and once each" {
+    let (c, g) = chain()?
+    assert g.options(c) == pick("status", ["done", "wip"])
+    let (d, h) = build("levels: [{id: a, from: a}]", [("a/A.md", "status: x")])?
+    assert h.options(d).is_empty()
+}
+
+test "search looks in the title, sub and meta" {
+    let (_, g) = build("levels: [{id: a, from: a, card: {title: title, sub: kpi, meta: [owner]}}]", [("a/A.md", "title: Roadmap Alpha\nkpi: North Star\nowner: sam")])?
+    for t in ["alpha", "north", "sam", ""] { assert g.nodes[0].has(t) }
+    assert !g.nodes[0].has("missing")
+}
+
+test "saved views" {
+    let views: Vec<View> = [View { name: "Active", filters: pick("status", ["todo"]) }, View { name: "Done" }]
+    let more = put_view(views, View { name: "New" })
+    assert std.text.join([v.name.clone() for v in more], " ") == "Active Done New"
+    let same = put_view(views, View { name: "Active", filters: pick("status", ["doing"]) })
+    assert same.len() == 2 && same[0].filters == pick("status", ["doing"])
+    assert is_taken(views, "Done", "") && is_taken(views, "Done", "Active") && !is_taken(views, "Active", "Active") && !is_taken(views, "Backlog", "")
+    let c = read("${PAIR}views:\n  - name: Active\n    filters: {status: [todo, 1]}\n    collapsed: [a.md]\n    view: gantt\nactiveView: Active")?
+    assert c.first_view() == .Some(View { name: "Active", filters: pick("status", ["todo", "1"]), closed: ["a.md"], mode: .Some(.Gantt) })
+    assert read("${PAIR}activeView: Gone")?.first_view() is .None
+    assert read(PAIR)?.first_view() is .None
+}
+
+// ---- Layout
+
+priv const TWO: str = "levels: [{id: goals, from: g, label: GOALS, card: {title: title, labels: [kind], sub: note}}, {id: projects, from: p, label: PROJECTS, card: {title: title}}]\nedges: [{from: goals, to: projects, via: goal}, {from: goals, to: projects, via: seeAlso, secondary: true}]\n"
+
+priv fn placed(block: str, notes: Vec<(str, str)>) -> (Graph, Placed) fails { Bad } {
+    let (c, g) = build(block, notes)?
+    let p = g.place(c, g.visible(c, shut([]), []))
+    (move g, move p)
+}
+
+priv fn spot(g: Graph, p: Placed, path: str) -> Spot { p.spots[g.find(path) ?? 1_000_000] }
+
+test "children stay beside their parent, in the order of their folder" {
+    let (g, p) = placed(TWO, [("g/G1.md", ""), ("g/G2.md", ""), ("p/P-a.md", "goal: '[[G1]]'"), ("p/P-b.md", "goal: '[[G2]]'"), ("p/P-c.md", "goal: '[[G1]]'"), ("p/P-d.md", "goal: '[[G2]]'")])?
+    assert names(g, p.shown) == "g/G1.md g/G2.md p/P-a.md p/P-c.md p/P-b.md p/P-d.md"
+}
+
+test "a note with secondary parents only comes last" {
+    let (g, p) = placed(TWO, [("g/G1.md", ""), ("p/Orphan.md", "seeAlso: '[[G1]]'"), ("p/Primary.md", "goal: '[[G1]]'")])?
+    assert names(g, p.shown) == "g/G1.md p/Primary.md p/Orphan.md"
+    assert p.wires == [Wire { from: 0, to: 2, secondary: false }, Wire { from: 0, to: 1, secondary: true }]
+}
+
+test "a parent is at the middle of its children" {
+    let (g, p) = placed(TWO, [("g/Root.md", ""), ("p/c-1.md", "goal: '[[Root]]'"), ("p/c-2.md", "goal: '[[Root]]'"), ("p/c-3.md", "goal: '[[Root]]'")])?
+    let first = spot(g, p, "p/c-1.md")
+    let last = spot(g, p, "p/c-3.md")
+    let root = spot(g, p, "g/Root.md")
+    assert root.y + root.h / 2.0 == (first.y + last.y + last.h) / 2.0
+    assert spot(g, p, "p/c-2.md").y == first.y + first.h + 12.0
+    assert first == Spot { x: 460.0, y: 64.0, w: 270.0, h: 44.0 }
+    assert p.right == 730.0 && p.bottom == last.y + last.h + 12.0
+    assert p.heads == [Head { x: 40.0, label: "GOALS" }, Head { x: 460.0, label: "PROJECTS" }]
+}
+
+test "sizes come from the block" {
+    let (g, p) = placed("${TWO}layout: {cardWidth: 200, cardHeight: 60, columnGap: 100, top: 10, rowGap: 5}", [("g/A.md", ""), ("g/B.md", ""), ("p/P.md", "")])?
+    assert spot(g, p, "g/A.md") == Spot { x: 40.0, y: 10.0, w: 200.0, h: 60.0 }
+    assert spot(g, p, "g/B.md").y == 75.0
+    assert spot(g, p, "p/P.md").x == 340.0
+    assert p.right == 540.0
+}
+
+test "a card is as tall as what is on it" {
+    let long = "This is a much longer title that will certainly wrap across several lines"
+    let (g, p) = placed("${TWO}layout: {titleLines: 3, subLines: 3, cardHeight: 50}", [("g/Labeled.md", "kind: driver"), ("g/Long.md", "title: $long"), ("g/Sub.md", "note: 'time to access an agent, time to an accurate answer, time to a decision'"), ("g/Plain.md", "")])?
+    assert spot(g, p, "g/Labeled.md").h == 68.0
+    assert spot(g, p, "g/Plain.md").h == 50.0
+    assert spot(g, p, "g/Long.md").h == 76.0
+    assert spot(g, p, "g/Sub.md").h == 74.0
+}
+
+/// The plugin's own check against a map of the kind it was made for, with every kind of link at once.
+test "a whole map comes out as in the plugin" {
+    let block = "levels:\n  - {id: northstar, from: strategy/north-star, card: {title: title, sub: metric}}\n  - {id: kpis, from: strategy/kpis, card: {title: title, sub: metric, meta: [horizon]}}\n  - {id: drivers, from: strategy/drivers, card: {title: title, sub: metric}}\n  - {id: opportunities, from: strategy/opps, card: {title: title, meta: [kind, horizon], bars: demand}}\n  - {id: roadmap, from: strategy/roadmap, where: {parentId: null}, card: {title: title, meta: [status], progress: progress}}\nedges:\n  - {from: northstar, to: kpis, via: north_star}\n  - {from: kpis, to: drivers, via: business_kpi}\n  - {from: drivers, to: opportunities, via: ladders-to}\n  - {from: drivers, to: opportunities, via: serves, reverse: true}\n  - {from: opportunities, to: roadmap, via: customFields.serves}\n  - {from: opportunities, to: roadmap, via: customFields.alsoServes, secondary: true}\nfilter: [horizon, kind, status]\n"
+    let (c, g) = build(block, [
+        ("strategy/north-star/NS1.md", "metric: m")
+        ("strategy/kpis/K1.md", "north_star: '[[NS1]]'\nmetric: m\nhorizon: now"), ("strategy/kpis/K2.md", "north_star: '[[NS1]]'\nmetric: m\nhorizon: next")
+        ("strategy/drivers/D1.md", "business_kpi: '[[K1]]'\nmetric: m"), ("strategy/drivers/D2.md", "business_kpi: '[[K2]]'\nmetric: m\nserves: ['[[O3]]']")
+        ("strategy/opps/O1.md", "ladders-to: '[[D1]]'\nkind: growth\nhorizon: now\ndemand: [A (client), B (client), C (prospect)]")
+        ("strategy/opps/O2.md", "ladders-to: '[[D1]]'\nkind: retention\nhorizon: next\ndemand: [D (client)]")
+        ("strategy/opps/O3.md", "kind: growth\nhorizon: now\ndemand: [E (prospect)]")
+        ("strategy/roadmap/R1.md", "customFields: {serves: ['[[O1]]']}\nstatus: active\nprogress: 60\nparentId: null")
+        ("strategy/roadmap/R2.md", "customFields: {serves: ['[[O2]]'], alsoServes: ['[[O1]]']}\nstatus: done\nprogress: 100")
+        ("strategy/roadmap/R3.md", "customFields: {serves: ['[[O3]]']}\nstatus: active\nprogress: 0\nparentId: ''")
+        ("strategy/roadmap/R4.md", "customFields: {serves: ['[[O1]]']}\nstatus: active\nparentId: R1")
+    ])?
+    assert [r.len() for r in g.levels] == [1, 2, 2, 3, 3]
+    assert g.find("strategy/roadmap/R4.md") is .None
+    let p = g.place(c, g.visible(c, shut([]), []))
+    let main: u64 = 0
+    for w in p.wires { if !w.secondary { main += 1 } }
+    assert main == 10 && p.wires.len() == 11
+    assert parent(g, "strategy/opps/O3.md") == "strategy/drivers/D2.md"
+    assert parent(g, "strategy/roadmap/R1.md") == "strategy/opps/O1.md"
+    for n in g.nodes { assert n.level == 0 || !(n.parent is .None) }
+    assert at(g, "strategy/opps/O1.md").bars == [Bar { name: "client", count: 2, color: "#2ecc71" }, Bar { name: "prospect", count: 1, color: "#f39c12" }]
+    assert at(g, "strategy/roadmap/R3.md").progress == .Some(0.0)
+    assert p.shown.len() == 11
+}
+
+test "folders start at the vault, or else at the folder around the note that has the most of them" {
+    let c = read("levels:\n  - { id: a, from: sys/a }\n  - { id: b, from: /sys/b/ }\n")?
+    let inner: Vec<str> = ["in/eng/sys/a/1.md", "in/eng/sys/b/2.md", "other/sys/a/3.md"]
+    assert c.base(inner, "in/eng/sys/map.md") == "in/eng"
+    assert c.base(inner, "in/eng/map.md") == "in/eng"
+    // Not in a folder beside the note.
+    assert c.base(inner, "in/map.md") == ""
+    assert c.base(inner, "map.md") == ""
+    assert c.base([], "in/eng/map.md") == ""
+    // The vault wins where both have them, and the closest folder over one further out.
+    assert c.base(["in/sys/a/1.md", "in/sys/b/2.md", "sys/a/1.md", "sys/b/2.md"], "in/map.md") == ""
+    assert c.base(["x/sys/a/1.md", "x/y/sys/a/1.md"], "x/y/map.md") == "x/y"
+    // One folder of the same name elsewhere does not hide the whole.
+    assert c.base(["sys/a/0.md", "in/sys/a/1.md", "in/sys/b/2.md"], "in/map.md") == "in"
+    let g = collect(c.under("in/eng"), inner, { _ => .Null })?
+    assert g.nodes.len() == 2 && g.nodes[0].path == "in/eng/sys/a/1.md" && g.nodes[1].path == "in/eng/sys/b/2.md"
+    assert c.under("") == c
+}

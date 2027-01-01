@@ -1,0 +1,57 @@
+namespace core.tasks
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn shown(s: Settings, c: u32) -> str {
+    let t = s.status(c)
+    "${t.name}>${std.text.from_scalar(t.next)} ${t.kind.name()}"
+}
+
+test "without the plugin's file its defaults count" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        let s = Settings.read(core.vault.Vault.open("/v")?)?
+        assert shown(s, ' ') == "Todo>x TODO" && shown(s, 'x') == "Done>  DONE" && shown(s, 'X') == "Done>  DONE"
+        assert shown(s, '/') == "In Progress>x IN_PROGRESS" && shown(s, '-') == "Cancelled>  CANCELLED"
+        assert shown(s, '!') == "Unknown>x TODO" && s.status('!').symbol == '!'
+        assert s.done_date && s.cancelled_date && !s.dataview && s.global_filter == ""
+        assert Settings.defaults().statuses == s.statuses
+    }
+}
+
+test "statuses and settings come from the plugin's file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        let v = core.vault.Vault.open("/v")?
+        put("/v/$FILE", r##"{"globalFilter": "#task", "globalQuery": "not done", "setDoneDate": false, "taskFormat": "dataview", "useFilenameAsScheduledDate": true, "presets": {"mine": "limit 3"}, "statusSettings": {"coreStatuses": [{"symbol": " ", "name": "A fazer", "nextStatusSymbol": "/", "availableAsCommand": true, "type": "TODO"}, {"symbol": "x", "name": "Feito", "nextStatusSymbol": " ", "type": "DONE"}], "customStatuses": [{"symbol": "/", "name": "Doing", "nextStatusSymbol": "h", "type": "IN_PROGRESS"}, {"symbol": "h", "name": "Held", "nextStatusSymbol": "é", "type": "ON_HOLD"}, {"symbol": "é", "name": "Odd", "nextStatusSymbol": "", "type": "WHAT"}, {"symbol": "/", "name": "Twice", "type": "DONE"}, {"symbol": "i", "name": "Info", "nextStatusSymbol": "i", "type": "NON_TASK"}]}}"##)?
+        let s = Settings.read(v)?
+        assert shown(s, ' ') == "A fazer>/ TODO" && shown(s, 'X') == "Feito>  DONE" && shown(s, '/') == "Doing>h IN_PROGRESS"
+        assert shown(s, 'h') == "Held>é ON_HOLD" && shown(s, 'é') == "Odd>x TODO" && shown(s, 'i') == "Info>i NON_TASK"
+        // Replaced as a whole, as the plugin does.
+        assert shown(s, '-') == "Unknown>x TODO"
+        assert s.global_filter == "#task" && s.global_query == "not done" && !s.done_date && s.cancelled_date && s.dataview && s.date_from_name
+        assert s.presets.len() == 1 && s.presets[0] == ("mine", "limit 3")
+    }
+}
+
+test "a damaged file of the plugin is refused, not guessed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        let v = core.vault.Vault.open("/v")?
+        for text in ["", "{", "{} x", "{\"globalFilter\": 1}", "{\"statusSettings\": {\"coreStatuses\": [1]}}"] {
+            put("/v/$FILE", text)?
+            let why = try { let _ = Settings.read(v)?; "" } catch { BadSettings { why } => why.clone() }
+            assert why.starts_with(FILE)
+        }
+    }
+}
+
+test "kinds have the plugin's names" {
+    for k in [Kind.InProgress, .Todo, .OnHold, .Done, .Cancelled, .NonTask] { assert kind_of(k.name()) == .Some(k) }
+    assert kind_of("done") == .Some(.Done) && kind_of("doing") is .None
+    assert Kind.Done.is_over() && Kind.Cancelled.is_over() && Kind.NonTask.is_over()
+    assert !Kind.Todo.is_over() && !Kind.InProgress.is_over() && !Kind.OnHold.is_over()
+}

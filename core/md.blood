@@ -1,0 +1,998 @@
+/// Markdown, one line at a time: what block a line is, and the styled spans inside it.
+namespace core.md
+
+@derive(Copy, Eq, Show)
+pub enum Block {
+    Blank
+    Para
+    Heading(u8)
+    Quote(u8)
+    Bullet
+    Ordered
+    /// The character in the box. `core.tasks` says what it means.
+    Task(u32)
+    Fence
+    Code
+    Rule
+    Table
+    Front
+}
+
+/// What one line needs to know about the lines above it.
+@derive(Copy, Eq, Show)
+pub enum Carry {
+    Start
+    Body
+    Front
+    Fence { ch: u8, len: u32 }
+    Quote { depth: u8, callouts: [Option<Callout>; 4] }
+}
+
+/// What an Obsidian callout, `> [!warning] Title`, looks like.
+@derive(Copy, Eq, Show)
+pub enum Callout { Note, Tip, Info, Warning, Danger, Success, Question, Quote }
+
+/// How deep in quotes a callout can be. Deeper ones are plain quotes.
+pub const CALLOUT_DEPTH: u64 = 4
+
+priv const NO_CALLOUTS: [Option<Callout>; 4] = [.None; 4]
+
+/// `indent`: leading columns (tab = 4). `content`: byte where text starts, after `# `, `> `, `- [ ] `, `1. `.
+/// It is 0 on code and front matter lines, and the line's length on rules and blank lines.
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub block: Block
+    pub indent: u32
+    pub content: u32
+    /// The callout this line is in at each depth of quote, the outermost first.
+    pub callouts: [Option<Callout>; 4] = [.None; 4]
+    /// The innermost callout starts here: `callout_head` reads the line from `content`.
+    pub opens: bool = false
+    /// A fence that a block of code starts with, not one that ends it.
+    pub starts: bool = false
+}
+
+/// Classifies `line` (without its line break) and updates `carry` for the next one.
+pub fn scan_line(line: str, mut carry: Carry) -> Line {
+    let b: [u8] = line
+    let n = b.len()
+    let first = carry is .Start
+    if first { carry = .Body }
+    let (above, outer) = if carry is .Quote { depth, callouts } { (depth, callouts) } else { (0u8, NO_CALLOUTS) }
+    if above > 0 { carry = .Body }
+
+    let indent: u64 = 0
+    let i: u64 = 0
+    while i < n && is_blank(b[i]) {
+        indent += if b[i] == '\t' { 4 - indent % 4 } else { 1 }
+        i += 1
+    }
+    let end = n
+    while end > i && is_blank(b[end - 1]) { end -= 1 }
+    let dashes = indent == 0 && end == 3 && run(b, 0) == 3 && b[0] == '-'
+
+    if first && dashes {
+        carry = .Front
+        return made(.Front, indent, 0)
+    }
+    if carry is .Front {
+        if dashes { carry = .Body }
+        return made(.Front, indent, 0)
+    }
+    if carry is .Fence { ch, len } {
+        if i < end && b[i] == ch && i + run(b, i) == end && end - i >= len.to_u64() {
+            carry = .Body
+            return made(.Fence, indent, n)
+        }
+        return made(.Code, indent, 0)
+    }
+    if i == end { return made(.Blank, indent, n) }
+
+    let c = b[i]
+    if c == '`' || c == '~' {
+        let ticks = run(b, i)
+        let info = i + ticks
+        if ticks >= 3 && (c == '~' || std.bytes.find_byte(b, info, n, '`') == n) {
+            carry = .Fence { ch: c, len: ticks.to_u32() }
+            return Line { starts: true, ..made(.Fence, indent, skip_blank(b, info)) }
+        }
+    }
+    if c == '#' && indent < 4 {
+        let level = run(b, i)
+        if level <= 6 && is_blank(at(b, i + level)) {
+            return made(.Heading(level.to_u8()), indent, skip_blank(b, i + level))
+        }
+    }
+    if c == '>' {
+        let q = quote(b, i, indent)
+        if q.block is .Quote(depth) {
+            enter_callouts(line, mut q, depth, above, outer)
+            carry = .Quote { depth, callouts: q.callouts }
+        }
+        return q
+    }
+    if c == '|' { return made(.Table, indent, i) }
+    if indent < 4 && is_rule(b, i) { return made(.Rule, indent, n) }
+    if (c == '-' || c == '*' || c == '+') && is_blank(at(b, i + 1)) {
+        let text = skip_blank(b, i + 1)
+        if box_at(line, text) is .Some((mark, after)) { return made(.Task(mark), indent, skip_blank(b, after)) }
+        return made(.Bullet, indent, text)
+    }
+    let d = i
+    while is_digit(at(b, d)) { d += 1 }
+    if d > i && d - i <= 9 && (at(b, d) == '.' || at(b, d) == ')') && is_blank(at(b, d + 1)) {
+        return made(.Ordered, indent, skip_blank(b, d + 1))
+    }
+    made(.Para, indent, i)
+}
+
+/// The character in the task box at byte `at`, and the end of the box. Any character is a status.
+pub fn box_at(line: str, at: u64) -> Option<(u32, u64)> {
+    let b: [u8] = line
+    if at + 2 >= b.len() || b[at] != '[' { return .None }
+    let c = std.text.decode_char(line, at + 1)
+    let end = at + 1 + c.len
+    if end >= b.len() || b[end] != ']' || (end + 1 < b.len() && !is_blank(b[end + 1])) { return .None }
+    let mark: u32 = c.c
+    .Some((mark, end + 1))
+}
+
+priv fn made(block: Block, indent: u64, content: u64) -> Line {
+    Line { block, indent: indent.to_u32(), content: content.to_u32() }
+}
+
+/// `> a`, `>> a` and `> > a`. One blank after the last `>` belongs to the marker.
+priv fn quote(b: [u8], from: u64, indent: u64) -> Line {
+    let depth: u8 = 0
+    let i = from
+    loop {
+        if depth < 255 { depth += 1 }
+        i += 1
+        let next = i
+        while next < i + 3 && is_blank(at(b, next)) { next += 1 }
+        if at(b, next) != '>' { break }
+        i = next
+    }
+    if is_blank(at(b, i)) { i += 1 }
+    made(.Quote(depth), indent, i)
+}
+
+/// Keeps the callouts that `q` is still in and adds the one it opens. Only the first line of a quote
+/// opens one, so `above`, the depth of the line above, has to be less.
+priv fn enter_callouts(line: str, mut q: Line, depth: u8, above: u8, outer: [Option<Callout>; 4]) {
+    let d = depth.to_u64()
+    for k in 0..std.num.min(CALLOUT_DEPTH, std.num.min(d, above.to_u64())) { q.callouts[k] = outer[k] }
+    if above >= depth || d > CALLOUT_DEPTH { return }
+    if callout_head(line, q.content) is .Some(h) {
+        q.callouts[d - 1] = .Some(h.look)
+        q.opens = true
+    }
+}
+
+/// The first line of a callout: bytes `name_start..name_end` are its type as typed, and the title
+/// starts at `title`, which is the line's length if there is none.
+@derive(Copy, Eq, Show)
+pub struct CalloutHead {
+    pub look: Callout
+    pub name_start: u32
+    pub name_end: u32
+    /// `-` after the type: starts folded. `+`: can fold, starts open.
+    pub fold: Option<bool>
+    pub title: u32
+}
+
+/// Reads `[!type]`, `[!type]-` or `[!type]+` at byte `content`, with a blank or nothing after it.
+/// Obsidian's `[!type|extra]` is allowed; the extra is not part of the name.
+pub fn callout_head(line: str, content: u32) -> Option<CalloutHead> {
+    let b: [u8] = line
+    let n = b.len()
+    let i = skip_blank(b, content.to_u64())
+    if at(b, i) != '[' || at(b, i + 1) != '!' { return .None }
+    let from = skip_blank(b, i + 2)
+    let close = from
+    while close < n && b[close] != ']' && b[close] != '[' { close += 1 }
+    if at(b, close) != ']' { return .None }
+    let to = std.num.min(close, std.bytes.find_byte(b, from, close, '|'))
+    while to > from && is_blank(b[to - 1]) { to -= 1 }
+    if to == from { return .None }
+    let next = close + 1
+    let sign = at(b, next)
+    let fold: Option<bool> = if sign == '-' { .Some(true) } else if sign == '+' { .Some(false) } else { .None }
+    if fold is .Some(_) { next += 1 }
+    if next < n && !is_blank(b[next]) { return .None }
+    .Some(CalloutHead {
+        look: callout_look(line[from..to]), name_start: from.to_u32(), name_end: to.to_u32()
+        fold, title: skip_blank(b, next).to_u32()
+    })
+}
+
+/// The look of a type, by Obsidian's names for it. Any other type looks like a note.
+priv fn callout_look(name: str) -> Callout {
+    match std.text.ascii_lower_str(name) {
+        "tip" | "hint" | "important" => .Tip
+        "info" => .Info
+        "warning" | "caution" | "attention" => .Warning
+        "danger" | "error" => .Danger
+        "success" | "check" | "done" => .Success
+        "question" | "help" | "faq" => .Question
+        "quote" | "cite" => .Quote
+        _ => .Note
+    }
+}
+
+/// Three or more of the same `-`, `*` or `_`, with nothing but blanks between them.
+priv fn is_rule(b: [u8], from: u64) -> bool {
+    let c = b[from]
+    if c != '-' && c != '*' && c != '_' { return false }
+    let count: u64 = 0
+    for i in from..b.len() {
+        if b[i] == c { count += 1 } else if !is_blank(b[i]) { return false }
+    }
+    count >= 3
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Text
+    Syntax
+    Code
+    Wiki
+    Link
+    Url
+    Image
+    Tag
+    Math
+}
+
+/// Spans cover `content..line.len()` in order with no gaps. `Syntax` is punctuation that live
+/// preview hides (`**`, `[[`, `](url)`). `target_*` is the byte range of the link's destination.
+/// Every visible span of a link has the target; `Syntax` never does. A marker has the style it applies.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u32
+    pub end: u32
+    pub kind: Kind
+    pub bold: bool = false
+    pub italic: bool = false
+    pub strike: bool = false
+    pub mark: bool = false
+    pub target_start: u32 = 0
+    pub target_end: u32 = 0
+    /// Marks that start bold, italic, strikethrough or highlighted text. Those that end it do not have it.
+    pub opens: bool = false
+}
+
+/// Splits `line` from byte `content` into styled spans. Linear, and only `out` allocates.
+///
+/// `out` is also the scratch space: `tokenize` fills it with tokens, `pair` matches the emphasis
+/// markers, then `emit` appends the finished spans and they move down over the tokens.
+/// A token is a `Span` whose fields mean something else:
+/// - Marker run (`bold`): `italic` = can open, `strike` = can close, `target_start` = the opener
+///   below it on its stack. The next token holds how many bytes it uses: `start` closing strong,
+///   `end` closing emphasis, `target_start` opening strong, `target_end` opening emphasis.
+/// - Link start (`italic`): `mark` = image, `target_start` = index of its end, `target_end` = outer scope.
+/// - Link end (`strike`): `mark` = image, `target_*` = the destination.
+/// - `[` that may start a link: `Text`, `mark` = image, `target_start` = the `[` before it.
+/// Token references are index + 1, so 0 is none.
+pub fn spans(line: str, content: u32, mut out: Vec<Span>) {
+    out.clear()
+    let from = line.floor_char_boundary(std.num.min(content.to_u64(), line.len()))
+    tokenize(line, from, mut out)
+    pair(line, mut out)
+    let tokens = out.len()
+    emit(line, tokens, mut out)
+    let count = out.len() - tokens
+    for i in 0..count { out[i] = out[tokens + i] }
+    out.truncate(count)
+}
+
+/// Longest backtick run that can delimit code.
+priv const MAX_TICKS: u64 = 32
+
+priv fn tokenize(b: [u8], from: u64, mut out: Vec<Span>) {
+    let n = b.len()
+    // `plain..i` is text not yet pushed.
+    let plain = from
+    let i = from
+    let bracket: u32 = 0
+    // `[` tokens before this one cannot start a link: links do not nest.
+    let link_floor: u32 = 0
+    // Start of the last backtick run of each length, so that looking for a closing run never fails.
+    let ticks_known = false
+    let last_ticks: [u64; 33] = [0; 33]
+    // No closing `$` / `$$` from here on.
+    let no_math = false
+    let no_display = false
+    let mark_open = false
+
+    while i < n {
+        let c = b[i]
+        if !is_special(c) {
+            i += 1
+            continue
+        }
+        // Each arm either pushes tokens and moves `i` past them, or leaves `next` for plain text.
+        let next = i + 1
+        if c == '\\' {
+            if is_ascii_punct(at(b, i + 1)) {
+                push_text(mut out, plain, i)
+                push(mut out, .Syntax, i, i + 1)
+                plain = i + 1
+                next = i + 2
+            }
+        } else if c == '*' || c == '_' || c == '~' || c == '=' {
+            next = i + run(b, i)
+            if c == '*' || c == '_' || next - i == 2 {
+                let before = class_before(b, from, i)
+                let after = class_after(b, next)
+                let left = after != SPACE && (after != PUNCT || before != WORD)
+                let right = before != SPACE && (before != PUNCT || after != WORD)
+                let opens = left && (c != '_' || !right || before == PUNCT)
+                let closes = right && (c != '_' || !left || after == PUNCT)
+                if opens || closes {
+                    push_text(mut out, plain, i)
+                    out.push(Span {
+                        start: i.to_u32(), end: next.to_u32(), kind: .Syntax,
+                        bold: true, italic: opens, strike: closes,
+                    })
+                    push(mut out, .Syntax, 0, 0)
+                    plain = next
+                    if c == '=' && opens { mark_open = true }
+                }
+            }
+        } else if c == '`' {
+            if !ticks_known {
+                ticks_known = true
+                let k = i
+                while k < n {
+                    let len = run(b, k)
+                    if b[k] == '`' && len <= MAX_TICKS { last_ticks[len] = k }
+                    k += len
+                }
+            }
+            let len = run(b, i)
+            next = i + len
+            if len <= MAX_TICKS && last_ticks[len] > i {
+                let close = find_run(b, next, '`', len)
+                push_text(mut out, plain, i)
+                push(mut out, .Syntax, i, next)
+                push(mut out, .Code, next, close)
+                push(mut out, .Syntax, close, close + len)
+                next = close + len
+                plain = next
+            }
+        } else if c == '$' {
+            let len = run(b, i)
+            next = i + len
+            let tried = if len == 1 { no_math } else { no_display }
+            if len <= 2 && !tried && (len == 2 || class_after(b, next) != SPACE) {
+                let close = find_math_end(b, next, len)
+                if close < n {
+                    push_text(mut out, plain, i)
+                    push(mut out, .Syntax, i, next)
+                    push(mut out, .Math, next, close)
+                    push(mut out, .Syntax, close, close + len)
+                    next = close + len
+                    plain = next
+                } else if len == 1 {
+                    no_math = true
+                } else {
+                    no_display = true
+                }
+            }
+        } else if c == '[' || c == '!' {
+            let image = c == '!'
+            let open = if image { i + 1 } else { i }
+            if at(b, open) == '[' {
+                let close = if at(b, open + 1) == '[' { find_wiki_end(b, open + 2) } else { n }
+                push_text(mut out, plain, i)
+                if close < n {
+                    push_wiki(b, i, open + 2, close, image, mut out)
+                    next = close + 2
+                    plain = next
+                } else {
+                    next = open + 1
+                    plain = next
+                    out.push(Span {
+                        start: i.to_u32(), end: next.to_u32(), kind: .Text, mark: image, target_start: bracket,
+                    })
+                    bracket = out.len().to_u32()
+                }
+            }
+        } else if c == ']' {
+            if bracket != 0 {
+                let opener = (bracket - 1).to_u64()
+                let image = out[opener].mark
+                let usable = image || bracket > link_floor
+                bracket = out[opener].target_start
+                if usable && at(b, i + 1) == '(' {
+                    let (start, end, after) = destination(b, i + 2)
+                    if after != 0 {
+                        push_text(mut out, plain, i)
+                        out[opener].kind = .Syntax
+                        out[opener].italic = true
+                        out[opener].target_start = out.len().to_u32()
+                        out.push(Span {
+                            start: i.to_u32(), end: after.to_u32(), kind: .Syntax, strike: true, mark: image,
+                            target_start: start.to_u32(), target_end: end.to_u32(),
+                        })
+                        if !image { link_floor = out.len().to_u32() }
+                        next = after
+                        plain = next
+                    }
+                }
+            }
+        } else if c == ':' {
+            let start = url_start(b, plain, i)
+            if start < i {
+                let end = url_end(b, i + 3, mark_open)
+                if end > i + 3 {
+                    push_text(mut out, plain, start)
+                    push_link(mut out, .Url, start, end, start, end)
+                    next = end
+                    plain = next
+                }
+            }
+        } else if c == '#' {
+            if class_before(b, from, i) == SPACE {
+                let end = tag_end(b, i + 1)
+                if end != 0 {
+                    push_text(mut out, plain, i)
+                    push(mut out, .Tag, i, end)
+                    next = end
+                    plain = next
+                }
+            }
+        }
+        i = next
+    }
+    push_text(mut out, plain, n)
+}
+
+priv fn push(mut out: Vec<Span>, kind: Kind, start: u64, end: u64) {
+    out.push(Span { start: start.to_u32(), end: end.to_u32(), kind })
+}
+
+priv fn push_link(mut out: Vec<Span>, kind: Kind, start: u64, end: u64, target_start: u64, target_end: u64) {
+    out.push(Span {
+        start: start.to_u32(), end: end.to_u32(), kind,
+        target_start: target_start.to_u32(), target_end: target_end.to_u32(),
+    })
+}
+
+priv fn push_text(mut out: Vec<Span>, start: u64, end: u64) {
+    if start < end { push(mut out, .Text, start, end) }
+}
+
+/// `[[name]]` or `[[name|alias]]`, where `name..close` is what the brackets hold.
+priv fn push_wiki(b: [u8], start: u64, name: u64, close: u64, image: bool, mut out: Vec<Span>) {
+    let kind: Kind = if image { .Image } else { .Wiki }
+    let bar = std.bytes.find_byte(b, name, close, '|')
+    // Inside a table the `|` is written `\|`.
+    let name_end = if bar < close && bar > name && b[bar - 1] == '\\' { bar - 1 } else { bar }
+    let alias = bar + 1
+    if alias >= close || (image && is_size(b, alias, close)) {
+        push(mut out, .Syntax, start, name)
+        push_link(mut out, kind, name, name_end, name, name_end)
+        push(mut out, .Syntax, name_end, close + 2)
+    } else {
+        push(mut out, .Syntax, start, alias)
+        push_link(mut out, kind, alias, close, name, name_end)
+        push(mut out, .Syntax, close, close + 2)
+    }
+}
+
+/// `300` or `300x200` after the `|` of an embed.
+priv fn is_size(b: [u8], from: u64, to: u64) -> bool {
+    for i in from..to {
+        if !is_digit(b[i]) && (b[i] != 'x' || i == from) { return false }
+    }
+    true
+}
+
+/// Where the `]]` for a `[[` ending at `from` is, or the line's length. Stops at another `[[`, so
+/// that no byte is searched twice, and refuses an empty name.
+priv fn find_wiki_end(b: [u8], from: u64) -> u64 {
+    let n = b.len()
+    // In `[[[a]]]` the link is the innermost pair.
+    if at(b, from) == '[' { return n }
+    let named = false
+    let in_name = true
+    for i in from..n {
+        let c = b[i]
+        if c == ']' && at(b, i + 1) == ']' { return if named { i } else { n } }
+        if c == '[' && at(b, i + 1) == '[' { return n }
+        if c == '|' { in_name = false }
+        if in_name && c != '\\' && !is_blank(c) { named = true }
+    }
+    n
+}
+
+priv fn find_run(b: [u8], from: u64, c: u8, len: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        if b[i] == c {
+            let r = run(b, i)
+            if r == len { return i }
+            i += r
+        } else {
+            i += 1
+        }
+    }
+    b.len()
+}
+
+/// A single `$` closes only after a non-blank and not before a digit, so `$5 and $10` is text.
+/// What closes does not depend on `from`: when this finds nothing, no later search can.
+priv fn find_math_end(b: [u8], from: u64, len: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        if b[i] == '\\' {
+            i += 2
+        } else if b[i] == '$' {
+            let r = run(b, i)
+            if r == len && (len == 2 || (!is_blank(b[i - 1]) && !is_digit(at(b, i + 1)))) { return i }
+            i += r
+        } else {
+            i += 1
+        }
+    }
+    b.len()
+}
+
+/// Reads `url)`, `<url>)` or `url "title")` at `from`: the destination's range and the byte after
+/// the `)`, which is 0 if this is not a destination.
+priv fn destination(b: [u8], from: u64) -> (u64, u64, u64) {
+    let none: (u64, u64, u64) = (0, 0, 0)
+    let start = skip_blank(b, from)
+    let end = start
+    let i = start
+    if at(b, start) == '<' {
+        start += 1
+        end = start
+        while end < b.len() && b[end] != '>' {
+            if b[end] == '<' { return none }
+            end += if b[end] == '\\' && is_ascii_punct(at(b, end + 1)) { 2 } else { 1 }
+        }
+        i = end + 1
+    } else {
+        // The depth limit also bounds how often a byte can be searched again.
+        let depth: u64 = 0
+        while end < b.len() && !is_blank(b[end]) {
+            let c = b[end]
+            if c == '(' {
+                depth += 1
+                if depth > 32 { return none }
+            } else if c == ')' {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            end += if c == '\\' && is_ascii_punct(at(b, end + 1)) { 2 } else { 1 }
+        }
+        if depth != 0 { return none }
+        i = end
+    }
+    if end <= start || i >= b.len() { return none }
+    let title = skip_blank(b, i)
+    let quote = at(b, title)
+    if title > i && (quote == '"' || quote == '\'') {
+        let close = std.bytes.find_byte(b, title + 1, b.len(), quote)
+        if close == b.len() { return none }
+        title = skip_blank(b, close + 1)
+    }
+    if at(b, title) == ')' { (start, end, title + 1) } else { none }
+}
+
+/// Where the `http` or `https` right before the `:` at `colon` starts, or `colon`.
+priv fn url_start(b: [u8], plain: u64, colon: u64) -> u64 {
+    if at(b, colon + 1) != '/' || at(b, colon + 2) != '/' { return colon }
+    let back: u64 = if colon >= plain + 5 && b[colon - 1] == 's' { 5 } else { 4 }
+    if colon < plain + back { return colon }
+    let s = colon - back
+    if b[s] != 'h' || b[s + 1] != 't' || b[s + 2] != 't' || b[s + 3] != 'p' { return colon }
+    if s > plain && class_before(b, plain, s) == WORD { return colon }
+    s
+}
+
+/// The end of a bare URL, without the punctuation of the sentence around it.
+priv fn url_end(b: [u8], from: u64, mark_open: bool) -> u64 {
+    let end = from
+    // Unmatched `)` so far.
+    let extra: u64 = 0
+    let depth: u64 = 0
+    while end < b.len() {
+        let c = b[end]
+        if c <= ' ' || c == '<' || c == '>' || c == '"' || c == '`' || c == '|' || c == '[' || c == ']' { break }
+        if c >= 128 && class_after(b, end) == SPACE { break }
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            if depth > 0 { depth -= 1 } else { extra += 1 }
+        }
+        end += 1
+    }
+    while end > from {
+        let c = b[end - 1]
+        if c == ')' && extra > 0 {
+            extra -= 1
+            end -= 1
+        } else if c == '=' && mark_open && end > from + 1 && b[end - 2] == '=' {
+            end -= 2
+        } else if is_trailing(c) {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    end
+}
+
+priv fn is_trailing(c: u8) -> bool {
+    c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == '\'' || c == '*' || c == '_' || c == '~'
+}
+
+/// The end of the tag whose name starts at `from`, or 0 if there is none.
+priv fn tag_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    let named = false
+    while i < b.len() {
+        let c = b[i]
+        if c >= 128 {
+            if class_after(b, i) != WORD { break }
+            named = true
+            i += char_len(c)
+        } else if is_digit(c) {
+            i += 1
+        } else if is_letter(c) || c == '_' || c == '-' || c == '/' {
+            named = true
+            i += 1
+        } else {
+            break
+        }
+    }
+    if named { i } else { 0 }
+}
+
+/// Matches emphasis markers as CommonMark does. An opener waits on one of 14 stacks, chosen by all
+/// that decides whether a closer may take it, so the nearest one is found without a search.
+priv fn pair(b: [u8], mut out: Vec<Span>) {
+    let tops: [u32; 14] = [0; 14]
+    // The link being read. Markers inside a link never match markers outside it.
+    let scope: u32 = 0
+    let i: u64 = 0
+    while i < out.len() {
+        let t = out[i]
+        let id = (i + 1).to_u32()
+        i += 1
+        if t.kind != .Syntax { continue }
+        if t.italic && !t.bold {
+            out[i - 1].target_end = scope
+            scope = id
+        } else if t.strike && !t.bold {
+            drop_above(out, mut tops, scope)
+            scope = out[(scope - 1).to_u64()].target_end
+        } else if t.bold {
+            let used = i
+            i += 1
+            let c = b[t.start.to_u64()]
+            let len = t.end - t.start
+            let left = len
+            let single = c == '~' || c == '='
+            let both = t.italic && t.strike
+            while t.strike && left > 0 {
+                let open = nearest(tops, c, both, len)
+                if open <= scope { break }
+                drop_above(out, mut tops, open)
+                let o = (open - 1).to_u64()
+                let spare = unused(out, o)
+                if single || (left >= 2 && spare >= 2) {
+                    out[o + 1].target_start += 2
+                    out[used].start += 2
+                    left -= 2
+                    spare -= 2
+                } else {
+                    out[o + 1].target_end += 1
+                    out[used].end += 1
+                    left -= 1
+                    spare -= 1
+                }
+                if spare == 0 { drop_above(out, mut tops, open - 1) }
+            }
+            if t.italic && left > 0 {
+                let s = stack_of(c, both, len)
+                out[used - 1].target_start = tops[s]
+                tops[s] = id
+            }
+        }
+    }
+}
+
+priv fn stack_of(c: u8, both: bool, len: u32) -> u64 {
+    if c == '~' { return 12 }
+    if c == '=' { return 13 }
+    let s = (len % 3).to_u64()
+    if both { s += 3 }
+    if c == '_' { s += 6 }
+    s
+}
+
+/// The latest opener a closing run may match, or 0. CommonMark's "rule of three": if either run
+/// can both open and close, their lengths must not add up to a multiple of 3 unless both are one.
+priv fn nearest(tops: [u32], c: u8, both: bool, len: u32) -> u32 {
+    if c == '~' || c == '=' { return tops[stack_of(c, both, len)] }
+    let best: u32 = 0
+    for m in 0u32..3 {
+        let allowed = m == 0 || (m + len) % 3 != 0
+        let plain = tops[stack_of(c, false, m)]
+        if (allowed || !both) && plain > best { best = plain }
+        let dual = tops[stack_of(c, true, m)]
+        if allowed && dual > best { best = dual }
+    }
+    best
+}
+
+/// Forgets every opener after token `limit`.
+priv fn drop_above(out: Vec<Span>, mut tops: [u32], limit: u32) {
+    for s in 0..tops.len() {
+        while tops[s] > limit { tops[s] = out[(tops[s] - 1).to_u64()].target_start }
+    }
+}
+
+/// How many bytes of the marker run at token `i` nothing has matched yet.
+priv fn unused(out: Vec<Span>, i: u64) -> u32 {
+    let u = out[i + 1]
+    out[i].end - out[i].start - u.start - u.end - u.target_start - u.target_end
+}
+
+/// Appends the finished spans for the first `tokens` entries of `out`.
+priv fn emit(b: [u8], tokens: u64, mut out: Vec<Span>) {
+    // How many of each marker are open around the current token.
+    let bold: u32 = 0
+    let italic: u32 = 0
+    let strike: u32 = 0
+    let mark: u32 = 0
+    // The link and the outermost image around the current token. `Text` is none.
+    let none = Span { start: 0, end: 0, kind: .Text }
+    let link = none
+    let image = none
+    let images: u32 = 0
+    let i: u64 = 0
+    while i < tokens {
+        let t = out[i]
+        i += 1
+        let s = Span {
+            start: t.start, end: t.end, kind: t.kind,
+            bold: bold > 0, italic: italic > 0, strike: strike > 0, mark: mark > 0,
+        }
+        if t.kind != .Syntax {
+            let around = if images > 0 { image } else { link }
+            if t.kind is .Wiki | .Image || (around.kind is .Text && t.kind != .Text) {
+                s.target_start = t.target_start
+                s.target_end = t.target_end
+            } else {
+                if t.kind is .Text | .Url | .Tag && around.kind != .Text { s.kind = around.kind }
+                s.target_start = around.target_start
+                s.target_end = around.target_end
+            }
+            add(mut out, tokens, s)
+        } else if t.bold {
+            let u = out[i]
+            i += 1
+            let c = b[t.start.to_u64()]
+            let closed = t.start + u.start + u.end
+            let opened = t.end - u.target_start - u.target_end
+            s.end = closed
+            add(mut out, tokens, s)
+            if c == '~' {
+                strike -= u.start / 2
+            } else if c == '=' {
+                mark -= u.start / 2
+            } else {
+                bold -= u.start / 2
+                italic -= u.end
+            }
+            // Bytes nothing matched are text.
+            let around = if images > 0 { image } else { link }
+            add(mut out, tokens, Span {
+                start: closed, end: opened, kind: around.kind,
+                bold: bold > 0, italic: italic > 0, strike: strike > 0, mark: mark > 0,
+                target_start: around.target_start, target_end: around.target_end,
+            })
+            if c == '~' {
+                strike += u.target_start / 2
+            } else if c == '=' {
+                mark += u.target_start / 2
+            } else {
+                bold += u.target_start / 2
+                italic += u.target_end
+            }
+            add(mut out, tokens, Span {
+                start: opened, end: t.end, kind: .Syntax, opens: true,
+                bold: bold > 0, italic: italic > 0, strike: strike > 0, mark: mark > 0,
+            })
+        } else if t.italic {
+            let close = t.target_start.to_u64()
+            let end = out[close]
+            let kind: Kind = if t.mark { .Image } else { .Link }
+            let shown = Span { start: 0, end: 0, kind, target_start: end.target_start, target_end: end.target_end }
+            if t.mark {
+                if images == 0 { image = shown }
+                images += 1
+            } else {
+                link = shown
+            }
+            if close == i {
+                // Nothing between the brackets: show the destination instead.
+                s.end = end.target_start
+                add(mut out, tokens, s)
+                add(mut out, tokens, Span {
+                    start: end.target_start, end: end.target_end, kind,
+                    bold: s.bold, italic: s.italic, strike: s.strike, mark: s.mark,
+                    target_start: end.target_start, target_end: end.target_end,
+                })
+                out[close].start = end.target_end
+            } else {
+                add(mut out, tokens, s)
+            }
+        } else {
+            if t.strike {
+                if t.mark { images -= 1 } else { link = none }
+            }
+            add(mut out, tokens, s)
+        }
+    }
+}
+
+/// Appends `s` unless it is empty, joining it to the span before it when only the range differs.
+priv fn add(mut out: Vec<Span>, tokens: u64, s: Span) {
+    if s.start == s.end { return }
+    let n = out.len()
+    if n > tokens && s.kind != .Syntax {
+        let last = out[n - 1]
+        if last == (Span { start: last.start, end: last.end, ..s }) {
+            out[n - 1].end = s.end
+            return
+        }
+    }
+    out.push(s)
+}
+
+/// The byte at `i`, or 0 past the end.
+priv fn at(b: [u8], i: u64) -> u8 {
+    if i < b.len() { b[i] } else { 0 }
+}
+
+/// How many times the byte at `from` repeats.
+priv fn run(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && b[i] == b[from] { i += 1 }
+    i - from
+}
+
+priv fn skip_blank(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_blank(b[i]) { i += 1 }
+    i
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn is_ascii_punct(c: u8) -> bool { c > ' ' && c < 127 && !is_digit(c) && !is_letter(c) }
+
+/// Bytes that can start a construct. The `:` stands for `http://`.
+priv fn is_special(c: u8) -> bool {
+    match c {
+        '*' | '_' | '`' | '[' | ']' | '!' | '#' | '$' | ':' | '=' | '~' | '\\' => true
+        _ => false
+    }
+}
+
+priv const SPACE: u8 = 0
+priv const PUNCT: u8 = 1
+priv const WORD: u8 = 2
+
+/// `SPACE`, `PUNCT` or `WORD` for the character before `i`. The start of the text is a space.
+priv fn class_before(b: [u8], from: u64, i: u64) -> u8 {
+    if i <= from { return SPACE }
+    let k = i - 1
+    while k > from && b[k] >= 128 && b[k] < 192 { k -= 1 }
+    class_after(b, k)
+}
+
+/// The same for the character that starts at `i`. The end of the line is a space. Emoji are words,
+/// so that `**done 🎉**now` still closes.
+priv fn class_after(b: [u8], i: u64) -> u8 {
+    if i >= b.len() || b[i] <= ' ' { return SPACE }
+    let c = b[i]
+    if c < 128 { return if is_ascii_punct(c) { PUNCT } else { WORD } }
+    if c == 0xC2 {
+        let d = at(b, i + 1)
+        if d == 0xA0 { return SPACE }
+        // ¡ § « ¶ · » ¿
+        let punct = d == 0xA1 || d == 0xA7 || d == 0xAB || d == 0xB6 || d == 0xB7 || d == 0xBB || d == 0xBF
+        return if punct { PUNCT } else { WORD }
+    }
+    if c != 0xE2 && c != 0xE3 { return WORD }
+    let cp = ((c & 15).to_u32() << 12) | ((at(b, i + 1) & 63).to_u32() << 6) | (at(b, i + 2) & 63).to_u32()
+    if (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 {
+        return SPACE
+    }
+    let general = (cp >= 0x2010 && cp <= 0x2027) || (cp >= 0x2030 && cp <= 0x205E)
+    let cjk = (cp >= 0x3001 && cp <= 0x3003) || (cp >= 0x3008 && cp <= 0x3011)
+    if general || cjk { PUNCT } else { WORD }
+}
+
+priv fn char_len(lead: u8) -> u64 {
+    if lead < 128 { 1 } else if lead < 0xE0 { 2 } else if lead < 0xF0 { 3 } else { 4 }
+}
+
+// ---- Pasting ----
+
+/// Whether text put at `col` of a line of prose would land in inline code. `content` is from `scan_line`.
+pub fn in_code(line: str, content: u32, col: u64) -> bool {
+    let out: Vec<Span> = []
+    spans(line, content, mut out)
+    for s in out { if s.kind is .Code && col >= s.start.to_u64() && col <= s.end.to_u64() { return true } }
+    false
+}
+
+/// Whether `text` is one web address and nothing else.
+pub fn is_url(text: str) -> bool {
+    let scheme: u64 = if text.starts_with("https://") { 8 } else if text.starts_with("http://") { 7 } else { return false }
+    let b: [u8] = text
+    for c in b { if c <= ' ' { return false } }
+    b.len() > scheme
+}
+
+/// How to make `from..to` of `line` a link to `url`: the range to replace and what goes there. The range
+/// leaves out list markers and the blanks around the words. `.None` if nothing is left of it, if it is a
+/// web address, cuts into code or touches a link, or if the result would not read as that link.
+pub fn link_over(line: str, content: u32, from: u64, to: u64, url: str) -> Option<(u64, u64, str)> {
+    let b: [u8] = line
+    let lo = std.num.max(from, content.to_u64())
+    let hi = to
+    while lo < hi && is_blank(b[lo]) { lo += 1 }
+    while hi > lo && is_blank(b[hi - 1]) { hi -= 1 }
+    // After a `!` it would be an image.
+    if lo >= hi || (lo > 0 && b[lo - 1] == '!') || is_url(line[lo..hi].clone()) { return .None }
+    let out: Vec<Span> = []
+    spans(line, content, mut out)
+    for s in out {
+        let start = s.start.to_u64()
+        let end = s.end.to_u64()
+        if start >= hi || end <= lo { continue }
+        match s.kind {
+            .Wiki | .Link | .Url | .Image => return .None
+            .Code | .Math => if lo >= start || hi <= end { return .None }
+            _ => {}
+        }
+    }
+    let text = ""
+    let done = lo
+    for i in lo..hi {
+        // `[` and `]` could open or end a link of their own.
+        if (b[i] == '[' || b[i] == ']') && (i == lo || b[i - 1] != '\\') {
+            text.push(line[done..i])
+            text.push("\\")
+            done = i
+        }
+    }
+    text.push(line[done..hi])
+    for dest in [url.clone(), "<$url>"] {
+        let link = "[$text]($dest)"
+        let whole = "${line[..lo]}$link${line[hi..]}"
+        let shown = lo + 1
+        out.clear()
+        spans(whole, content, mut out)
+        for s in out {
+            if s.end.to_u64() <= shown || s.start.to_u64() > shown + text.len() { continue }
+            if whole[s.target_start.to_u64()..s.target_end.to_u64()] == url && s.target_end.to_u64() <= lo + link.len() && s.target_start.to_u64() > shown + text.len() {
+                return .Some((lo, hi, link))
+            }
+        }
+    }
+    .None
+}

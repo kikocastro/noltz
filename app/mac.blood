@@ -1,0 +1,48 @@
+/// macOS calls of our own, in `mac/`.
+namespace app
+
+pub extern service MacWindow {
+    fn titlebar_double_click() = "noltz_titlebar_double_click"
+    fn system_dark() -> u64 = "noltz_system_dark"
+    fn reduce_motion() -> u64 = "noltz_reduce_motion"
+    fn warm_symbols() = "noltz_warm_symbols"
+    fn warm_gpu() = "noltz_warm_gpu"
+    fn prepare_open(dir: [u8], request: [u8], folder: u64) -> u64 = "noltz_prepare_open"
+    fn take_open(mut out: [u8]) -> u64 = "noltz_take_open"
+    fn take_pinch() -> f32 = "noltz_take_pinch"
+}
+
+/// Files dropped on the window, in `mac/drop_mac.m`.
+pub extern service MacDrop {
+    fn accept() = "noltz_accept_drops"
+    fn x() -> f32 = "noltz_drop_x"
+    fn y() -> f32 = "noltz_drop_y"
+    fn take(mut out: [u8]) -> u64 = "noltz_drop_take"
+}
+
+/// A single request from Finder or the CLI. All path checks are shared with the clipboard action.
+pub fn incoming_file() -> Option<DraftMsg> needs { MacWindow } {
+    let empty: Vec<u8> = []
+    let size = MacWindow.take_open(mut empty)
+    if size == 0 { return .None }
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    if MacWindow.take_open(mut bytes) != size { return .None }
+    let .Some(raw) = (try std.text.from_utf8(bytes)).ok() else { return .None }
+    decode_handoff(raw)
+}
+
+pub extern service MacMove {
+    fn exclusive(from: [u8], to: [u8]) -> i32 = "noltz_move_new"
+}
+
+/// Only the Mac layer needs the native primitive. The core retains a portable
+/// exclusive-create implementation for hosts without this filesystem operation.
+pub layer ExclusiveOnMac: core.vault.ExclusiveMove needs { MacMove } {
+    fn move_new(from: str, to: str) fails { core.vault.SaveError, std.sys.IoError } {
+        let code = MacMove.exclusive(from, to)
+        if code == 0 { return }
+        let err = std.sys.io_of(code, to)
+        if err.kind is .Exists { fail core.vault.SaveError.Conflict }
+        fail err
+    }
+}

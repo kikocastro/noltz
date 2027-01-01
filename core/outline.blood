@@ -1,0 +1,112 @@
+/// The headings of a note, as its outline and its table of contents show them.
+namespace core.outline
+
+/// `text` is what a reader sees, without Markdown; empty if nothing follows the `#`. `shut`: the
+/// table of contents hides the headings below it.
+@derive(Eq, Show)
+pub struct Heading { pub line: u64, pub level: u8, pub text: str, pub shut: bool = false }
+
+/// In the order of the note. A `#` in code or front matter is not a heading. Reads every line; `follow`
+/// keeps the list current from there.
+pub fn headings(b: core.buffer.Buffer) -> Vec<Heading> {
+    let out: Vec<Heading> = []
+    let spans: Vec<core.md.Span> = []
+    let carry: core.md.Carry = .Start
+    for i in 0..b.line_count() {
+        let line = b.line(i)
+        let l = core.md.scan_line(line, mut carry)
+        if l.block is .Heading(level) { out.push(Heading { line: i, level, text: plain(line, l.content, mut spans) }) }
+    }
+    out
+}
+
+/// `line` from byte `content`, without the punctuation that live preview hides.
+pub fn plain(line: str, content: u32, mut spans: Vec<core.md.Span>) -> str {
+    core.md.spans(line, content, mut spans)
+    let out = ""
+    for sp in spans { if sp.kind != .Syntax { out.push(line[sp.start.to_u64()..sp.end.to_u64()]) } }
+    out.trim().clone()
+}
+
+/// Which heading `line` is under: the last one at or above it.
+pub fn at(all: Vec<Heading>, line: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = all.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if all[mid].line <= line { lo = mid + 1 } else { hi = mid }
+    }
+    if lo > 0 { .Some(lo - 1) } else { .None }
+}
+
+/// Brings `all` up to date with an edit, reading only the text of headings among `turned`: the lines
+/// that were edited or are something else now, from first to last, and what each one is.
+pub fn follow(mut all: Vec<Heading>, b: core.buffer.Buffer, c: core.buffer.Change, turned: Vec<(u64, core.md.Line)>) {
+    let same = c.old == c.new
+    for (line, kind) in turned {
+        if kind.block is .Heading(_) || (at(all, line) is .Some(k) && all[k].line == line) { same = false; break }
+    }
+    if same { return }
+    // Headings that are read again stay collapsed.
+    let shut: Vec<Heading> = []
+    let kept: Vec<Heading> = []
+    let was = std.mem.replace(mut all, [])
+    for h in move was {
+        if h.line >= c.first && h.line < c.first + c.old { if h.shut { shut.push(move h) }; continue }
+        kept.push(move h)
+    }
+    for i in 0..kept.len() { if kept[i].line >= c.first + c.old { kept[i].line = kept[i].line - c.old + c.new } }
+    let spans: Vec<core.md.Span> = []
+    let k: u64 = 0
+    for h in move kept {
+        while k < turned.len() && turned[k].0 < h.line { read(mut all, b, turned[k], shut, mut spans); k += 1 }
+        if k < turned.len() && turned[k].0 == h.line { if h.shut { shut.push(move h) }; continue }
+        all.push(move h)
+    }
+    while k < turned.len() { read(mut all, b, turned[k], shut, mut spans); k += 1 }
+    // One with nothing below it any more must not hide what is written there next.
+    for i in 0..all.len() { if all[i].shut && !has_below(all, i) { all[i].shut = false } }
+}
+
+/// Adds the line `at.0` if it is a heading.
+priv fn read(mut all: Vec<Heading>, b: core.buffer.Buffer, at: (u64, core.md.Line), shut: Vec<Heading>, mut spans: Vec<core.md.Span>) {
+    let (line, kind) = at
+    let .Heading(level) = kind.block else { return }
+    let text = plain(b.line(line), kind.content, mut spans)
+    let was = false
+    for h in shut { if h.line == line || (h.level == level && h.text == text) { was = true } }
+    all.push(Heading { line, level, text, shut: was })
+}
+
+/// Whether the next heading is of a lower level, so that heading `i` can be collapsed.
+pub fn has_below(all: Vec<Heading>, i: u64) -> bool { i + 1 < all.len() && all[i + 1].level > all[i].level }
+
+/// The headings that no collapsed one hides.
+pub fn shown(all: Vec<Heading>, mut out: Vec<u64>) {
+    out.clear()
+    let under: u8 = 255
+    for i in 0..all.len() {
+        if all[i].level > under { continue }
+        under = if all[i].shut { all[i].level } else { 255 }
+        out.push(i)
+    }
+}
+
+/// Collapses in `all`, read anew, what was collapsed in `was`. Of several that read the same, the first
+/// goes with the first, and so on.
+pub fn keep_shut(mut all: Vec<Heading>, was: Vec<Heading>) {
+    let shut: Set<str> = Set.new()
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    for h in was { let name = nth(h, mut seen); if h.shut { let _ = shut.insert(move name) } }
+    if shut.is_empty() { return }
+    seen = Map.new()
+    for i in 0..all.len() { all[i].shut = shut.contains(nth(all[i], mut seen)) && has_below(all, i) }
+}
+
+/// Its level and text, and how many like it came before.
+priv fn nth(h: Heading, mut seen: Map<str, u64>) -> str {
+    let name = "${h.level} ${h.text}"
+    let n = seen.get(name) ?? 0
+    seen.insert(name.clone(), n + 1)
+    "$n $name"
+}

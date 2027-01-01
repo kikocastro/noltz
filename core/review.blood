@@ -1,0 +1,448 @@
+/// Portable review model. Rows retain exact line identities in both documents.
+namespace core.review
+
+pub struct Row {
+    /// Index into the corresponding source split on LF, including an empty final line.
+    pub a: Option<u64> = .None
+    pub b: Option<u64> = .None
+    pub changed: bool = true
+    pub note: str = ""
+    /// Only a conservative subset of presentational changes may be folded on request.
+    pub quiet: bool = false
+    pub heading: str = ""
+    pub level: u8 = 0
+    pub code: bool = false
+    /// Half-open UTF-8 byte ranges on grapheme boundaries.
+    pub left: Vec<(u64, u64)> = []
+    pub right: Vec<(u64, u64)> = []
+}
+
+pub struct Diff {
+    pub rows: Vec<Row> = []
+    pub added: u64 = 0
+    pub removed: u64 = 0
+}
+
+priv struct Document {
+    lines: Vec<str>
+    keys: Vec<u64> = []
+    kinds: Vec<core.md.Line> = []
+    headings: Vec<str> = []
+    unique: Map<u64, u64> = Map.new<u64, u64>()
+    ends: Map<u64, u64> = Map.new<u64, u64>()
+}
+
+/// Scan both sources independently. Combining them before parsing would let a removed
+/// fence, front matter boundary or heading reinterpret the following document.
+priv fn parse(text: str, mut ids: Map<str, u64>) -> Document {
+    let d = Document { lines: if text.is_empty() { [] } else { text.split("\n") } }
+    let carry: core.md.Carry = .Start
+    let spans: Vec<core.md.Span> = []
+    let name = ""
+    for i in 0..d.lines.len() {
+        let line = d.lines[i]
+        let end = if line.ends_with("\r") { line.len() - 1 } else { line.len() }
+        let source = line[..end].clone()
+        let kind = core.md.scan_line(source, mut carry)
+        let key = token_id(mut ids, source)
+        d.kinds.push(kind)
+        d.keys.push(key)
+        if kind.block is .Heading(_) {
+            let at = if d.unique.contains(key) { std.u64.MAX } else { i }
+            d.unique.insert(key, at)
+            let title = core.outline.plain(source, kind.content, mut spans)
+            name = if title.len() > 256 { "${title[..title.floor_char_boundary(253)]}…" } else { title.clone() }
+        }
+        d.headings.push(name.clone())
+    }
+    let next: Vec<u64> = Vec.filled(7, d.lines.len())
+    let i = d.lines.len()
+    while i > 0 {
+        i -= 1
+        if d.kinds[i].block is .Heading(level) {
+            let end = next[level.to_u64()]
+            while end > i + 1 && d.lines[end - 1].is_empty() { end -= 1 }
+            d.ends.insert(i, end)
+            for k in level.to_u64()..7 { next[k] = i }
+        }
+    }
+    d
+}
+
+/// A repeated heading or an edited body does not prove a move. Keep all source rows
+/// even for a proven move, and put the counterpart line number at each end.
+priv fn Document.moved(d: Document, i: u64, other: Document) -> Option<u64> {
+    let key = d.keys[i]
+    if (d.unique.get(key) ?? std.u64.MAX) != i { return .None }
+    let j = other.unique.get(key) ?? std.u64.MAX
+    if j == std.u64.MAX || j == i { return .None }
+    let end = d.ends.get(i) ?? i
+    let limit = other.ends.get(j) ?? j
+    if end - i != limit - j || end <= i + 1 { return .None }
+    for k in 0..end - i { if d.lines[i + k] != other.lines[j + k] { return .None } }
+    .Some(j)
+}
+
+priv fn Document.row(d: Document, i: u64) -> Row {
+    let kind = d.kinds[i].block
+    let level = if kind is .Heading(n) { n } else { 0u8 }
+    Row { heading: d.headings[i].clone(), level, code: kind is .Code | .Fence }
+}
+
+/// Compare changed blocks of compatible types. Keys in front matter matter more than
+/// position. Unknown YAML and unfamiliar block transitions stay as plain source.
+priv fn Document.shapes(d: Document, start: u64, end: u64, other: Document, mut ids: Map<str, u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in start..end {
+        let key = match d.kinds[i].block {
+            .Para => "body"
+            .Heading(_) => if d.moved(i, other).is_some() { "move ${d.keys[i]}" } else { "heading" }
+            .Task(_) => "task"
+            .Quote(_) => "quote"
+            .Bullet | .Ordered => "list"
+            .Front => {
+                if (try std.text.split_once(d.lines[i], ":")).ok() is .Some(p) { "prop ${p.before}" }
+                else { "front" }
+            }
+            .Table => "table"
+            .Fence => "fence"
+            .Code => "code"
+            .Rule => "rule"
+            .Blank => "blank"
+        }
+        out.push(token_id(mut ids, key))
+    }
+    out
+}
+
+/// Fold only soft wraps of simple prose. Requiring byte equality after replacing
+/// each LF with one space rules out punctuation, hard breaks and indentation changes.
+priv fn Document.prose(d: Document, start: u64, end: u64) -> Option<str> {
+    if start == end { return .None }
+    let out = ""
+    for i in start..end {
+        let s = d.lines[i]
+        if !(d.kinds[i].block is .Para) || s.trim() != s || s.contains("\\") || s.contains("`") ||
+           s.contains("[") || s.contains("<") || s.contains("*") || s.contains("_") || s.contains("~") ||
+           s.contains("|") || s.contains(r"$") || s.contains("=") || s.contains(":") { return .None }
+        if i > start { out.push(" ") }
+        out.push(s)
+    }
+    .Some(move out)
+}
+
+priv fn Document.single(d: Document, i: u64, other: Document, added: bool) -> Row {
+    let row = d.row(i)
+    let line = d.lines[i]
+    if added {
+        row.b = .Some(i)
+        if !line.is_empty() { row.right.push((0, line.len())) }
+    } else {
+        row.a = .Some(i)
+        if !line.is_empty() { row.left.push((0, line.len())) }
+    }
+    if i + 1 == d.lines.len() && line.is_empty() { row.note = "Final newline" }
+    else if row.level > 0 && d.moved(i, other) is .Some(j) {
+        row.note = if added { "Moved from L${j + 1}" } else { "Moved to L${j + 1}" }
+    } else if d.kinds[i].block is .Front { row.note = "Property" }
+    else if d.kinds[i].block is .Blank { row.note = "Blank line" }
+    else if d.kinds[i].block is .Para && line.len() <= 16_384 {
+        let links = inline_info(line)
+        if links.image { row.note = "Attachment" }
+        else if !links.targets.is_empty() { row.note = if added { "Link added" } else { "Link removed" } }
+    }
+    row
+}
+
+priv struct InlineInfo {
+    targets: Vec<str> = []
+    image: bool = false
+    style_only: bool = true
+    text: str = ""
+}
+
+/// Check destinations independently of what the rendered label happens to say.
+priv fn inline_info(line: str) -> InlineInfo {
+    let info = InlineInfo {}
+    let spans: Vec<core.md.Span> = []
+    core.md.spans(line, 0, mut spans)
+    let last: u32 = 0
+    for span in spans {
+        if span.target_end > span.target_start && span.target_end != last {
+            info.targets.push(line[span.target_start.to_u64()..span.target_end.to_u64()].clone())
+            last = span.target_end
+        }
+        if span.kind is .Image { info.image = true }
+        if !(span.kind is .Text | .Syntax) || span.strike || span.mark { info.style_only = false }
+        let content = line[span.start.to_u64()..span.end.to_u64()]
+        if span.kind is .Syntax {
+            if !span.bold && !span.italic { info.style_only = false }
+        } else { info.text.push(content) }
+    }
+    info
+}
+
+/// A pipe or padding space can carry a combining mark. Fall back to the existing
+/// highlights if the Markdown parser's byte cut would split that grapheme.
+priv fn safe_ranges(s: str, spans: Vec<(u64, u64)>) -> bool {
+    let at: u64 = 0
+    for (lo, hi) in spans {
+        while at < lo { at = std.text.next_grapheme(s, at) }
+        if at != lo { return false }
+        while at < hi { at = std.text.next_grapheme(s, at) }
+        if at != hi { return false }
+    }
+    true
+}
+
+/// Compare cell contents rather than column separators. Escaped pipes, code and wiki aliases
+/// use the same boundaries as Noltz tables. Keep word highlights on an ambiguous shape.
+priv fn cells(a: str, b: str, mut row: Row) {
+    let old = core.table.cells(a, 0)
+    let new = core.table.cells(b, 0)
+    row.note = "Table row"
+    if old.len() != new.len() { return }
+    let left: Vec<(u64, u64)> = []
+    let right: Vec<(u64, u64)> = []
+    for k in 0..old.len() {
+        let x = old[k]
+        let y = new[k]
+        if a[x.from..x.to] == b[y.from..y.to] { continue }
+        // Include padding on a clear or a padding-only edit.
+        if x.start == x.end || y.start == y.end || a[x.start..x.end] == b[y.start..y.end] {
+            if x.from < x.to { left.push((x.from, x.to)) }
+            if y.from < y.to { right.push((y.from, y.to)) }
+        } else {
+            left.push((x.start, x.end))
+            right.push((y.start, y.end))
+        }
+    }
+    let n = std.num.max(left.len(), right.len())
+    if n > 0 && safe_ranges(a, left) && safe_ranges(b, right) {
+        row.left = move left
+        row.right = move right
+        row.note = if n == 1 { "Table cell" } else { "$n cells" }
+    }
+}
+
+priv fn task(mark: u32) -> bool { mark == 'x' || mark == 'X' }
+
+priv fn punctuation(s: str, spans: Vec<(u64, u64)>) -> bool {
+    for (lo, hi) in spans {
+        for ch in s[lo..hi].chars() {
+            let c: u32 = ch
+            if c != '.' && c != ',' && c != '!' && c != '?' && c != ':' && c != ';' &&
+               c != '(' && c != ')' && c != '-' && c != 0x2026 && c != 0x2019 { return false }
+        }
+    }
+    true
+}
+
+priv fn describe(a: str, b: str, old: core.md.Line, new: core.md.Line, mut row: Row) {
+    if a.len() + b.len() > 16_384 { row.note = "Long line"; return }
+    if old.block is .Front { row.note = "Property"; return }
+    if row.code { row.note = "Code"; return }
+    if old.block is .Table { cells(a, b, mut row); return }
+    let x = inline_info(a)
+    let y = inline_info(b)
+    if x.targets != y.targets {
+        row.note = if x.image || y.image { "Attachment" }
+        else if x.targets.len() < y.targets.len() { "Link added" }
+        else if x.targets.len() > y.targets.len() { "Link removed" }
+        else { "Link target" }
+    } else if old.block is .Heading(l) && new.block is .Heading(r) {
+        row.note = if l == r { "Heading renamed" } else { "Heading level" }
+    } else if old.block is .Task(s) && new.block is .Task(t) && s != t {
+        row.note = if task(t) && !task(s) { "Completed" } else if task(s) && t == ' ' { "Reopened" } else { "Task status" }
+    } else if new.opens || old.opens { row.note = "Callout" }
+    else if old.indent != new.indent { row.note = "Indentation" }
+    else if visible(a) != a || visible(b) != b { row.note = "Whitespace / control" }
+    else if a.replace(" ", "") == b.replace(" ", "") { row.note = "Whitespace" }
+    else if punctuation(a, row.left) && punctuation(b, row.right) { row.note = "Punctuation" }
+    else if x.style_only && y.style_only && x.text == y.text && new.block is .Para {
+        row.note = "Formatting"
+        row.quiet = true
+    }
+}
+priv fn pair(a: Document, b: Document, i: u64, j: u64, mut fuel: u64) -> Row {
+    let row = b.row(j)
+    row.a = .Some(i)
+    row.b = .Some(j)
+    let old = a.lines[i]
+    let new = b.lines[j]
+    if old == new { row.changed = false; return row }
+    let (left, right) = highlights(old, new, mut fuel)
+    row.left = move left
+    row.right = move right
+    if a.keys[i] == b.keys[j] {
+        row.note = "Line ending"
+        row.quiet = i + 1 < a.lines.len() && j + 1 < b.lines.len()
+    } else { describe(old, new, a.kinds[i], b.kinds[j], mut row) }
+    row
+}
+
+priv fn Diff.append(mut diff: Diff, move row: Row, wrapped: bool) {
+    if row.changed {
+        if row.a.is_some() { diff.removed += 1 }
+        if row.b.is_some() { diff.added += 1 }
+        if wrapped {
+            row.note = "Rewrapped"
+            row.quiet = true
+        }
+    }
+    diff.rows.push(move row)
+}
+
+priv fn Diff.gap(mut diff: Diff, a: Document, b: Document, start: (u64, u64), end: (u64, u64), mut fuel: u64) {
+    if start == end { return }
+    let wrapped = false
+    let matches: Vec<(u64, u64)> = []
+    let m = end.0 - start.0
+    let n = end.1 - start.1
+    if m > 0 && n > 0 {
+        if (m > 1 || n > 1) && a.prose(start.0, end.0) is .Some(text) && b.prose(start.1, end.1) is .Some(other) {
+            wrapped = text == other
+        }
+        let ids: Map<str, u64> = Map.new()
+        let x = a.shapes(start.0, end.0, b, mut ids)
+        let y = b.shapes(start.1, end.1, a, mut ids)
+        align(x, y, (0, 0), (m, n), mut fuel, mut matches)
+    }
+    matches.push((m, n))
+    let (i, j) = start
+    for (x, y) in matches {
+        while i < start.0 + x { diff.append(a.single(i, b, false), wrapped); i += 1 }
+        while j < start.1 + y { diff.append(b.single(j, a, true), wrapped); j += 1 }
+        if x < m {
+            diff.append(pair(a, b, i, j, mut fuel), wrapped)
+            i += 1
+            j += 1
+        }
+    }
+}
+
+/// Each source index occurs exactly once and in order. Exact matches and uncertain
+/// alignments share this invariant, including when a budget is exhausted.
+pub fn compare(before: str, after: str) -> Diff {
+    let ids: Map<str, u64> = Map.new()
+    let a = parse(before, mut ids)
+    let b = parse(after, mut ids)
+    let matches = line_pairs(a.keys, b.keys, ids.len())
+    let end = (a.lines.len(), b.lines.len())
+    matches.push(end)
+    let word_fuel: u64 = 4_000_000
+    let start = (0u64, 0u64)
+    let diff = Diff {}
+    for at in matches {
+        diff.gap(a, b, start, at, mut word_fuel)
+        if at != end { diff.append(pair(a, b, at.0, at.1, mut word_fuel), false) }
+        start = (at.0 + 1, at.1 + 1)
+    }
+    diff
+}
+
+/// Tracked prose is an intentionally narrow projection. Validate both sources and
+/// the result, so joining them cannot accidentally introduce Markdown syntax.
+priv fn plain(line: str, level: u8) -> bool {
+    if line.is_empty() || line.trim() != line || visible(line) != line || line.contains("  ") { return false }
+    if line.contains("[") || line.contains("|") || line.contains("`") || line.contains("*") ||
+       line.contains("_") || line.contains("~") || line.contains("<") || line.contains("\\") ||
+       line.contains("==") || line.contains(r"$") { return false }
+    let carry: core.md.Carry = .Body
+    let l = core.md.scan_line(line, mut carry)
+    if level == 0 {
+        if !(l.block is .Para) { return false }
+    } else if l.block != core.md.Block.Heading(level) { return false }
+    let spans: Vec<core.md.Span> = []
+    core.md.spans(line, l.content, mut spans)
+    for sp in spans { if !(sp.kind is .Text) { return false } }
+    true
+}
+
+priv fn has_word(s: str) -> bool {
+    for ch in s.chars() { if std.text.is_alphanumeric(ch) { return true } }
+    false
+}
+
+/// Tracked prose, followed by removal and insertion ranges into the combined line.
+/// The original sources stay separate. Ambiguous changes need two literal rows.
+pub fn tracked(a: str, b: str, r: Row) -> Option<(str, Vec<(u64, u64)>, Vec<(u64, u64)>)> {
+    if !r.changed || r.a.is_none() || r.b.is_none() || r.quiet || r.code || a == b || a.len() + b.len() > 8192 { return .None }
+    if !r.note.is_empty() && r.note != "Heading renamed" { return .None }
+    if !plain(a, r.level) || !plain(b, r.level) { return .None }
+    let fuel: u64 = 2048
+    let (left, right) = word_changes(a, b, mut fuel, true)
+    if fuel == 0 || left.is_empty() || left.len() != right.len() || left.len() > 16 { return .None }
+    let out = ""
+    let minus: Vec<(u64, u64)> = []
+    let plus: Vec<(u64, u64)> = []
+    let (x, y) = (0u64, 0u64)
+    for k in 0..left.len() {
+        let (lo, hi) = left[k]
+        let (at, to) = right[k]
+        if a[x..lo] != b[y..at] { return .None }
+        out.push(a[x..lo])
+        if lo < hi {
+            if !has_word(a[lo..hi]) { return .None }
+            let start = out.len()
+            out.push(a[lo..hi])
+            minus.push((start, out.len()))
+        }
+        if at < to {
+            if !has_word(b[at..to]) { return .None }
+            if lo < hi { out.push(" ") }
+            let start = out.len()
+            out.push(b[at..to])
+            plus.push((start, out.len()))
+        }
+        x = hi
+        y = to
+    }
+    if a[x..] != b[y..] { return .None }
+    out.push(a[x..])
+    if !plain(out, r.level) { return .None }
+    .Some((move out, move minus, move plus))
+}
+
+/// A shared block marker can stay rendered if the text on both sides is safe prose.
+/// Task transitions require identical body bytes and exactly the conventional marks.
+pub fn tracked_block(a: str, b: str, r: Row) -> Option<(str, Vec<(u64,u64)>, Vec<(u64,u64)>)> {
+    if r.code || a.len() + b.len() > 8192 || !r.changed || r.quiet { return .None }
+    let carry: core.md.Carry = .Body
+    let x = core.md.scan_line(a, mut carry)
+    carry = .Body
+    let y = core.md.scan_line(b, mut carry)
+    let cut = x.content.to_u64()
+    if cut == 0 || x.content != y.content || x.opens || y.opens { return .None }
+    if x.block is .Task(s) && y.block is .Task(t) && ((s == ' ' && task(t)) || (task(s) && t == ' ')) {
+        if a[cut..] != b[cut..] || !plain(a[cut..], 0) { return .None }
+        let prefix = a[..cut].clone().replace("[x]", "[ ]").replace("[X]", "[ ]")
+        if prefix != b[..cut].clone().replace("[x]", "[ ]").replace("[X]", "[ ]") { return .None }
+        let old = if s == ' ' { "Open" } else { "Done" }
+        let new = if t == ' ' { "Open" } else { "Done" }
+        let text = "$b    ·    $old → $new"
+        return .Some((text.clone(), [(text.len()-13, text.len()-9)], [(text.len()-4, text.len())]))
+    }
+    if x.block != y.block || !(x.block is .Quote(_) | .Bullet | .Ordered) || a[..cut] != b[..cut] { return .None }
+    let (body, minus, plus) = tracked(a[cut..], b[cut..], r)?
+    .Some(("${a[..cut]}$body", [(lo + cut, hi + cut) for (lo, hi) in minus], [(lo + cut, hi + cut) for (lo, hi) in plus]))
+}
+
+/// A link is a candidate for a local existence check only with an explicit document
+/// or picture path. A bare wiki name needs the checkout's full note index.
+pub fn local_targets(line: str) -> Vec<str> {
+    let found: Vec<str> = []
+    if line.len() > 16384 || !line.contains("[") { return found }
+    let spans: Vec<core.md.Span> = []
+    core.md.spans(line, 0, mut spans)
+    for sp in spans {
+        if sp.target_end <= sp.target_start { continue }
+        let target = line[sp.target_start.to_u64()..sp.target_end.to_u64()].clone()
+        if target.contains(":") || target.starts_with("//") || target.contains("?") || target.contains("\0") { continue }
+        if (target.ends_with(".md") || core.vault.is_picture(target)) && !found.contains(target) {
+            found.push(target.clone())
+            if found.len() >= 16 { break }
+        }
+    }
+    found
+}

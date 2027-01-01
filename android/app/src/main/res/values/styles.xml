@@ -1,0 +1,9 @@
+<resources>
+    <color name="surface">#FFFFFF</color>
+    <color name="accent">#6750E0</color>
+    <style name="Theme.Noltz" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/surface</item>
+        <item name="android:windowSplashScreenBackground">@color/surface</item>
+        <item name="android:colorAccent">@color/accent</item>
+    </style>
+</resources>

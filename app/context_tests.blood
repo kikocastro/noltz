@@ -1,0 +1,788 @@
+/// The menus of the right mouse button, through real events.
+namespace app
+
+/// The right button goes down and up at a point of the window.
+fn Rig.right(mut r: Rig, x: f32, y: f32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.button(x, y, 1 << ui.engine.BUTTON_SHIFT)
+}
+
+/// `mods` as macOS sends them, with the button in them.
+fn Rig.button(mut r: Rig, x: f32, y: f32, mods: u32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.send(.Move { x, y })
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_MOVE, ui.engine.EV_UP] {
+        let ev = ui.engine.HostEvent { kind, mods: if kind == ui.engine.EV_MOVE { 0 } else { mods }, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: r.now }
+        let _ = ui.engine.dispatch_host_event_with(ev, mut r.w, mut r.a, draw_desk, keep)
+        let got = std.mem.replace(mut r.a.inbox, [])
+        for m in move got { r.apply(move m) }
+    }
+    r.frames(2)
+}
+
+fn middle(at: Option<ui.Rect>) -> (f32, f32) {
+    let b = at ?? ui.Rect { x: -9.0, y: -9.0, w: 0.0, h: 0.0 }
+    (b.x + b.w / 2.0, b.y + b.h / 2.0)
+}
+
+/// Right-clicks the tab, or the row of the file list, of `path`.
+fn Rig.right_tab(mut r: Rig, path: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let pane = r.a.s.docs[r.a.s.tab_at(path) ?? 0].pane
+    let (c, _) = r.a.s.spot(pane)
+    let (x, y) = middle(r.w.rect_of(ui.key("root").child("main").child("panes").child("c${r.a.s.cols[c].id}").child("p$pane").child("tabs").child(path)))
+    r.right(x, y)
+}
+
+priv fn row_id(path: str) -> ui.Id { ui.key("root").child("cols").child("tree").child("rows").child(path) }
+
+fn Rig.right_row(mut r: Rig, path: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let (x, y) = middle(r.w.rect_of(row_id(path)))
+    r.right(x, y)
+}
+
+/// The names in the open menu, those that can't be picked in brackets.
+fn Rig.menu(r: Rig) -> str {
+    let .Some(c) = r.a.s.context else { return "none" }
+    std.text.join([if q.on { CHOICES[q.choice].name.clone() } else { "(${CHOICES[q.choice].name})" } for q in c.rows], ", ")
+}
+
+/// Clicks the item called `name`.
+fn Rig.choose(mut r: Rig, name: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let at: Option<u64> = .None
+    if r.a.s.context is .Some(c) { for k in 0..c.rows.len() { if CHOICES[c.rows[k].choice].name == name { at = .Some(k) } } }
+    let .Some(k) = at else { r.a.s.toast = "no item $name"; return }
+    let card = if r.a.s.context is .Some(c) { c.card(r.a.s.win_w, r.a.s.win_h) } else { ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    let y = card.y + CARD_PAD
+    if r.a.s.context is .Some(c) { for i in c.first..k + 1 { y += c.row_h(i) } }
+    r.click(card.x + 60.0, y - CHOICE_H / 2.0)
+}
+
+fn Rig.open_tabs(r: Rig, pane: u64) -> str { std.text.join([r.a.s.docs[i].title.clone() for i in r.a.s.tabs(pane)], " ") }
+
+fn Rig.clip(r: Rig) -> str { if r.a.s.held_text is .Some(t) { t.clone() } else { "" } }
+
+/// A window with notes A to E, the last in front.
+priv fn five(dir: str) -> Rig needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    for n in ["A", "B", "C", "D", "E"] { std.sys.write_text("$dir/$n.md", "note $n\n")? }
+    let r = Rig.open(dir)?
+    for n in ["A", "B", "C", "D", "E"] { r.a.s.open_note("$n.md", .None) }
+    r.send_tick()
+    r
+}
+
+test "the menu of a tab acts on that tab, wherever the keyboard is" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = five(t.path())?
+        r.right_tab("B.md")
+        assert r.menu() == "Close, Close others, Close to the right, Close to the left, Close all, Split right, Split down, Move to next pane, Rename…, Copy path, Copy link, Reveal in sidebar, Pin to sidebar, Show in Finder, Move to Trash…"
+        // The split rows show the keys that move the tab, not those that open an empty pane.
+        for c in CHOICES {
+            if c.menu is .Tab && c.act is .SplitRight { assert c.cmd is .Some(.TabRight) }
+            if c.menu is .Tab && c.act is .SplitDown { assert c.cmd is .Some(.TabDown) }
+        }
+        assert r.a.s.docs[r.a.s.cur].path == "E.md" && r.a.s.is_ringed(.Tab(r.a.s.docs[1].id)) && !r.a.s.is_ringed(.Tab(r.a.s.docs[4].id))
+        r.choose("Copy link")
+        assert r.clip() == "[[B]]" && r.a.s.context is .None
+        r.right_tab("B.md")
+        r.choose("Copy path")
+        assert r.clip() == r.a.s.vault.disk_path("B.md") && r.clip().starts_with("/")
+        // The keyboard is back in the page.
+        r.type("x")
+        assert r.a.s.docs[4].buf.text() == "xnote E\n"
+        r.right_tab("B.md")
+        r.choose("Close")
+        assert r.open_tabs(1) == "A C D E" && r.a.s.docs[r.a.s.cur].path == "E.md"
+        r.right_tab("C.md")
+        r.choose("Rename…")
+        assert r.a.s.panel is .Rename && r.a.s.query == "C" && r.a.s.subject == "C.md"
+        r.key(.Escape, ui.Mods {})
+        r.right_tab("C.md")
+        r.choose("Move to Trash…")
+        assert r.a.s.panel is .Trash
+        r.key(.Enter, ui.Mods {})
+        assert !(std.sys.Fs.exists("${r.dir}/C.md")?) && r.open_tabs(1) == "A D E" && r.a.s.docs[r.a.s.cur].path == "E.md"
+        r.right_tab("A.md")
+        r.choose("Show in Finder")
+        assert !r.a.s.toast_bad
+        r.sh.close()
+    }
+}
+
+test "closing many tabs saves them, and reopening puts them back in order" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = five(t.path())?
+        r.type("last ")
+        r.right_tab("C.md")
+        r.choose("Close to the right")
+        // Its own tab takes the front.
+        assert r.open_tabs(1) == "A B C" && r.a.s.docs[r.a.s.cur].path == "C.md"
+        assert std.sys.Fs.read_text("${r.dir}/E.md")? == "last note E\n"
+        r.key(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true })
+        r.key(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true })
+        assert r.open_tabs(1) == "A B C D E"
+        r.right_tab("B.md")
+        r.choose("Close to the left")
+        assert r.open_tabs(1) == "B C D E" && r.a.s.docs[r.a.s.cur].path == "E.md"
+        r.right_tab("C.md")
+        r.choose("Close others")
+        assert r.open_tabs(1) == "C" && r.a.s.docs[r.a.s.cur].path == "C.md"
+        for _ in 0..3 { r.key(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true }) }
+        assert r.open_tabs(1) == "C B D E"
+        r.right_tab("D.md")
+        r.choose("Close all")
+        assert r.a.s.docs.is_empty() && r.a.s.pane_ids().len() == 1
+        for _ in 0..4 { r.key(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true }) }
+        assert r.open_tabs(1) == "C B D E"
+        r.sh.close()
+    }
+}
+
+test "a tab that changed on disk stays open when others close, and nothing is overwritten" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = five(t.path())?
+        r.a.s.show_tab(1)
+        r.a.s.edited(r.a.s.docs[1].buf.insert("mine "))
+        r.a.s.show(4)
+        r.type("saved ")
+        std.sys.write_text("${r.dir}/B.md", "theirs\n")?
+        r.right_tab("D.md")
+        r.choose("Close all")
+        assert r.open_tabs(1) == "B" && r.a.s.docs[0].conflict && r.a.s.docs[0].buf.text() == "mine note B\n"
+        assert r.a.s.toast_bad && r.a.s.toast.contains("“B”")
+        assert std.sys.Fs.read_text("${r.dir}/B.md")? == "theirs\n" && std.sys.Fs.read_text("${r.dir}/E.md")? == "saved note E\n"
+        r.sh.close()
+    }
+}
+
+test "tabs of other panes are left alone, and tabs split off and move" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = five(t.path())?
+        r.right_tab("B.md")
+        r.choose("Split right")
+        let ids = r.a.s.pane_ids()
+        assert ids.len() == 2 && r.open_tabs(ids[0]) == "A C D E" && r.open_tabs(ids[1]) == "B" && r.a.s.focus == ids[1]
+        assert r.a.s.panel is .None
+        // Alone in its pane it has nowhere to split to.
+        r.right_tab("B.md")
+        assert r.menu().starts_with("Close, (Close others), (Close to the right), (Close to the left), Close all, (Split right), (Split down), Move to next pane")
+        r.key(.Escape, ui.Mods {})
+        r.right_tab("D.md")
+        r.choose("Move to next pane")
+        assert r.open_tabs(ids[0]) == "A C E" && r.open_tabs(ids[1]) == "B D" && r.a.s.focus == ids[1]
+        // Closing in the other pane keeps the keyboard here.
+        r.right_tab("C.md")
+        r.choose("Close others")
+        assert r.open_tabs(ids[0]) == "C" && r.open_tabs(ids[1]) == "B D" && r.a.s.focus == ids[1] && r.a.s.docs[r.a.s.cur].path == "D.md"
+        r.right_tab("C.md")
+        r.choose("Close all")
+        assert r.a.s.pane_ids() == [ids[1]] && r.a.s.docs[r.a.s.cur].path == "D.md"
+        r.right_tab("B.md")
+        r.choose("Split down")
+        assert r.a.s.cols.len() == 1 && r.a.s.cols[0].panes.len() == 2 && r.a.s.docs[r.a.s.cur].path == "B.md"
+        r.sh.close()
+    }
+}
+
+test "the only tab can't go anywhere, and a narrow window has no room to split" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.right_tab("One.md")
+        assert r.menu().starts_with("Close, (Close others), (Close to the right), (Close to the left), Close all, (Split right), (Split down), (Move to next pane), Rename…")
+        // A click on a dimmed item does nothing and leaves the menu.
+        r.choose("Split right")
+        assert r.a.s.context is .Some(_) && r.a.s.pane_ids().len() == 1
+        r.key(.Escape, ui.Mods {})
+        r.a.s.open_note("Two.md", .None)
+        r.a.s.win_w = 700.0
+        assert !r.a.s.can(.Tab(r.a.s.docs[1].id), .SplitRight) && r.a.s.can(.Tab(r.a.s.docs[1].id), .SplitDown)
+        assert !r.a.s.can(.Note("Pasta/Ação.md"), .OpenBeside)
+        r.sh.close()
+    }
+}
+
+test "the menu of a note in the file list" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        std.sys.write_text("${r.dir}/Win.md", "um\r\nação\r\n")?
+        r.a.s.disk_changed()
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.right_row("Win.md")
+        assert r.menu() == "Open, Open in split, Rename…, Move to folder…, Duplicate, Copy link, Copy path, Pin to sidebar, Show in Finder, Move to Trash…"
+        assert r.a.s.docs.len() == 1 && r.a.s.is_ringed(.Note("Win.md"))
+        r.choose("Duplicate")
+        assert std.sys.Fs.read_text("${r.dir}/Win copy.md")? == "um\r\nação\r\n" && r.a.s.docs[r.a.s.cur].path == "Win copy.md"
+        // A copy of the copy, with edits not saved yet, takes the next free name.
+        r.type("x")
+        std.sys.write_text("${r.dir}/Win copy 2.md", "taken\n")?
+        r.right_row("Win copy.md")
+        r.choose("Duplicate")
+        assert std.sys.Fs.read_text("${r.dir}/Win copy 2.md")? == "taken\n" && std.sys.Fs.read_text("${r.dir}/Win copy 3.md")? == "xum\r\nação\r\n"
+        r.right_row("Two.md")
+        r.choose("Open in split")
+        assert r.a.s.cols.len() == 2 && r.a.s.docs[r.a.s.cur].path == "Two.md" && r.a.s.tabs(r.a.s.focus).len() == 1
+        // An open note moves there, as it is open once.
+        r.right_row("One.md")
+        r.choose("Open in split")
+        assert r.a.s.cols.len() == 3 && r.a.s.docs[r.a.s.cur].path == "One.md" && r.a.s.tabs(r.a.s.focus).len() == 1
+        r.right_row("Win.md")
+        r.choose("Move to folder…")
+        assert r.a.s.panel is .MoveTo && r.a.s.subject == "Win.md"
+        r.type("Pasta")
+        r.key(.Enter, ui.Mods {})
+        assert std.sys.Fs.exists("${r.dir}/Pasta/Win.md")? && !(std.sys.Fs.exists("${r.dir}/Win.md")?)
+        assert r.a.s.docs[r.a.s.cur].path == "One.md"
+        r.right_row("Two.md")
+        r.choose("Open")
+        assert r.a.s.docs[r.a.s.cur].path == "Two.md"
+        r.sh.close()
+    }
+}
+
+test "the menus of a folder and of the empty part of the file list" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        std.sys.Fs.make_dir_all("${r.dir}/Pasta/Sub/Fundo")?
+        std.sys.Fs.make_dir_all("${r.dir}/Pasta 2")?
+        std.sys.write_text("${r.dir}/Pasta/Sub/Fundo/x.md", "x\n")?
+        std.sys.write_text("${r.dir}/Pasta 2/y.md", "y\n")?
+        r.a.s.disk_changed()
+        r.frames(2)
+        r.right_row("Pasta/")
+        assert r.menu() == "New note here…, Search in folder…, Pin to sidebar, Show only this folder, Expand all inside, (Collapse all inside), Show in Finder" && r.a.s.is_ringed(.Folder("Pasta/"))
+        r.choose("Expand all inside")
+        assert r.a.s.open_folders.len() == 3 && !r.a.s.open_folders.contains("Pasta 2/")
+        r.right_row("Pasta/Sub/")
+        assert r.menu().contains("(Expand all inside), Collapse all inside")
+        r.choose("Collapse all inside")
+        assert r.a.s.open_folders.len() == 1
+        r.right_row("Pasta/")
+        r.choose("New note here…")
+        assert r.a.s.panel is .NewNote && r.a.s.query == "Pasta/"
+        // Without a name there is nothing to make.
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.panel is .NewNote
+        r.type("Nova")
+        r.key(.Enter, ui.Mods {})
+        assert std.sys.Fs.exists("${r.dir}/Pasta/Nova.md")? && r.a.s.docs[r.a.s.cur].path == "Pasta/Nova.md"
+        r.right(100.0, 600.0)
+        assert r.menu() == "New note…, Collapse all folders"
+        r.choose("Collapse all folders")
+        assert r.a.s.open_folders.is_empty() && r.a.s.tree.len() == 4
+        r.right(100.0, 600.0)
+        assert r.menu() == "New note…, (Collapse all folders)"
+        r.choose("New note…")
+        assert r.a.s.panel is .NewNote && r.a.s.query.is_empty()
+        r.sh.close()
+    }
+}
+
+/// Where byte `col` of `line` is in the window.
+fn Rig.point(mut r: Rig, line: u64, col: u64) -> (f32, f32) needs { ui.WindowHost } {
+    let i = r.a.s.cur
+    let page = r.page()
+    let c = r.a.s.docs[i].layout.caret(r.a.s.docs[i].buf.line(line), line, col, mut r.a.s.ruler)
+    let y = page.y + PAGE_TOP - r.a.s.docs[i].scroll + r.a.s.docs[i].layout.tops[line] + c.y + c.h / 2.0
+    (page.x + r.a.s.text_x(r.a.s.focus) + r.a.s.docs[i].layout.lines[line].inset + c.x + 1.0, y)
+}
+
+test "a right click moves the caret, but keeps the selection it is in" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        std.sys.write_text("${r.dir}/P.md", "primeira ação aqui\n\noutra linha\n")?
+        r.a.s.disk_changed()
+        r.a.s.open_note("P.md", .None)
+        r.send_tick()
+        let (x, y) = r.point(2, 6)
+        r.right(x, y)
+        assert r.menu() == "Paste, Paste as plain text, Select all, Copy path"
+        assert r.head() == (core.buffer.Pos { line: 2, col: 6 })
+        r.a.s.held_text = .Some("**x** ")
+        r.choose("Paste")
+        assert r.text() == "primeira ação aqui\n\noutra **x** linha\n"
+        r.cmd('z')
+        assert r.text() == "primeira ação aqui\n\noutra linha\n"
+        // In the selection.
+        r.a.s.docs[0].buf.select_word(core.buffer.Pos { line: 0, col: 10 })
+        r.frames(2)
+        assert r.a.s.has_bar()
+        let (x, y) = r.point(0, 12)
+        r.right(x, y)
+        assert r.menu() == "Cut, Copy, Paste, Paste as plain text, Bold, Italic, Strikethrough, Highlight, Inline code, Link…, Copy path"
+        assert r.a.s.docs[0].buf.selected_text() == "ação" && !r.a.s.has_bar()
+        r.choose("Bold")
+        assert r.text().starts_with("primeira **ação** aqui")
+        r.cmd('z')
+        assert r.text().starts_with("primeira ação aqui") && r.a.s.docs[0].buf.selected_text() == "ação"
+        let (x, y) = r.point(0, 12)
+        r.right(x, y)
+        r.choose("Copy")
+        assert r.clip() == "ação" && r.text().starts_with("primeira ação aqui")
+        let (x, y) = r.point(0, 12)
+        r.right(x, y)
+        r.choose("Cut")
+        assert r.text().starts_with("primeira  aqui")
+        r.cmd('z')
+        assert r.text().starts_with("primeira ação aqui")
+        // Beside it on the same line the selection goes.
+        let (x, y) = r.point(0, 2)
+        r.right(x, y)
+        assert r.menu().starts_with("Paste,") && r.a.s.docs[0].buf.selected_text().is_empty() && r.head().col == 2
+        r.choose("Select all")
+        assert r.a.s.docs[0].buf.selected_text() == "primeira ação aqui\n\noutra linha\n"
+        // ⌃ with the left button is a right click too.
+        r.click(x, y)
+        r.button(x, y, 8)
+        assert r.menu().starts_with("Paste,")
+        r.sh.close()
+    }
+}
+
+test "the menu of a link" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        std.sys.write_text("${r.dir}/L.md", "topo\n\nver [[two#Um|dois]] e [site](https://example.com/a) e [[Falta]] fim\n\n![[Two]]\n")?
+        r.a.s.disk_changed()
+        r.a.s.open_note("L.md", .None)
+        r.send_tick()
+        let (x, y) = r.point(2, 14)
+        r.right(x, y)
+        assert r.menu() == "Open, Open in split, Copy link, Edit link…, Copy path" && !r.a.s.context_rects.is_empty()
+        r.choose("Copy link")
+        assert r.clip() == "[[Two#Um]]"
+        let (x, y) = r.point(2, 25)
+        r.right(x, y)
+        assert r.menu() == "Open, (Open in split), Copy link, Edit link…, Copy path"
+        r.choose("Copy link")
+        assert r.clip() == "https://example.com/a"
+        let (x, y) = r.point(2, 25)
+        r.right(x, y)
+        r.choose("Edit link…")
+        assert r.a.s.link is .Some(l) && l.url == "https://example.com/a" && l.text == "site"
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.link is .None && !r.a.s.docs[0].dirty()
+        let line = "ver [[two#Um|dois]] e [site](https://example.com/a) e [[Falta]] fim"
+        let (x, y) = r.point(2, (line.find("Falta") ?? 0) + 2)
+        r.right(x, y)
+        assert r.menu() == "Open, (Open in split), Copy link, Edit link…, Copy path"
+        r.choose("Copy link")
+        assert r.clip() == "[[Falta]]" && !(std.sys.Fs.exists("${r.dir}/Falta.md")?)
+        // An embedded note counts as a link to it, which ⌘K does not change.
+        let page = r.page()
+        let y = page.y + PAGE_TOP + r.a.s.docs[0].layout.tops[4] + r.a.s.docs[0].layout.lines[4].embeds[0].y + 10.0
+        r.right(page.x + r.a.s.text_x(r.a.s.focus) + 60.0, y)
+        assert r.menu() == "Open, Open in split, Copy link, (Edit link…), Copy path" && r.a.s.context_rects.len() == 1
+        r.key(.Escape, ui.Mods {})
+        let (x, y) = r.point(2, 14)
+        r.right(x, y)
+        r.choose("Open in split")
+        assert r.a.s.cols.len() == 2 && r.a.s.docs[r.a.s.cur].path == "Two.md"
+        r.cmd('[')
+        assert r.a.s.docs[r.a.s.cur].path == "L.md"
+        r.frames(2)
+        let (x, y) = r.point(2, 14)
+        r.right(x, y)
+        r.choose("Open")
+        assert r.a.s.docs[r.a.s.cur].path == "Two.md"
+        r.sh.close()
+    }
+}
+
+test "the menu is worked with the keyboard alone" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = five(t.path())?
+        r.right_tab("A.md")
+        assert r.a.s.context is .Some(c) && c.pick is .None
+        // Nothing to the left of the first tab, so that item is stepped over.
+        for _ in 0..4 { r.key(.Down, ui.Mods {}) }
+        assert r.a.s.context is .Some(c) && CHOICES[c.rows[c.pick ?? 0].choice].name == "Close all"
+        r.key(.Up, ui.Mods {})
+        assert r.a.s.context is .Some(c) && CHOICES[c.rows[c.pick ?? 0].choice].name == "Close to the right"
+        r.key(.End, ui.Mods {})
+        assert r.a.s.context is .Some(c) && CHOICES[c.rows[c.pick ?? 0].choice].name == "Move to Trash…"
+        r.key(.Down, ui.Mods {})
+        assert r.a.s.context is .Some(c) && c.pick == .Some(0)
+        // Letters go to a name, the same one again to the next, and a pause starts over.
+        r.type("c")
+        assert r.a.s.context is .Some(c) && CHOICES[c.rows[c.pick ?? 0].choice].name == "Close others"
+        r.frames(70)
+        r.type("c")
+        r.type("o")
+        assert r.a.s.context is .Some(c) && CHOICES[c.rows[c.pick ?? 0].choice].name == "Copy path"
+        r.type("p")
+        r.type("y")
+        r.key(.Space, ui.Mods {})
+        r.type("l")
+        assert r.a.s.context is .Some(c) && CHOICES[c.rows[c.pick ?? 0].choice].name == "Copy link"
+        // No shortcut gets past it.
+        r.cmd('w')
+        assert r.a.s.docs.len() == 5 && r.a.s.context is .Some(_)
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.context is .None && r.clip() == "[[A]]"
+        r.right_tab("A.md")
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.context is .None
+        // A press beside it only closes it.
+        r.right_tab("A.md")
+        r.click(900.0, 500.0)
+        assert r.a.s.context is .None && r.a.s.docs[r.a.s.cur].path == "E.md"
+        r.type("z")
+        assert r.text() == "znote E\n"
+        r.sh.close()
+    }
+}
+
+test "the menu stays inside the window, however small" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = five(t.path())?
+        let id = r.a.s.docs[1].id
+        for (w, h) in [(1180.0f32, 780.0f32), (520.0, 360.0), (520.0, 120.0)] {
+            r.a.s.win_w = w
+            r.a.s.win_h = h
+            for (x, y) in [(0.0f32, 0.0f32), (w - 1.0, h - 1.0), (w / 2.0, h / 2.0)] {
+                r.apply(.Context(.Open { on: .Tab(id), x, y }))
+                for _ in 0..16 {
+                    r.apply(.Context(.Step(true)))
+                    let .Some(c) = r.a.s.context else { assert false; return }
+                    let b = c.card(w, h)
+                    assert b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= w && b.y + b.h <= h
+                    let k = c.pick ?? 99
+                    assert k >= c.first && k < c.end(h)
+                }
+            }
+        }
+        r.sh.close()
+    }
+}
+
+test "the current note is shown in the file list, by hand or by itself" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        for n in 0..60u64 { std.sys.Fs.make_dir_all("${t.path()}/Many")?; std.sys.write_text("${t.path()}/Many/n${n + 100}.md", "x\n")? }
+        let r = Rig.open(t.path())?
+        r.apply(.Run(.FollowNote))
+        assert !r.a.s.follow && !r.a.s.session().follow
+        r.a.s.open_note("Many/n150.md", .None)
+        r.send_tick()
+        assert r.a.s.open_folders.is_empty() && r.a.s.tree_scroll == 0.0
+        r.a.s.sidebar = false
+        r.a.s.focus_mode = true
+        r.key(.Char { ch: 'j' }, ui.Mods { cmd: true, shift: true })
+        assert r.a.s.side_w() > 0.0 && r.a.s.open_folders.contains("Many/") && r.a.s.tree_scroll > 0.0
+        r.frames(2)
+        let at = r.w.rect_of(row_id("Many/n150.md")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert at.y > 40.0 && at.y + at.h < 780.0 - 40.0 && r.a.s.is_ringed(.Note("Many/n150.md"))
+        r.frames(200)
+        assert !r.a.s.is_ringed(.Note("Many/n150.md"))
+        // By itself it goes there when another note comes to the front, and leaves the list alone otherwise.
+        r.a.s.run(.FollowNote)
+        r.right(100.0, 20.0)
+        assert r.menu() == "New note…, Collapse all folders"
+        r.key(.Escape, ui.Mods {})
+        r.right(100.0, 765.0)
+        r.choose("Collapse all folders")
+        assert r.a.s.tree_scroll == 0.0
+        r.a.s.after_switch()
+        assert r.a.s.open_folders.is_empty()
+        r.a.s.open_note("One.md", .None)
+        r.a.s.open_note("Many/n159.md", .None)
+        assert r.a.s.open_folders.contains("Many/") && r.a.s.tree_scroll > 0.0
+        r.sh.close()
+    }
+}
+
+test "in read-only mode what would write is dimmed, and nothing changes" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.a.s.set_read_only(true)
+        r.right_tab("One.md")
+        assert r.menu().contains("(Rename…), Copy path, Copy link, Reveal in sidebar, Pin to sidebar, Show in Finder, (Move to Trash…)")
+        r.key(.Escape, ui.Mods {})
+        r.right_row("Two.md")
+        assert r.menu() == "Open, Open in split, (Rename…), (Move to folder…), (Duplicate), Copy link, Copy path, Pin to sidebar, Show in Finder, (Move to Trash…)"
+        r.key(.Escape, ui.Mods {})
+        r.right_row("Pasta/")
+        assert r.menu().starts_with("(New note here…), Search in folder…, Pin to sidebar, Show only this folder, Expand")
+        r.key(.Escape, ui.Mods {})
+        r.a.s.docs[0].buf.select_word(core.buffer.Pos { line: 2, col: 2 })
+        r.frames(2)
+        let (x, y) = r.point(2, 2)
+        r.right(x, y)
+        assert r.menu() == "(Cut), Copy, (Paste), (Paste as plain text), (Bold), (Italic), (Strikethrough), (Highlight), (Inline code), (Link…), Copy path"
+        r.key(.Escape, ui.Mods {})
+        // Not even when asked directly.
+        r.a.s.held_text = .Some("no")
+        for k in 0..CHOICES.len() {
+            for t in [Thing.Tab(r.a.s.docs[0].id), .Note("Two.md"), .Folder("Pasta/"), .Page] {
+                if CHOICES[k].act.writes() { r.a.s.act(t, CHOICES[k].act) }
+            }
+        }
+        r.frames(3)
+        assert std.sys.Fs.read_text("${r.dir}/One.md")? == "# One\n\nHello **world** and [[Two]].\n\n- [ ] a task\n"
+        assert std.sys.Fs.read_text("${r.dir}/Two.md")? == "Second note\n" && r.a.s.vault.notes.len() == 3 && r.a.s.panel is .None
+        r.sh.close()
+    }
+}
+
+test "cutting and pasting from the menu never change folded lines" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        std.sys.write_text("${r.dir}/F.md", "# Um\n\nescondida\n\n# Dois\n\nfim\n")?
+        r.a.s.disk_changed()
+        for (act, any) in [("Cut", "x"), ("Paste", "x"), ("Paste as plain text", "x"), ("Bold", "x")] {
+            r.a.s.open_note("F.md", .None)
+            r.send_tick()
+            r.a.s.docs[0].buf.set_caret(core.buffer.Pos { line: 0, col: 4 }, false)
+            r.a.s.run(.FoldHere)
+            r.a.s.docs[0].buf.set_caret(core.buffer.Pos { line: 0, col: 2 }, false)
+            r.a.s.docs[0].buf.set_caret(core.buffer.Pos { line: 4, col: 4 }, true)
+            r.frames(2)
+            r.a.s.held_text = .Some(any.clone())
+            let (x, y) = r.point(4, 3)
+            r.right(x, y)
+            r.choose(act)
+            assert r.text() == "# Um\n\nescondida\n\n# Dois\n\nfim\n" && r.a.s.toast.starts_with("Unfolded first")
+            r.a.s.close_tab(0)
+        }
+        r.sh.close()
+    }
+}
+
+test "a menu closes when its note is read again from disk" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        let (x, y) = r.point(0, 3)
+        r.right(x, y)
+        std.sys.write_text("${r.dir}/Two.md", "curta\n")?
+        r.a.s.disk_changed()
+        assert r.a.s.context is .None
+        // One about a file that is gone does nothing.
+        r.right_row("One.md")
+        std.sys.Fs.remove("${r.dir}/One.md")?
+        r.a.s.disk_changed()
+        r.choose("Duplicate")
+        assert !(std.sys.Fs.exists("${r.dir}/One copy.md")?) && r.a.s.docs.len() == 1
+        r.sh.close()
+    }
+}
+
+test "the palette has the commands for tabs, and they act on the note in front" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = five(t.path())?
+        for (typed, left) in [("close tabs to the right", "A B C D E"), ("copy link to note", "A B C D E"), ("close other tabs", "E"), ("close all tabs", "")] {
+            r.cmd('p')
+            r.type(typed)
+            assert core.vault.bare(r.a.s.items[0].label) == typed
+            r.key(.Enter, ui.Mods {})
+            assert r.open_tabs(1) == left
+        }
+        assert r.clip() == "[[E]]"
+        r.sh.close()
+    }
+}
+
+test "random right clicks and picks never crash, and disk ends up matching the editor" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = five(t.path())?
+        std.sys.write_text("${r.dir}/F.md", "---\ntags: [a, b]\nurl: https://a.b\n---\n# Um\n\nver [[A]] ação\n\n- um\n  - dois\n\n![[B]]\n\n```\n[[C]]\n```\n| a | [[D]] |\n|---|---|\n")?
+        r.a.s.disk_changed()
+        r.a.s.open_note("F.md", .None)
+        r.a.s.held_text = .Some("ção **x** ")
+        r.send_tick()
+        let seed: u64 = 0x9E3779B97F4A7C15
+        for step in 0..700u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let dice = seed >> 24
+            match dice % 6 {
+                0 | 1 | 2 => {
+                    r.right(((dice >> 8) % 1180).to_f32(), if dice % 5 == 0 { 20.0 } else { ((dice >> 20) % 780).to_f32() })
+                    if r.a.s.context is .Some(c) {
+                        let k = (dice >> 4) % c.rows.len()
+                        r.apply(.Context(.Pick(k)))
+                    }
+                }
+                3 => r.key([ui.KeyIn.Enter, .Down, .Up, .Space, .End, .Escape][(dice >> 8) % 6], ui.Mods {})
+                4 => r.type(["a", "ção", "[[", "c"][(dice >> 8) % 4])
+                _ => r.key(.Escape, ui.Mods {})
+            }
+            if step % 50 == 0 { r.key(.Escape, ui.Mods {}); r.key(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true }) }
+        }
+        r.key(.Escape, ui.Mods {})
+        r.a.s.panel = .None
+        r.frames(60)
+        for i in 0..r.a.s.docs.len() {
+            let tab = i
+            r.a.s.save_doc(tab, false)
+            assert !r.a.s.docs[i].conflict
+            assert std.sys.Fs.read_text("${r.dir}/${r.a.s.docs[i].path}")? == r.a.s.docs[i].buf.text()
+        }
+        r.sh.close()
+    }
+}
+
+test "a click with ⌃ opens the menu and does not click" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = five(t.path())?
+        let tab = ui.key("root").child("main").child("panes").child("c${r.a.s.cols[0].id}").child("p1").child("tabs").child("B.md")
+        let (x, y) = middle(r.w.rect_of(tab))
+        r.button(x, y, 8)
+        assert r.menu().starts_with("Close, Close others") && r.a.s.docs[r.a.s.cur].path == "E.md"
+        r.key(.Escape, ui.Mods {})
+        let (x, y) = middle(r.w.rect_of(row_id("A.md")))
+        r.button(x, y, 8)
+        assert r.menu().starts_with("Open, Open in split") && r.a.s.docs[r.a.s.cur].path == "E.md"
+        r.key(.Escape, ui.Mods {})
+        let (x, y) = middle(r.w.rect_of(row_id("Pasta/")))
+        r.button(x, y, 8)
+        assert r.menu().starts_with("New note here") && r.a.s.open_folders.is_empty()
+        r.sh.close()
+    }
+}
+
+test "properties have a menu, on their header and on their lines" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.props("---\ntitle: x\n---\nbody\n")?
+        r.a.s.set_read_only(true)
+        let x = r.page().x + r.a.s.text_x(r.a.s.focus)
+        let top = r.page().y + PAGE_TOP
+        let caret = r.head()
+        r.right(x + 20.0, top + r.layout().tops[0] + 8.0)
+        assert r.menu() == "Fold or unfold properties, Open or folded in all notes" && r.head() == caret && r.layout().has_header()
+        r.choose("Fold or unfold properties")
+        assert r.layout().is_folded() && r.a.s.docs[r.a.s.cur].props == .Some(false) && r.a.s.show_props
+        r.right(x + 20.0, top + r.layout().tops[0] + 8.0)
+        r.choose("Open or folded in all notes")
+        assert !r.a.s.show_props
+        r.a.s.toggle_props()
+        r.frames(2)
+        r.right(x + 300.0, top + r.layout().tops[1] + 8.0)
+        assert r.menu() == "(Paste), (Paste as plain text), Select all, Fold or unfold properties, Open or folded in all notes, Copy path"
+        r.key(.Escape, ui.Mods {})
+        r.right(x + 20.0, top + r.layout().tops[3] + 8.0)
+        assert r.menu() == "(Paste), (Paste as plain text), Select all, Copy path"
+        r.sh.close()
+    }
+}
+
+test "Copy path in the editor uses the clicked pane and the containing note even on a selected link" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        r.send_tick()
+        r.key(.Char { ch: 'm' }, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.cols.len() == 2 && r.a.s.here() == "Pasta/Ação.md"
+        let (x, y) = r.point(0, 3)
+        r.key(.Left, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.here() == "One.md"
+        r.right(x, y)
+        assert r.menu().contains("Copy path")
+        r.choose("Copy path")
+        assert r.clip() == r.a.s.vault.disk_path("Pasta/Ação.md") && r.clip().starts_with("/")
+        r.key(.Left, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.here() == "One.md"
+        r.a.s.set_read_only(true)
+        let index = r.a.s.cur
+        r.a.s.docs[index].buf.select_word(core.buffer.Pos { line: 2, col: 23 })
+        r.frames(2)
+        let selected = r.a.s.docs[index].buf.selected_text()
+        assert selected == "Two"
+        let (x, y) = r.point(2, 23)
+        r.right(x, y)
+        let menu = r.menu()
+        assert menu.contains("Copy link") && menu.contains("(Cut)") && menu.split("Copy path").len() == 2
+        r.choose("Copy path")
+        assert r.clip() == r.a.s.vault.disk_path("One.md") && r.a.s.docs[index].buf.selected_text() == selected
+        assert r.a.s.here() == "One.md" && !r.a.s.docs[index].dirty()
+        r.sh.close()
+    }
+}
+
+test "folder menu searches descendants without changing the file list" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        defer { r.sh.close() }
+        for f in ["Pasta/Sub", "Pasta 2"] {
+            std.sys.Fs.make_dir_all("${r.dir}/$f")?
+            std.sys.write_text("${r.dir}/$f/Test.md", "needle")?
+        }
+        r.a.s.disk_changed()
+        r.frames(2)
+        r.right_row("Pasta/")
+        r.choose("Search in folder…")
+        assert r.a.s.panel is .Search && r.where_keys() == "query"
+        r.type("needle")
+        assert r.a.s.items.len() == 1 && r.a.s.top.is_empty()
+        r.plain(.Enter)
+        assert r.a.s.here() == "Pasta/Sub/Test.md"
+    }
+}
+
+test "the three dots of a row open its menu, and a note goes to the Trash from there" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = five(t.path())?
+        r.frames(2)
+        let (x, y) = middle(r.w.rect_of(row_id("B.md").child("more").child("hit")))
+        r.click(x, y)
+        assert r.menu() == "Open, Open in split, Rename…, Move to folder…, Duplicate, Copy link, Copy path, Pin to sidebar, Show in Finder, Move to Trash…"
+        // The row under the button was not opened with it.
+        assert r.a.s.docs[r.a.s.cur].path == "E.md"
+        r.choose("Copy link")
+        assert r.clip() == "[[B]]"
+        r.click(x, y)
+        r.choose("Move to Trash…")
+        r.plain(.Enter)
+        r.frames(2)
+        assert !std.sys.Fs.exists("${r.dir}/B.md")?
+        assert std.sys.Fs.exists("${r.dir}/A.md")?
+        r.sh.close()
+    }
+}

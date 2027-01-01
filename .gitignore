@@ -1,0 +1,12 @@
+.blood/
+target/
+*.app/
+.DS_Store
+.context/
+.env
+.env.*
+!.env.example
+*.p8
+*.p12
+*.key
+*.pem

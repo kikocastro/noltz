@@ -1,0 +1,317 @@
+/// One task: reading its line, and what ticking it writes.
+namespace core.tasks
+
+/// A date as it was typed. `Bad` has the shape of one but is no day, such as 2026-02-31. `On` counts
+/// days from 1970-01-01.
+@derive(Copy, Eq, Show)
+pub enum Day { None, Bad, On(i64) }
+
+@derive(Copy, Eq, Show)
+pub enum Priority { Highest, High, Medium, None, Low, Lowest }
+
+/// `line` counts from 0. `text` is the whole line, without its line break.
+@derive(Eq, Show)
+pub struct Task {
+    pub line: u64
+    pub text: str
+    pub symbol: u32
+    /// The words, without the details after them; the tags at the end stay.
+    pub description: str
+    /// Each with its `#`.
+    pub tags: Vec<str> = []
+    pub priority: Priority = .None
+    pub start: Day = .None
+    pub scheduled: Day = .None
+    pub due: Day = .None
+    pub done: Day = .None
+    pub cancelled: Day = .None
+    pub created: Day = .None
+    /// It holds a rule for repeating.
+    pub repeats: bool = false
+    /// The heading above it, as typed; empty if there is none.
+    pub heading: str = ""
+}
+
+/// The details at the end of a task, and where those that ticking changes are.
+priv struct Details {
+    task: Task
+    /// `(from, to)` of each done and each cancelled date, with the space before it.
+    done_at: Vec<(u64, u64)> = []
+    cancelled_at: Vec<(u64, u64)> = []
+    /// What the plugin does with the line once it is done: `delete` takes it away.
+    on_completion: str = ""
+    /// Where a new date goes: after the last detail, before a block link and spaces at the end.
+    end: u64
+}
+
+/// The plugin reads this many rounds of details.
+priv const MAX_ROUNDS: u64 = 21
+
+/// Where the box is: byte offset of its character, and the end of the box. Quotes, bullets and numbers
+/// may come before it.
+priv fn find_box(line: str) -> Option<(u64, u32, u64)> {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() && (is_blank(b[i]) || b[i] == '>') { i += 1 }
+    if i >= b.len() { return .None }
+    if b[i] == '-' || b[i] == '*' || b[i] == '+' { i += 1 } else {
+        let digits = i
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+        if i == digits || i - digits > 9 || i >= b.len() || (b[i] != '.' && b[i] != ')') { return .None }
+        i += 1
+    }
+    let gap = i
+    while i < b.len() && is_blank(b[i]) { i += 1 }
+    if i == gap { return .None }
+    let .Some((symbol, after)) = core.md.box_at(line, i) else { return .None }
+    .Some((i + 1, symbol, after))
+}
+
+/// Reads `line` as a task, if it is one and holds the global filter.
+pub fn Task.read(line: str, s: Settings) -> Option<Task> {
+    let .Some((_, symbol, after)) = find_box(line) else { return .None }
+    if !s.global_filter.is_empty() && !line[after..].contains(s.global_filter) { return .None }
+    let d = details(line, symbol, after)
+    let t = std.mem.replace(mut d.task, Task { line: 0, text: "", symbol: 0, description: "" })
+    t.text = line.clone()
+    if !s.global_filter.is_empty() {
+        t.description = t.description.replace(s.global_filter, "").trim()
+        let own = std.mem.replace(mut t.tags, [])
+        for tag in move own { if tag != s.global_filter { t.tags.push(tag) } }
+    }
+    .Some(t)
+}
+
+/// All that is typed after the box, details included, without a block link at the end.
+pub fn Task.typed(t: Task) -> str {
+    let .Some((_, symbol, after)) = find_box(t.text) else { return "" }
+    t.text[after..details(t.text, symbol, after).end].trim()
+}
+
+/// Reads details from the end of the line until something else is in the way, as the plugin does. Of a
+/// detail that is there twice the first counts.
+priv fn details(line: str, symbol: u32, after: u64) -> Details {
+    let b: [u8] = line
+    let d = Details { task: Task { line: 0, text: "", symbol, description: "" }, end: b.len() }
+    let end = back_over_blanks(b, after, b.len())
+    // A block link, ` ^name`, stays last.
+    let k = end
+    while k > after && is_name(b[k - 1]) { k -= 1 }
+    if k < end && k > after && b[k - 1] == '^' && k >= after + 2 && b[k - 2] == ' ' { end = back_over_blanks(b, after, k - 2) }
+    d.end = end
+    let tags: Vec<str> = []
+    for _ in 0..MAX_ROUNDS {
+        let was = end
+        for (mark, level) in [("🔺", Priority.Highest), ("⏫", .High), ("🔼", .Medium), ("🔽", .Low), ("⏬", .Lowest)] {
+            if mark_before(b, after, plain_end(b, after, end), mark) is .Some(from) { d.task.priority = level; end = back_over_blanks(b, after, from); break }
+        }
+        if date_at(b, after, end, ["✅"]) is .Some((from, day)) { d.task.done = day; let to = end; end = back_over_blanks(b, after, from); d.done_at.push((end, to)) }
+        if date_at(b, after, end, ["❌"]) is .Some((from, day)) { d.task.cancelled = day; let to = end; end = back_over_blanks(b, after, from); d.cancelled_at.push((end, to)) }
+        if date_at(b, after, end, ["📅", "📆", "🗓"]) is .Some((from, day)) { d.task.due = day; end = back_over_blanks(b, after, from) }
+        if date_at(b, after, end, ["⏳", "⌛"]) is .Some((from, day)) { d.task.scheduled = day; end = back_over_blanks(b, after, from) }
+        if date_at(b, after, end, ["🛫"]) is .Some((from, day)) { d.task.start = day; end = back_over_blanks(b, after, from) }
+        if date_at(b, after, end, ["➕"]) is .Some((from, day)) { d.task.created = day; end = back_over_blanks(b, after, from) }
+        if words_at(b, after, end, "🔁", in_rule) is .Some((from, _)) { d.task.repeats = true; end = back_over_blanks(b, after, from) }
+        if words_at(b, after, end, "🏁", is_letter) is .Some((from, value)) {
+            d.on_completion = std.text.ascii_lower_str(line[value..end].trim())
+            end = back_over_blanks(b, after, from)
+        }
+        if tag_before(line, after, end) is .Some(from) { tags.push(line[from..end].clone()); end = back_over_blanks(b, after, from) }
+        if words_at(b, after, end, "🆔", is_id) is .Some((from, _)) { end = back_over_blanks(b, after, from) }
+        if words_at(b, after, end, "⛔", is_ids) is .Some((from, _)) { end = back_over_blanks(b, after, from) }
+        if end == was { break }
+    }
+    d.task.description = line[after..end].trim()
+    tags.reverse()
+    for t in tags {
+        if !d.task.description.is_empty() { d.task.description.push(" ") }
+        d.task.description.push(t)
+    }
+    d.task.tags = tags_in(d.task.description)
+    d
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn is_name(c: u8) -> bool { is_letter(c) || is_digit(c) || c == '-' }
+priv fn is_id(c: u8) -> bool { is_name(c) || c == '_' }
+priv fn is_ids(c: u8) -> bool { is_id(c) || c == ',' || c == ' ' }
+priv fn in_rule(c: u8) -> bool { is_letter(c) || is_digit(c) || c == ',' || c == ' ' || c == '!' }
+
+priv fn back_over_blanks(b: [u8], from: u64, to: u64) -> u64 {
+    let end = to
+    while end > from && is_blank(b[end - 1]) { end -= 1 }
+    end
+}
+
+/// `end` without the invisible character that asks for an emoji in colour, U+FE0F.
+priv fn plain_end(b: [u8], from: u64, end: u64) -> u64 {
+    if end >= from + 3 && b[end - 3] == 0xEF && b[end - 2] == 0xB8 && b[end - 1] == 0x8F { end - 3 } else { end }
+}
+
+/// Where `mark` starts if it ends at `end`.
+priv fn mark_before(b: [u8], from: u64, end: u64, mark: str) -> Option<u64> {
+    let m: [u8] = mark
+    if end < from + m.len() { return .None }
+    let at = end - m.len()
+    for i in 0..m.len() { if b[at + i] != m[i] { return .None } }
+    .Some(at)
+}
+
+/// The date after one of `marks` that ends at `end`, and where its mark starts.
+priv fn date_at(b: [u8], from: u64, end: u64, marks: Vec<str>) -> Option<(u64, Day)> {
+    if end < from + 10 { return .None }
+    let at = end - 10
+    let day = day_at(b, at)
+    if day is .None { return .None }
+    let k = plain_end(b, from, back_over_blanks(b, from, at))
+    for m in marks { if mark_before(b, from, k, m) is .Some(start) { return .Some((start, day)) } }
+    .None
+}
+
+/// `YYYY-MM-DD` at byte `at`, where ten bytes have to be. `None` if it has another shape.
+priv fn day_at(b: [u8], at: u64) -> Day {
+    let n: [i64; 3] = [0, 0, 0]
+    let part: u64 = 0
+    for i in 0..10u64 {
+        let c = b[at + i]
+        if i == 4 || i == 7 { if c != '-' { return .None }; part += 1; continue }
+        if !is_digit(c) { return .None }
+        n[part] = n[part] * 10 + (c - '0').to_i64()
+    }
+    day_of(n[0], n[1], n[2])
+}
+
+priv fn day_of(year: i64, month: i64, day: i64) -> Day {
+    if month < 1 || month > 12 || day < 1 { return .Bad }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let most: i64 = match month { 2 => if leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+    if day > most { .Bad } else { .On(core.mindmap.day_of(year, month, day)) }
+}
+
+/// The run of `allowed` characters after `mark` that ends at `end`: where the mark and where the run starts.
+priv fn words_at(b: [u8], from: u64, end: u64, mark: str, allowed: |u8| -> bool) -> Option<(u64, u64)> {
+    let k = end
+    while k > from && allowed(b[k - 1]) { k -= 1 }
+    let value = k
+    while value < end && is_blank(b[value]) { value += 1 }
+    if value == end { return .None }
+    if mark_before(b, from, plain_end(b, from, back_over_blanks(b, from, k)), mark) is .Some(at) { .Some((at, value)) } else { .None }
+}
+
+/// Whether a tag goes on over `c`.
+priv fn in_tag(c: u8) -> bool {
+    !(is_blank(c) || c == '!' || c == '@' || c == '#' || c == '$' || c == '%' || c == '^' || c == '&' || c == '*' || c == '(' || c == ')' || c == ','
+        || c == '.' || c == '?' || c == '"' || c == ':' || c == '{' || c == '}' || c == '|' || c == '<' || c == '>')
+}
+
+/// Where the tag that ends at `end` starts. A space or nothing has to be before it.
+priv fn tag_before(line: str, from: u64, end: u64) -> Option<u64> {
+    let b: [u8] = line
+    let k = end
+    while k > from && in_tag(b[k - 1]) { k -= 1 }
+    if k == end || k == from || b[k - 1] != '#' { return .None }
+    if k - 1 == from || is_blank(b[k - 2]) { .Some(k - 1) } else { .None }
+}
+
+priv fn tags_in(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '#' || (i > 0 && !is_blank(b[i - 1])) { i += 1; continue }
+        let end = i + 1
+        while end < b.len() && in_tag(b[end]) { end += 1 }
+        if end > i + 1 { out.push(text[i..end].clone()) }
+        i = end
+    }
+    out
+}
+
+/// Why a task can't be ticked here; for showing.
+pub struct CannotTick { pub why: str }
+
+/// The line that ticking `line` makes: the next status in the box, and the done or cancelled date put in or
+/// taken out as the plugin does. No other byte changes. `today` counts days as `Day.On` does.
+pub fn ticked(line: str, s: Settings, today: i64) -> str fails { CannotTick } {
+    let .Some((at, symbol, after)) = find_box(line) else { fail CannotTick { why: "That line is no longer a task" } }
+    let was = s.status(symbol).kind
+    let to = s.status(symbol).next
+    let now = s.status(to).kind
+    let d = details(line, symbol, after)
+    if now is .Done && !(was is .Done) {
+        // The plugin writes the next one, or takes the line away. Doing half of that would lose the task.
+        if d.task.repeats { fail CannotTick { why: "This task repeats, and Noltz can't write the next one yet. Tick it in Obsidian, or in its note" } }
+        if d.on_completion == "delete" { fail CannotTick { why: "This task asks to be deleted when done, which Noltz does not do. Tick it in its note" } }
+    }
+    let cuts: Vec<(u64, u64)> = []
+    let adds = ""
+    if !(now is .Cancelled) { for c in d.cancelled_at { cuts.push(c) } }
+    else if !(was is .Cancelled) {
+        for c in d.cancelled_at { cuts.push(c) }
+        if s.cancelled_date { adds.push(" ❌ "); std.time.push_date(mut adds, std.time.civil_from_days(today)) }
+    }
+    if !(now is .Done) { for c in d.done_at { cuts.push(c) } }
+    else if !(was is .Done) {
+        for c in d.done_at { cuts.push(c) }
+        if s.done_date { adds.push(" ✅ "); std.time.push_date(mut adds, std.time.civil_from_days(today)) }
+    }
+    cuts.sort_by { a, b => a.0.cmp(b.0) }
+    let out = line[..at].clone()
+    out.push(std.text.from_scalar(to))
+    let done = after - 1
+    for (from, end) in cuts {
+        out.push(line[done..from])
+        done = end
+    }
+    out.push(line[done..d.end])
+    out.push(adds)
+    out.push(line[d.end..])
+    out
+}
+
+/// Follows the lines of one note, to tell tasks from lines that only look like one.
+@derive(Copy)
+priv struct Reader { carry: core.md.Carry = .Start, inner: core.md.Carry = .Body, depth: u8 = 0 }
+
+/// Whether `line` can hold a task: not in code and not among the properties. Also the heading on it.
+priv fn Reader.next(mut r: Reader, line: str) -> (bool, Option<str>) {
+    let l = core.md.scan_line(line, mut r.carry)
+    match l.block {
+        .Code | .Fence | .Front => { r.depth = 0; (false, .None) }
+        .Heading(_) => { r.depth = 0; (false, .Some(line[l.content.to_u64()..].trim())) }
+        .Quote(depth) => {
+            // A fence can be inside a quote, and ends with it.
+            if depth != r.depth { r.depth = depth; r.inner = .Body }
+            let in_code = core.md.scan_line(line[l.content.to_u64()..], mut r.inner).block is .Code | .Fence
+            (!in_code, .None)
+        }
+        _ => { r.depth = 0; (true, .None) }
+    }
+}
+
+/// The tasks of a note, in order. Those in code and among the properties don't count.
+pub fn tasks_in(text: str, s: Settings) -> Vec<Task> {
+    let b: [u8] = text
+    let out: Vec<Task> = []
+    let r = Reader {}
+    let heading = ""
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), '\n')
+        let stop = if end > at && b[end - 1] == '\r' { end - 1 } else { end }
+        let line = text[at..stop].clone()
+        let (open, head) = r.next(line)
+        if head is .Some(h) { heading = h }
+        if open && Task.read(line, s) is .Some(t) {
+            t.line = n
+            t.heading = heading.clone()
+            out.push(t)
+        }
+        at = end + 1
+        n += 1
+    }
+    out
+}

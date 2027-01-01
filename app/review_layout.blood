@@ -1,0 +1,116 @@
+namespace app
+
+fn State.review_rail(s: State) -> f32 { if !s.review.rail { 0.0 } else if s.win_w < 850.0 { s.win_w } else { 264.0 } }
+fn State.review_height(s: State) -> f32 { std.num.max(100.0, s.win_h - 144.0) }
+
+priv fn ReviewPage.index(p: ReviewPage, row: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = p.lines.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.lines[mid].row < row { lo = mid + 1 } else { hi = mid }
+    }
+    if lo > 0 && p.lines[lo - 1].sign == "…" && (lo == p.lines.len() || p.lines[lo].row > row) { return lo - 1 }
+    let index = std.num.min(lo, p.layout.lines.len() - 1)
+    if p.layout.lines[index].role is .Hidden && p.layout.framed_at(index) is .Some(k) { return p.layout.framed[k].from }
+    index
+}
+
+priv fn ReviewPage.measure(mut page: ReviewPage, mut ruler: Ruler, top: f32, bottom: f32) needs { ui.WindowHost } {
+    page.marks.clear()
+    let l = page.layout
+    let from = l.line_at(std.num.max(0.0, top))
+    let end = std.num.min(l.line_at(bottom) + 1, page.lines.len())
+    for i in from..end {
+        let line = page.buf.line(i)
+        let box = l.lines[i]
+        for added in [false, true] {
+            let cuts = if added { page.lines[i].plus.clone() } else { page.lines[i].minus.clone() }
+            if cuts.is_empty() { continue }
+            let start: u64 = 0
+            for row in box.rows {
+                for k in row.first.to_u64()..row.end.to_u64() {
+                    let seg = box.segs[k]
+                    let a = seg.start.to_u64()
+                    let b = seg.end.to_u64()
+                    while start < cuts.len() && cuts[start].1 <= a { start += 1 }
+                    for j in start..cuts.len() {
+                        if cuts[j].0 >= b { break }
+                        let lo = std.num.max(a, cuts[j].0)
+                        let hi = std.num.min(b, cuts[j].1)
+                        if lo >= hi { continue }
+                        let x = box.inset + seg.x + ruler.width(line[a..lo], seg.face, seg.size)
+                        let w = ruler.width(line[lo..hi], seg.face, seg.size)
+                        page.marks.push(ReviewMark { x, y: l.tops[i] + row.y, w, h: row.h, added })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Split is one scroll space. Reconcile only the wrapped rows in and around the viewport.
+priv fn ReviewSpread.place(mut sp: ReviewSpread, mut ruler: Ruler, top: f32, bottom: f32) -> f32 needs { ui.WindowHost } {
+    if std.mem.replace(mut sp.other, .None) is .Some(other) {
+        let (shift, start, end) = sp.main.layout.place(sp.main.buf, mut ruler, top, bottom)
+        sp.main.layout.tint(sp.main.buf, mut ruler, start, end)
+        other.layout.place_peer(other.buf, mut ruler, start, end)
+        let changed = false
+        for n in start..end {
+            let h = std.num.max(sp.main.layout.lines[n].h, other.layout.lines[n].h)
+            if sp.main.layout.lines[n].h != h || other.layout.lines[n].h != h {
+                if sp.main.layout.tops[n] + sp.main.layout.lines[n].h <= top { shift += h - sp.main.layout.lines[n].h }
+                sp.main.layout.lines[n].h = h
+                other.layout.lines[n].h = h
+                changed = true
+            }
+        }
+        if changed { sp.main.layout.restack(); other.layout.restack() }
+        sp.other = .Some(move other)
+        return shift
+    }
+    sp.main.layout.settle(sp.main.buf, mut ruler, top, bottom)
+}
+
+fn State.settle_review(mut s: State) needs { ui.WindowHost } {
+    let width = s.win_w - s.review_rail()
+    if width < 100.0 { return }
+    let .Some(sp) = std.mem.replace(mut s.review.spread, .None) else { return }
+    let split = sp.other.is_some()
+    let col = if split { width / 2.0 } else { width }
+    let size = if split { std.num.min(15.0, s.zoom) } else { s.zoom }
+    let w = std.num.min(if split { 1100.0 } else { 760.0 }, col - (if col < 430.0 { 68.0 } else { 108.0 }))
+    let h = s.review_height()
+    let dark = s.is_dark()
+    let resized = sp.main.layout.resize(w, size)
+    if sp.main.layout.set_font(s.font) || resized { sp.main.layout.restack() }
+    sp.main.layout.recolour(dark)
+    sp.main.layout.rest(true)
+    if std.mem.replace(mut sp.other, .None) is .Some(other) {
+        let resized = other.layout.resize(w, size)
+        if other.layout.set_font(s.font) || resized { other.layout.restack() }
+        other.layout.recolour(dark)
+        other.layout.rest(true)
+        sp.other = .Some(move other)
+    }
+    let offset = std.mem.replace(mut s.review.offset, .None)
+    let aim = std.mem.replace(mut s.review.aim, .None)
+    let scroll = s.review.scroll
+    for _ in 0..2 {
+        if aim is .Some(i) {
+            let margin = if i == s.review.row { std.num.min(h * 0.23, 140.0) } else { 0.0 }
+            let index = sp.main.index(i)
+            scroll = std.num.max(0.0, sp.main.layout.tops[index] + (if offset is .Some(y) { std.num.min(y, sp.main.layout.lines[index].h) } else { 0.0 - margin }))
+        }
+        scroll = std.num.clamp(scroll, 0.0, std.num.max(0.0, sp.main.layout.height() + 52.0 - h))
+        scroll += sp.place(mut s.ruler, scroll - 22.0, scroll + h + 55.0)
+    }
+    s.review.scroll = std.num.clamp(scroll, 0.0, std.num.max(0.0, sp.main.layout.height() + 52.0 - h))
+    sp.main.measure(mut s.ruler, scroll - 22.0, scroll + h)
+    if std.mem.replace(mut sp.other, .None) is .Some(other) {
+        other.measure(mut s.ruler, scroll - 22.0, scroll + h)
+        sp.other = .Some(move other)
+    }
+    s.review.spread = .Some(move sp)
+    s.remember_review()
+}

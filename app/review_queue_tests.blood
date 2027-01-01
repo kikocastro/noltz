@@ -1,0 +1,130 @@
+namespace app
+
+test "review queue folders fold independently, focused search owns letters and arrows, Enter restores document shortcuts" {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, ui.desktop.Host.Memory } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let root = std.sys.Fs.resolve(t.path())?
+        let r = Rig.open(root)?
+        let cache = ReviewBook {}
+        git(at, root, ["init", "-q", "-b", "main"])?
+        std.sys.Fs.make_dir_all("$root/Zed")?
+        std.sys.write_text("$root/Zed/After.md", "Last")?
+        r.apply(.Run(.Changes))
+        r.finish_review(mut cache)
+        let queue = viewer_id().child("desk").child("queue")
+        let (x, y) = middle(r.w.rect_of(queue.child("directory").index(2)))
+        r.click(x, y)
+        assert r.a.s.review.folded(2) && r.a.s.review.order.len() == 4
+        assert r.w.rect_of(queue.child("file").index(2)).is_none()
+        r.key(.Tab, ui.Mods {})
+        assert r.a.s.review.queue_focus
+        r.key(.Down, ui.Mods {})
+        r.finish_review(mut cache)
+        assert r.a.s.review.pos == 1
+        r.key(.Down, ui.Mods {})
+        r.finish_review(mut cache)
+        assert r.a.s.review.pos == 3 && r.a.s.review.folded(2)
+        r.key(.Up, ui.Mods {})
+        r.finish_review(mut cache)
+        assert r.a.s.review.pos == 1
+        r.key(.Enter, ui.Mods {})
+        assert !r.a.s.review.queue_focus
+        r.key(.Char { ch: 'j' }, ui.Mods {})
+        r.finish_review(mut cache)
+        assert r.a.s.review.pos == 2 && !r.a.s.review.folded(2)
+        r.key(.Char { ch: 'r' }, ui.Mods {})
+        assert r.a.s.review.done == 1
+        let assert .Some(track) = r.w.rect_of(queue.child("track"))
+        let assert .Some(filled) = r.w.rect_of(queue.child("track").child("filled"))
+        assert (filled.w * 4.0 - track.w).abs() < 1.0
+        let (fx, fy) = middle(r.w.rect_of(queue.child("find")))
+        r.click(fx, fy)
+        r.type("after")
+        r.finish_review(mut cache)
+        assert r.a.s.review.queue_focus && r.a.s.review.current() is .Some(row) && row.path == "Zed/After.md"
+        assert r.a.s.review.order.len() == 1 && r.a.s.review.hidden_done == 1
+        r.key(.Escape, ui.Mods {})
+        r.finish_review(mut cache)
+        assert r.a.s.review.queue_focus && r.a.s.review.filter.is_empty() && r.a.s.review.order.len() == 4
+        r.type("acao")
+        r.finish_review(mut cache)
+        assert r.a.s.review.current() is .Some(row) && row.path == "Pasta/Ação.md"
+        r.key(.Enter, ui.Mods {})
+        r.key(.Char { ch: 'g' }, ui.Mods {})
+        r.finish_review(mut cache)
+        assert !r.a.s.review.queue_focus && r.a.s.review.group == 0
+        r.sh.close()
+    }
+}
+
+test "review queue on a narrow window keeps the selected read, accepts text while listing and returns to the reader" {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, ui.desktop.Host.Memory } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let root = std.sys.Fs.resolve(t.path())?
+        let r = Rig.open(root)?
+        let cache = ReviewBook {}
+        git(at, root, ["init", "-q", "-b", "main"])?
+        r.a.s.win_w = 520.0
+        r.send(.Resize { width: 520.0, height: 780.0 })
+        r.send_tick()
+        r.apply(.Run(.Changes))
+        assert !r.a.s.review.rail
+        r.cmd('f')
+        r.type("tw")
+        assert r.a.s.review.rail && r.a.s.review.queue_focus && r.a.s.review.loading
+        r.finish_review(mut cache)
+        assert r.a.s.review.current() is .Some(row) && row.path == "Two.md"
+        let token = r.a.s.review.token
+        r.type("o")
+        assert r.a.s.review.filter == "two" && r.a.s.review.token == token && !r.a.s.review.loading
+        r.key(.Enter, ui.Mods {})
+        assert !r.a.s.review.rail && !r.a.s.review.queue_focus
+        r.key(.Char { ch: 'f' }, ui.Mods {})
+        assert r.a.s.review.rail && !r.a.s.review.queue_focus
+        let queue = viewer_id().child("desk").child("queue")
+        let (x, y) = middle(r.w.rect_of(queue.child("file").index(0)))
+        r.click(x, y)
+        r.finish_review(mut cache)
+        assert !r.a.s.review.rail && r.a.s.review.current() is .Some(row) && row.path == "Two.md"
+        r.sh.close()
+    }
+}
+
+test "review queue sticky headers survive grouped scrolling, folding and a separate menu scroll" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.apply(.Run(.Changes))
+        let list = ReviewList {}
+        for folder in 0..200u64 {
+            for file in 0..20u64 {
+                let name = "Set$folder/Note$file.md"
+                list.rows.push(ReviewFile { root: "/Notes", path: name.clone(), id: name.clone(), kind: "Modified" })
+            }
+        }
+        r.a.s.receive_review(.Listed(move list))
+        r.apply(.Changes(.ListScroll(216.0)))
+        assert r.a.s.review.first == 6 && r.a.s.review.folders[6].count == 20
+        let queue = viewer_id().child("desk").child("queue")
+        let (x, y) = middle(r.w.rect_of(queue.child("directory").index(0)))
+        r.click(x, y)
+        assert r.a.s.review.folded(6) && r.a.s.review.first == 0
+        assert r.w.rect_of(queue.child("file").index(20)).is_some()
+        r.apply(.Changes(.ListScroll(216.0)))
+        let first = r.a.s.review.first
+        assert first == 25
+        r.apply(.Changes(.Menu("feedback")))
+        r.apply(.Changes(.ListScroll(72.0)))
+        r.apply(.Changes(.Escape))
+        assert r.a.s.review.first == first
+        r.apply(.Changes(.Queue))
+        r.type("set195 note19")
+        assert r.a.s.review.order.len() == 1 && r.a.s.review.current() is .Some(row) && row.path == "Set195/Note19.md"
+        r.sh.close()
+    }
+}

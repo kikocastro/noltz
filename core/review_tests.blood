@@ -1,0 +1,206 @@
+namespace core.review
+
+test "review visible text marks CR, tabs, zero width, bidi overrides and trailing spaces" {
+    assert visible("a\t b\u{200B}\u{202E}  \r") == "a⇥ b⟨U+200B⟩⟨U+202E⟩··␍"
+    assert visible("one two café.") == "one two café."
+}
+
+test "review inline highlights retain graphemes and distinguish substitutions from spelling edits" {
+    let fuel: u64 = 10_000
+    let (left, right) = highlights("The cat sat.", "The cut lay!", mut fuel)
+    assert left == [(5, 6), (8, 12)]
+    assert right == [(5, 6), (8, 12)]
+    let old = "a e\u{301} b"
+    let new = "a e\u{300} b"
+    let (x, y) = highlights(old, new, mut fuel)
+    assert x == [(2, 5)] && y == [(2, 5)]
+    let (a, b) = highlights("A 🇳🇱 B", "A 🇳🇿 B", mut fuel)
+    assert a == [(2, 10)] && b == [(2, 10)]
+}
+
+/// Check the Myers trace against the optimum LCS length for every pair of short binary sequences.
+priv fn optimum(a: Vec<u64>, b: Vec<u64>) -> u64 {
+    let row: Vec<u64> = Vec.filled(b.len() + 1, 0)
+    for x in a {
+        let diagonal: u64 = 0
+        for i in 0..b.len() {
+            let last = row[i+1]
+            row[i+1] = if x == b[i] { diagonal + 1 } else { std.num.max(row[i], last) }
+            diagonal = last
+        }
+    }
+    row[b.len()]
+}
+
+priv fn sequence(code: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    let n = code
+    while n > 1 {
+        v.push(n % 2)
+        n /= 2
+    }
+    v
+}
+
+test "review bounded Myers recovers ordered optimal matches with duplicate tokens" {
+    for x in 1..64 {
+        for y in 1..64 {
+            let a = sequence(x)
+            let b = sequence(y)
+            let out: Vec<(u64, u64)> = []
+            let fuel: u64 = 1000
+            align(a, b, (0, 0), (a.len(), b.len()), mut fuel, mut out)
+            assert out.len() == optimum(a, b)
+            let i: u64 = 0
+            let j: u64 = 0
+            for (m, n) in out {
+                assert i <= m && j <= n && a[m] == b[n]
+                i = m + 1
+                j = n + 1
+            }
+        }
+    }
+}
+
+priv fn verify(a: str, b: str, d: Diff) {
+    let old = if a.is_empty() { [] } else { a.split("\n") }
+    let new = if b.is_empty() { [] } else { b.split("\n") }
+    let i: u64 = 0
+    let j: u64 = 0
+    let changed: u64 = 0
+    for row in d.rows {
+        assert row.a.is_some() || row.b.is_some()
+        if !row.changed {
+            assert row.a.is_some() && row.b.is_some() && old[i] == new[j] && !row.quiet
+        } else { changed += 1 }
+        if row.a is .Some(k) {
+            assert k == i
+            for (lo, hi) in row.left {
+                assert lo < hi && hi <= old[i].len() && old[i].is_char_boundary(lo) && old[i].is_char_boundary(hi)
+            }
+            i += 1
+        }
+        if row.b is .Some(k) {
+            assert k == j
+            for (lo, hi) in row.right {
+                assert lo < hi && hi <= new[j].len() && new[j].is_char_boundary(lo) && new[j].is_char_boundary(hi)
+            }
+            j += 1
+        }
+    }
+    assert i == old.len() && j == new.len()
+    assert (changed > 0) == (a != b)
+    assert d.removed + d.rows.len() - changed == i && d.added + d.rows.len() - changed == j
+}
+
+test "review preserves both sources including EOF and unknown Markdown" {
+    let samples: Vec<str> = ["", "café", "\n", "a\n", "\na", "a\r\n", "a\ra", "---\nx: 3\n---\n", "a\na\nb\nc\nd", "# Heading\n\n> x\n\n- a\n- b", "a\n```\n# Not heading\n```", "!!!\n", "x\ny\nb\nz\na"]
+    for a in samples { for b in samples { verify(a, b, compare(a, b)) } }
+    let d = compare("a\r\n", "a\n")
+    assert d.rows[0].note == "Line ending" && d.rows[0].quiet
+    assert compare("a", "a\n").rows[1].note == "Final newline"
+}
+
+test "review detects destinations, front matter, heading renames, task lifecycle, tables and code" {
+    let a = "---\ntitle: Rain\n---\n# Planting\n- [ ] Sow\n  - [x] Soak\n[[Oak|Tree]]\n[Read](old)\n![Map](old.png)\n| Year | kg |\n|---|---|\n| 2025 | 100 |\n> [!note] Plant early\n```js\n# code\n```"
+    let b = "---\ntitle: Snow\n---\n# Sowing\n- [x] Sow\n  - [ ] Soak\n[[Elm|Tree]]\n[Read](new)\n![Map](new.png)\n| Year | kg |\n|---|---|\n| 2025 | 120 |\n> [!warning] Plant early\n```js\n# other\n```"
+    let d = compare(a, b)
+    verify(a, b, d)
+    let notes = [r.note.clone() for r in d.rows if r.changed]
+    assert notes == ["Property", "Heading renamed", "Completed", "Reopened", "Link target", "Link target", "Attachment", "Table cell", "Callout", "Code"]
+    assert d.rows[3].level == 1 && d.rows[4].heading == "Sowing"
+    assert d.rows[11].right == [(9, 12)]
+    assert d.rows[14].code && d.rows[14].level == 0 && d.rows[14].heading == "Sowing"
+}
+
+test "review labels only unique moved sections with the same body" {
+    let a = "# Project\n## Sun\nFull light\n\n## Water\nLate afternoon\n\n## Soil\nDry\n"
+    let b = "# Project\n## Water\nLate afternoon\n\n## Sun\nFull light\n\n## Soil\nDry\n"
+    let d = compare(a, b)
+    verify(a, b, d)
+    let moved = [r.note.clone() for r in d.rows if r.note.starts_with("Moved")]
+    assert moved.len() == 2 && moved[0] == "Moved to L5" && moved[1] == "Moved from L2"
+    let repeated = compare("## Sun\na\n## Sun\nb\n", "## Sun\nb\n## Sun\na\n")
+    for row in repeated.rows { assert !row.note.starts_with("Moved") }
+}
+
+test "review identifies simple soft wraps and emphasis without suppressing meaningful whitespace or syntax" {
+    let d = compare("One line right here.\n\nStay dry.", "One line\nright here.\n\nStay **dry**.")
+    assert d.rows[0].quiet && d.rows[1].quiet && d.rows[0].note == "Rewrapped"
+    assert d.rows[3].quiet && d.rows[3].note == "Formatting"
+    for pair in [("Late  \nsummer","Late summer"), ("Due","~~Due~~"), ("Keep it.", "Keep it!"), ("Plan", "P\u{200B}lan"), ("- A","  - A"), ("[[A|Same]]", "[[B|Same]]"), ("---\nstatus: a\n---","---\nstatus: b\n---")] {
+        for row in compare(pair.0, pair.1).rows { assert !row.quiet }
+    }
+}
+
+test "review long notes preserve unchanged islands across distant edits" {
+    let a = ""
+    let b = ""
+    for i in 0..12000 {
+        let line = if i % 20 == 0 { "## Garden $i\n" } else { "On day $i, water the kale after sunset and check for snails.\n" }
+        a.push(line)
+        if i % 120 == 1 { b.push("On day $i, water the kale before sunset and check for birds.\n") }
+        else { b.push(line) }
+    }
+    let d = compare(a, b)
+    verify(a, b, d)
+    assert d.rows.len() == 12001 && d.removed == 100 && d.added == 100
+}
+
+test "exact matching lines leave CRLF and LF distinct outside structural review" {
+    assert matching_lines(["a\r", "b", "c"], ["a", "b", "z", "c"]) == [(1, 1), (2, 3)]
+}
+
+test "tracked prose uses full words, including insertions and deletions under headings" {
+    for (a, b, text, removed, added) in [
+        ("My cat sits.", "My cut sits.", "My cat cut sits.", "cat", "cut"),
+        ("Do it.", "Do this now.", "Do it this now.", "it", "this now"),
+        ("Use water.", "Use warm water.", "Use warm water.", "", "warm "),
+        ("Use cold water.", "Use water.", "Use cold water.", "cold ", ""),
+        ("## Old idea", "## New idea", "## Old New idea", "Old", "New"),
+        ("Plant herbs", "Grow herbs", "Plant Grow herbs", "Plant", "Grow")
+    ] {
+        let d = compare(a, b)
+        let .Some((body, left, right)) = tracked(a, b, d.rows[0]) else { assert false; return }
+        assert body == text
+        let old = [body[x..y].clone() for (x,y) in left]
+        let new = [body[x..y].clone() for (x,y) in right]
+        assert std.text.join(old, "") == removed && std.text.join(new, "") == added
+    }
+}
+
+test "tracked prose falls back on ambiguous syntax, controls and structural edits" {
+    for (a, b) in [
+        ("## Old", "# New"), ("Done?", "Done."), ("A B", "AB"), ("One", "One\t"),
+        ("[[A|Same]]", "[[B|Same]]"), ("- [ ] Print", "- [x] Print"), ("A", "A\u{200B}"),
+        ("**prior**", "**next**"), ("> quote", "> other"), ("a", "  b"),
+        ("[go](old)", "[go](new)"), ("x | y", "x | z"), ("a b", "a  b")
+    ] {
+        let d = compare(a, b)
+        assert tracked(a, b, d.rows[0]).is_none()
+    }
+    let code = compare("```\nold\n```", "```\nnew\n```")
+    assert tracked("old", "new", code.rows[1]).is_none()
+}
+
+test "review names otherwise subtle punctuation and whitespace and keeps cells grapheme safe" {
+    assert compare("Print.", "Print?").rows[0].note == "Punctuation"
+    assert compare("Plan B", "PlanB").rows[0].note == "Whitespace"
+    let d = compare("|\u{301} x |", "|\u{300} x |")
+    assert d.rows[0].left == [(0, 3)] && d.rows[0].right == [(0, 3)]
+}
+
+test "review tracked blocks keep their depth, checkbox transitions and body" {
+    for (a,b) in [("- [ ] Call", "- [x] Call"), ("- [x] Call","- [ ] Call"), ("  - One bell", "  - Two bells"), ("> Rain", "> Mist")] {
+        let d = compare(a,b)
+        let assert .Some((line, minus, plus)) = tracked_block(a,b,d.rows[0])
+        assert !minus.is_empty() && !plus.is_empty() && line.starts_with(b[..2])
+        if b.starts_with("- [") { assert line.starts_with(b) && line[minus[0].0..minus[0].1] == (if a.starts_with("- [ ]") { "Open" } else { "Done" }) }
+    }
+    let d = compare("- [ ] Call","- [x] Meet")
+    assert tracked_block("- [ ] Call","- [x] Meet",d.rows[0]).is_none()
+}
+
+test "review checks only explicit local targets with file extensions" {
+    assert local_targets("See [[Note]] and [map](charts/West.md) or ![](deck.png) and [url](https://other/a.md)") == ["charts/West.md", "deck.png"]
+}

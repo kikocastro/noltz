@@ -1,0 +1,68 @@
+/// The font of the page: sans, serif or mono. Only what someone writes is set in it. Code is always
+/// mono, and properties, diagrams and everything around the page stay in the system's sans.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum Font { Sans, Serif, Mono }
+
+priv struct Spec { face: u8, name: str, weight: u8 }
+
+/// All of them come with macOS. The regular to bold sans and the mono of code are the toolkit's own.
+/// The names are the ones macOS gives its system fonts; if it stops knowing one, that face is the sans.
+priv const SPECS: [Spec; 14] = [
+    Spec { face: FACE_ITALIC, name: ".AppleSystemUIFontItalic", weight: 0 },
+    Spec { face: FACE_BOLD_ITALIC, name: ".AppleSystemUIFontEmphasizedItalic", weight: 3 },
+    Spec { face: FACE_SERIF, name: ".AppleSystemUIFontSerif", weight: 0 },
+    Spec { face: FACE_SERIF + 1, name: ".AppleSystemUIFontSerif", weight: 1 },
+    Spec { face: FACE_SERIF + 2, name: ".AppleSystemUIFontSerif", weight: 2 },
+    Spec { face: FACE_SERIF + 3, name: ".AppleSystemUIFontSerif", weight: 3 },
+    Spec { face: FACE_SERIF + 4, name: ".AppleSystemUIFontSerif-Italic", weight: 0 },
+    Spec { face: FACE_SERIF + 5, name: ".AppleSystemUIFontSerif-BoldItalic", weight: 3 },
+    Spec { face: FACE_PAGE_MONO, name: ".AppleSystemUIFontMonospaced", weight: 0 },
+    Spec { face: FACE_PAGE_MONO + 1, name: ".AppleSystemUIFontMonospaced", weight: 1 },
+    Spec { face: FACE_PAGE_MONO + 2, name: ".AppleSystemUIFontMonospaced", weight: 2 },
+    Spec { face: FACE_PAGE_MONO + 3, name: ".AppleSystemUIFontMonospaced", weight: 3 },
+    Spec { face: FACE_PAGE_MONO + 4, name: ".AppleSystemUIFontMonospaced-RegularItalic", weight: 0 },
+    Spec { face: FACE_PAGE_MONO + 5, name: ".AppleSystemUIFontMonospaced-BoldItalic", weight: 3 },
+]
+
+/// For the windows that the main loop opens.
+pub fn page_fonts() -> ui.app.FontSet {
+    let out = ui.app.FontSet.new()
+    for f in SPECS { out.add(f.face, f.name, f.weight) }
+    out
+}
+
+/// For a window opened by hand. False if this Mac lacks one of the fonts.
+pub fn add_fonts(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let all = true
+    for f in SPECS { if !sh.font(f.face, f.name, f.weight) { all = false } }
+    all
+}
+
+/// The face of this font that stands for `face`, one of the sans. Any other, as that of code, stays.
+pub fn Font.face(f: Font, face: u8) -> u8 {
+    let first = match f { .Sans => return face, .Serif => FACE_SERIF, .Mono => FACE_PAGE_MONO }
+    if face <= ui.FACE_BOLD { first + face } else if face == FACE_ITALIC { first + 4 } else if face == FACE_BOLD_ITALIC { first + 5 } else { face }
+}
+
+/// What text of `size` in `face` is set in, so that the fonts look equally large. Rows keep their height.
+pub fn Font.size(f: Font, face: u8, size: f32) -> f32 {
+    if face == ui.FACE_MONO { return size }
+    match f { .Sans => size, .Serif => size * SERIF_SIZE, .Mono => size * PAGE_MONO_SIZE }
+}
+
+pub fn Font.name(f: Font) -> str { match f { .Sans => "sans", .Serif => "serif", .Mono => "mono" } }
+
+/// Sets the page in `font`. Every line has to be measured again. True if it was in another.
+pub fn Layout.set_font(mut l: Layout, font: Font) -> bool {
+    if l.font == font { return false }
+    l.font = font
+    l.remeasure()
+    true
+}
+
+pub fn State.set_font(mut s: State, font: Font) {
+    s.font = font
+    s.say("Page font: ${font.name()}", false)
+}

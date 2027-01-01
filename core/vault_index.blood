@@ -1,0 +1,130 @@
+namespace core.vault
+
+// ---- index ----
+
+/// Where `path` is, or belongs, in `notes`.
+fn Vault.slot(v: Vault, path: str) -> u64 {
+    let lo: u64 = 0
+    let hi = v.notes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if v.notes[mid].path < path { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// `path` as the index spells it. On a disk that ignores case, `a.md` and `A.md` are one file, and
+/// must not become two notes.
+fn Vault.known_spelling(v: Vault, path: str) -> str needs { std.sys.Fs } {
+    if v.find(path) is .Some(_) { return path.clone() }
+    let key = link_key(path)
+    let .Some(ids) = v.by_name.get_view_str(last_segment(key)) else { return path.clone() }
+    for id in ids {
+        if v.notes[id.to_u64()].key == key {
+            let known = v.notes[id.to_u64()].path.clone()
+            if is_same_file("${v.dir}/$path", "${v.dir}/$known") { return known }
+        }
+    }
+    path.clone()
+}
+
+/// Adds `n` to the index, or replaces the note at its path.
+fn Vault.put(mut v: Vault, move n: Note) {
+    let i = v.slot(n.path)
+    if i == v.notes.len() || v.notes[i].path != n.path {
+        // `i` is at most the length, so there is no failure to handle.
+        let _ = (try v.notes.insert(i, move n)).ok()
+        v.reindex()
+        return
+    }
+    let old = std.mem.replace(mut v.notes[i], move n)
+    for l in old.links {
+        if v.refs.index_of_str_opt(last_segment(l.key)) is .Some(at) {
+            v.refs.with_value_mut(at) { mut refs => refs.retain { r => r.note != i } }
+        }
+    }
+    v.add_refs(i)
+}
+
+/// Rebuilds the maps from `notes`.
+fn Vault.reindex(mut v: Vault) {
+    v.generation += 1
+    v.by_name = Map.new()
+    v.refs = Map.new()
+    for i in 0..v.notes.len() {
+        v.by_name.push_entry(last_segment(v.notes[i].key).to_owned(), i.to_u32())
+        v.add_refs(i)
+    }
+}
+
+priv fn Vault.add_refs(mut v: Vault, i: u64) {
+    for j in 0..v.notes[i].links.len() {
+        let name = last_segment(v.notes[i].links[j].key).to_owned()
+        v.refs.push_entry(move name, Ref { note: i.to_u32(), link: j.to_u32() })
+    }
+}
+
+/// The note for link key `key` in the note whose folded path is `from`.
+fn Vault.resolve_key(v: Vault, key: str, from: str) -> Option<u32> {
+    v.choose_key(key, from, false)
+}
+
+fn Vault.choose_key(v: Vault, key: str, from: str, unique: bool) -> Option<u32> {
+    let .Some(ids) = v.by_name.get_view_str(last_segment(key)) else { return .None }
+    let here: view str = folder(from)
+    let absolute = key.starts_with("/") || key.starts_with("./") || key.starts_with("../")
+    if absolute || (unique && key.contains("/")) {
+        let path: Option<str> = if absolute { join_dots(here, key) } else { .Some(key.clone()) }
+        let .Some(full) = path else { return .None }
+        let exact: Option<u32> = .None
+        for id in ids {
+            if v.notes[id.to_u64()].key != full { continue }
+            if !unique { return .Some(id) }
+            if exact.is_some() { return .None }
+            exact = .Some(id)
+        }
+        if absolute || exact.is_some() { return exact }
+    }
+    let is_path = key.contains("/")
+    let best: Option<u32> = .None
+    let best_rank: u64 = 0
+    let tied = false
+    for id in ids {
+        let n: view str = v.notes[id.to_u64()].key
+        if !ends_with_path(n, key) { continue }
+        if is_path && n.len() == key.len() { return .Some(id) }
+        // Same folder first, then the shortest path; ids go by path, so a tie keeps the first.
+        let away: u64 = if folder(n) == here { 0 } else { 1 }
+        let rank = (away << 40) + n.len()
+        if unique && best.is_some() && (best_rank >> 40) == away { tied = true; continue }
+        if best.is_none() || rank < best_rank {
+            tied = false
+            best = .Some(id)
+            best_rank = rank
+        }
+    }
+    if tied { .None } else { best }
+}
+
+priv fn make_note(path: str, move text: str, st: std.sys.Stat) -> Note {
+    let n = indexed_note(path, move text)
+    n.mtime_ns = mtime_of(st)
+    n.revision = (st.file_id(), st.changed.ns)
+    n.size = st.len
+    n
+}
+
+priv fn indexed_note(path: str, move text: str) -> Note {
+    let title = strip_md(path[last_segment_at(path)..]).to_owned()
+    let f = plain(text)
+    let links: Vec<Link> = []
+    scan_links(text, mut links)
+    Note {
+        path: path.clone(), plain_title: bare(title), title, mtime_ns: 0, size: text.len(), revision: (.None, 0), key: link_key(path)
+        plain: f.bytes, aligned: f.aligned, links, text
+    }
+}
+
+priv fn blank_note(path: str) -> Note {
+    Note { path: path.clone(), title: "", revision: (.None, 0), mtime_ns: 0, size: 0, key: "", text: "", plain: [], plain_title: "", aligned: true, links: [] }
+}

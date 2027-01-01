@@ -1,0 +1,44 @@
+namespace app
+
+priv fn Rig.sticky(r: Rig) -> Option<ui.Rect> {
+    let (c, _) = r.a.s.spot(r.a.s.focus)
+    let id = ui.key("root").child("main").child("panes").child("c${r.a.s.cols[c].id}").child("p${r.a.s.focus}").child("location")
+    r.w.rect_of(id.child("sticky"))
+}
+
+test "sticky headings follow the page in editing and reading, and a click returns to the section" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        defer { r.sh.close() }
+        let text = "# Ação **nova**\n\n```\n# Code\n```\n${"One\n".repeat(36)}## Two\n\n${"More\n".repeat(80)}"
+        std.sys.write_text("${r.dir}/Two.md", text)?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        assert r.sticky().is_none()
+        let page = r.page()
+        r.send(.Wheel { x: page.x + 100.0, y: page.y + 200.0, dy: 260.0 })
+        r.frames(2)
+        assert r.sticky().is_some() && r.a.s.sticky_heading(0) == .Some(0)
+        assert r.a.s.docs[0].layout.headings[0].text == "Ação nova"
+        r.apply(.Run(.StickyHeadings))
+        assert r.sticky().is_none()
+        r.apply(.Run(.StickyHeadings))
+        r.cmd('r')
+        assert r.a.s.reading() && r.sticky().is_some()
+        r.send(.Wheel { x: page.x + 100.0, y: page.y + 200.0, dy: 1200.0 })
+        r.frames(2)
+        assert r.a.s.sticky_heading(0) == .Some(1)
+        r.a.s.win_w = 460.0
+        r.send(.Resize { width: 460.0, height: 780.0 })
+        r.send_tick()
+        let (x, y) = middle(r.sticky())
+        assert x > 0.0 && x < 460.0 && y > 0.0
+        r.click(x, y)
+        assert r.head().line == 41
+        let top = PAGE_TOP + r.a.s.docs[0].layout.tops[41] - r.a.s.docs[0].scroll
+        assert top >= 0.0 && top < r.page().h
+        assert r.text() == text && std.sys.Fs.read_text("${r.dir}/Two.md")? == text
+    }
+}

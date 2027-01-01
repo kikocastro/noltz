@@ -1,0 +1,27 @@
+namespace app
+
+/// The lines of each code panel among lines `from..`.
+priv fn Rig.panels(r: Rig, from: u64) -> Vec<(u64, u64)> {
+    let c = r.a.s.cur
+    [(q.from, q.to) for q in r.a.s.docs[c].layout.stretches(from, r.a.s.docs[c].layout.lines.len(), { b => b.kind.block is .Code | .Fence })]
+}
+
+test "blocks of code right below each other have a panel each" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("fim\n```sh\none\n```\n```\ntwo\n```\n~~~\n~~~\nend\n")?
+        assert r.panels(0) == [(1, 4), (4, 7), (7, 9)]
+        // The same with the first of them off the page, whole or in part.
+        assert r.panels(2) == [(2, 4), (4, 7), (7, 9)] && r.panels(4) == [(4, 7), (7, 9)]
+        assert r.line(1).top == 0.0 && r.line(4).top == 16.0 * CODE_GAP && r.line(7).top == 16.0 * CODE_GAP && r.line(8).top == 0.0
+        // A line between them, and gone again with one undo.
+        r.caret(3, 3)
+        r.key(.Enter, ui.Mods {})
+        assert r.panels(0) == [(1, 4), (5, 8), (8, 10)] && r.line(5).top == 0.0
+        r.cmd('z')
+        assert r.panels(0) == [(1, 4), (4, 7), (7, 9)] && r.line(4).top == 16.0 * CODE_GAP
+        r.sh.close()
+    }
+}

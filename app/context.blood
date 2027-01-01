@@ -1,0 +1,859 @@
+/// The menus of the right mouse button: what they offer, what can be picked now, and what picking does.
+///
+/// To add an item, add a row to `CHOICES`. If no `Action` does what it needs, add one with an arm in
+/// `State.act` and, if it can be unavailable, one in `State.can`. A new kind of place to click is a
+/// `Menu`, opened from `State.open_context`.
+namespace app
+
+/// What the menu is about. A click can call up several, one below the other.
+@derive(Copy, Eq, Show)
+pub enum Menu { Tab, Note, Folder, Files, Link, Drawing, Words, Page, EditorNote, Heading, Contents, Row, Column, Table, Card, MindMap, Block, Props }
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    /// Runs a command on the page, where the selection is.
+    Do(Cmd)
+    Close, CloseOthers, CloseRight, CloseLeft, CloseAll, SplitRight, SplitDown, NextPane
+    Open, OpenBeside, Rename, Move, Duplicate, Trash, CopyLink, CopyPath, Reveal, Finder
+    NewHere, SearchFolder, Only, Pin, Unpin, Overview, Expand, Collapse
+    EditLink, Cut, Copy, Paste, SelectAll
+    /// Headings in the table of contents: the section on the page, then the list itself.
+    GoTo, FoldSection, UnfoldSection, ShutAll, OpenAll
+    Enlarge, EditSource, CopyImage, CopySvg
+    /// Of a mind map: one card, then all of it.
+    Focus, Shut, Unshut, Fit, Reset
+    /// Of the selected blocks.
+    Turn(core.blocks.To), Double, Drop
+}
+
+/// Items of one `menu` with the same `group` stand together, with a line between groups. The shortcut
+/// shown is that of `cmd`, else `keys`.
+pub struct Choice { pub menu: Menu, pub group: u32, pub act: Action, pub name: str, pub cmd: Option<Cmd> = .None, pub keys: str = "" }
+
+pub const CHOICES: [Choice; 122] = [
+    Choice { menu: .Tab, group: 1, act: .Close, name: "Close", cmd: .Some(.CloseTab) },
+    Choice { menu: .Tab, group: 1, act: .CloseOthers, name: "Close others", cmd: .Some(.CloseOthers) },
+    Choice { menu: .Tab, group: 1, act: .CloseRight, name: "Close to the right", cmd: .Some(.CloseRight) },
+    Choice { menu: .Tab, group: 1, act: .CloseLeft, name: "Close to the left", cmd: .Some(.CloseLeft) },
+    Choice { menu: .Tab, group: 1, act: .CloseAll, name: "Close all", cmd: .Some(.CloseAll) },
+    // Not the shortcuts of "Split right" and "Split down", which open an empty pane.
+    Choice { menu: .Tab, group: 2, act: .SplitRight, name: "Split right", cmd: .Some(.TabRight) },
+    Choice { menu: .Tab, group: 2, act: .SplitDown, name: "Split down", cmd: .Some(.TabDown) },
+    Choice { menu: .Tab, group: 2, act: .NextPane, name: "Move to next pane", cmd: .Some(.MoveTab) },
+    Choice { menu: .Tab, group: 3, act: .Rename, name: "Rename…", cmd: .Some(.RenameNote) },
+    Choice { menu: .Tab, group: 3, act: .CopyPath, name: "Copy path", cmd: .Some(.CopyPath) },
+    Choice { menu: .Tab, group: 3, act: .CopyLink, name: "Copy link", cmd: .Some(.CopyLink) },
+    Choice { menu: .Tab, group: 4, act: .Reveal, name: "Reveal in sidebar", cmd: .Some(.RevealNote) },
+    Choice { menu: .Tab, group: 4, act: .Pin, name: "Pin to sidebar" },
+    Choice { menu: .Tab, group: 4, act: .Unpin, name: "Unpin from sidebar" },
+    Choice { menu: .Tab, group: 4, act: .Finder, name: "Show in Finder", cmd: .Some(.ShowInFinder) },
+    Choice { menu: .Tab, group: 5, act: .Trash, name: "Move to Trash…", cmd: .Some(.TrashNote) },
+
+    Choice { menu: .Note, group: 1, act: .Open, name: "Open" },
+    Choice { menu: .Note, group: 1, act: .OpenBeside, name: "Open in split" },
+    Choice { menu: .Note, group: 2, act: .Rename, name: "Rename…", cmd: .Some(.RenameNote) },
+    Choice { menu: .Note, group: 2, act: .Move, name: "Move to folder…", cmd: .Some(.MoveNote) },
+    Choice { menu: .Note, group: 2, act: .Duplicate, name: "Duplicate" },
+    Choice { menu: .Note, group: 3, act: .CopyLink, name: "Copy link", cmd: .Some(.CopyLink) },
+    Choice { menu: .Note, group: 3, act: .CopyPath, name: "Copy path", cmd: .Some(.CopyPath) },
+    Choice { menu: .Note, group: 4, act: .Pin, name: "Pin to sidebar" },
+    Choice { menu: .Note, group: 4, act: .Unpin, name: "Unpin from sidebar" },
+    Choice { menu: .Note, group: 4, act: .Finder, name: "Show in Finder", cmd: .Some(.ShowInFinder) },
+    Choice { menu: .Note, group: 5, act: .Trash, name: "Move to Trash…", cmd: .Some(.TrashNote) },
+
+    Choice { menu: .Folder, group: 1, act: .NewHere, name: "New note here…" },
+    Choice { menu: .Folder, group: 1, act: .SearchFolder, name: "Search in folder…" },
+    Choice { menu: .Folder, group: 2, act: .Overview, name: "Open overview" },
+    Choice { menu: .Folder, group: 2, act: .Pin, name: "Pin to sidebar" },
+    Choice { menu: .Folder, group: 2, act: .Unpin, name: "Unpin from sidebar" },
+    Choice { menu: .Folder, group: 2, act: .Only, name: "Show only this folder", cmd: .Some(.OnlyFolder) },
+    Choice { menu: .Folder, group: 2, act: .Expand, name: "Expand all inside" },
+    Choice { menu: .Folder, group: 2, act: .Collapse, name: "Collapse all inside" },
+    Choice { menu: .Folder, group: 3, act: .Finder, name: "Show in Finder" },
+
+    Choice { menu: .Files, group: 1, act: .NewHere, name: "New note…", cmd: .Some(.NewNote) },
+    Choice { menu: .Files, group: 2, act: .Collapse, name: "Collapse all folders" },
+
+    Choice { menu: .Link, group: 1, act: .Open, name: "Open", cmd: .Some(.FollowLink) },
+    Choice { menu: .Link, group: 1, act: .OpenBeside, name: "Open in split" },
+    Choice { menu: .Link, group: 2, act: .CopyLink, name: "Copy link" },
+    Choice { menu: .Link, group: 2, act: .EditLink, name: "Edit link…", cmd: .Some(.InsertLink) },
+
+    Choice { menu: .Drawing, group: 1, act: .Enlarge, name: "Open larger" },
+    Choice { menu: .Drawing, group: 1, act: .EditSource, name: "Edit source" },
+    Choice { menu: .Drawing, group: 2, act: .CopyImage, name: "Copy as image" },
+    Choice { menu: .Drawing, group: 2, act: .CopySvg, name: "Copy as SVG" },
+
+    Choice { menu: .Card, group: 1, act: .Open, name: "Open" },
+    Choice { menu: .Card, group: 1, act: .OpenBeside, name: "Open in split" },
+    Choice { menu: .Card, group: 2, act: .Focus, name: "Focus" },
+    Choice { menu: .Card, group: 2, act: .Shut, name: "Collapse" },
+    Choice { menu: .Card, group: 2, act: .Unshut, name: "Expand" },
+    Choice { menu: .Card, group: 3, act: .CopyLink, name: "Copy link" },
+
+    Choice { menu: .MindMap, group: 1, act: .Fit, name: "Fit" },
+    Choice { menu: .MindMap, group: 1, act: .Reset, name: "Reset" },
+    Choice { menu: .MindMap, group: 2, act: .CopyImage, name: "Copy as image" },
+    Choice { menu: .MindMap, group: 2, act: .EditSource, name: "Edit source" },
+
+    Choice { menu: .Words, group: 1, act: .Cut, name: "Cut", keys: "⌘X" },
+    Choice { menu: .Words, group: 1, act: .Copy, name: "Copy", keys: "⌘C" },
+    Choice { menu: .Words, group: 1, act: .Paste, name: "Paste", keys: "⌘V" },
+    Choice { menu: .Words, group: 1, act: .Do(.PastePlain), name: "Paste as plain text", cmd: .Some(.PastePlain) },
+    Choice { menu: .Words, group: 2, act: .Do(.Bold), name: "Bold", cmd: .Some(.Bold) },
+    Choice { menu: .Words, group: 2, act: .Do(.Italic), name: "Italic", cmd: .Some(.Italic) },
+    Choice { menu: .Words, group: 2, act: .Do(.Strike), name: "Strikethrough", cmd: .Some(.Strike) },
+    Choice { menu: .Words, group: 2, act: .Do(.Highlight), name: "Highlight", cmd: .Some(.Highlight) },
+    Choice { menu: .Words, group: 2, act: .Do(.InlineCode), name: "Inline code", cmd: .Some(.InlineCode) },
+    Choice { menu: .Words, group: 2, act: .Do(.InsertLink), name: "Link…", cmd: .Some(.InsertLink) },
+
+    Choice { menu: .Page, group: 1, act: .Paste, name: "Paste", keys: "⌘V" },
+    Choice { menu: .Page, group: 1, act: .Do(.PastePlain), name: "Paste as plain text", cmd: .Some(.PastePlain) },
+    Choice { menu: .Page, group: 2, act: .SelectAll, name: "Select all", keys: "⌘A" },
+
+    Choice { menu: .EditorNote, group: 1, act: .CopyPath, name: "Copy path", cmd: .Some(.CopyPath) },
+
+    Choice { menu: .Props, group: 1, act: .Do(.ToggleProps), name: "Fold or unfold properties", cmd: .Some(.ToggleProps) },
+    Choice { menu: .Props, group: 1, act: .Do(.StartProps), name: "Open or folded in all notes", cmd: .Some(.StartProps) },
+
+    // Of the handles of a table. The shortcuts for lines work on its rows.
+    Choice { menu: .Row, group: 1, act: .Do(.Table(.RowAbove)), name: "Insert row above" },
+    Choice { menu: .Row, group: 1, act: .Do(.Table(.RowBelow)), name: "Insert row below" },
+    Choice { menu: .Row, group: 2, act: .Do(.Table(.RowUp)), name: "Move up", cmd: .Some(.LineUp) },
+    Choice { menu: .Row, group: 2, act: .Do(.Table(.RowDown)), name: "Move down", cmd: .Some(.LineDown) },
+    Choice { menu: .Row, group: 2, act: .Do(.Table(.RowTwice)), name: "Duplicate row", cmd: .Some(.DuplicateLine) },
+    Choice { menu: .Row, group: 3, act: .Do(.Table(.RowClear)), name: "Clear row" },
+    Choice { menu: .Row, group: 3, act: .Do(.Table(.RowDelete)), name: "Delete row", cmd: .Some(.DeleteLine) },
+    Choice { menu: .Column, group: 1, act: .Do(.Table(.Sort { down: false })), name: "Sort ascending" },
+    Choice { menu: .Column, group: 1, act: .Do(.Table(.Sort { down: true })), name: "Sort descending" },
+    Choice { menu: .Column, group: 2, act: .Do(.Table(.ColumnBefore)), name: "Insert column left" },
+    Choice { menu: .Column, group: 2, act: .Do(.Table(.ColumnAfter)), name: "Insert column right" },
+    Choice { menu: .Column, group: 3, act: .Do(.Table(.ColumnLeft)), name: "Move left" },
+    Choice { menu: .Column, group: 3, act: .Do(.Table(.ColumnRight)), name: "Move right" },
+    Choice { menu: .Column, group: 3, act: .Do(.Table(.ColumnTwice)), name: "Duplicate column" },
+    Choice { menu: .Column, group: 4, act: .Do(.Table(.Align(.Left))), name: "Align left" },
+    Choice { menu: .Column, group: 4, act: .Do(.Table(.Align(.Center))), name: "Align centre" },
+    Choice { menu: .Column, group: 4, act: .Do(.Table(.Align(.Right))), name: "Align right" },
+    Choice { menu: .Column, group: 4, act: .Do(.Table(.Align(.None))), name: "No alignment" },
+    Choice { menu: .Column, group: 4, act: .Do(.FitColumns), name: "Fit columns to text" },
+    Choice { menu: .Column, group: 5, act: .Do(.Table(.ColumnClear)), name: "Clear column" },
+    Choice { menu: .Column, group: 5, act: .Do(.Table(.ColumnDelete)), name: "Delete column" },
+    // Inside a table; the handles have the rest.
+    Choice { menu: .Table, group: 1, act: .Do(.Table(.RowAbove)), name: "Insert row above" },
+    Choice { menu: .Table, group: 1, act: .Do(.Table(.RowBelow)), name: "Insert row below" },
+    Choice { menu: .Table, group: 1, act: .Do(.Table(.ColumnBefore)), name: "Insert column left" },
+    Choice { menu: .Table, group: 1, act: .Do(.Table(.ColumnAfter)), name: "Insert column right" },
+    Choice { menu: .Table, group: 2, act: .Do(.Table(.Sort { down: false })), name: "Sort ascending" },
+    Choice { menu: .Table, group: 2, act: .Do(.Table(.Sort { down: true })), name: "Sort descending" },
+    Choice { menu: .Table, group: 2, act: .Do(.FitColumns), name: "Fit columns to text" },
+    Choice { menu: .Table, group: 3, act: .Do(.Table(.RowDelete)), name: "Delete row", cmd: .Some(.DeleteLine) },
+    Choice { menu: .Table, group: 3, act: .Do(.Table(.ColumnDelete)), name: "Delete column" },
+    Choice { menu: .Table, group: 3, act: .Do(.Table(.Delete)), name: "Delete table" },
+
+    // The shortcuts work on the blocks while they are selected.
+    Choice { menu: .Block, group: 1, act: .Turn(.Text), name: "Turn into text" },
+    Choice { menu: .Block, group: 1, act: .Turn(.Heading(1)), name: "Turn into heading 1", cmd: .Some(.Heading(1)) },
+    Choice { menu: .Block, group: 1, act: .Turn(.Heading(2)), name: "Turn into heading 2", cmd: .Some(.Heading(2)) },
+    Choice { menu: .Block, group: 1, act: .Turn(.Heading(3)), name: "Turn into heading 3", cmd: .Some(.Heading(3)) },
+    Choice { menu: .Block, group: 1, act: .Turn(.Bullet), name: "Turn into bullet list", cmd: .Some(.ToggleBullet) },
+    Choice { menu: .Block, group: 1, act: .Turn(.Ordered), name: "Turn into numbered list", cmd: .Some(.ToggleOrdered) },
+    Choice { menu: .Block, group: 1, act: .Turn(.Task), name: "Turn into task", cmd: .Some(.ToggleTask) },
+    Choice { menu: .Block, group: 1, act: .Turn(.Quote), name: "Turn into quote", cmd: .Some(.ToggleQuote) },
+    Choice { menu: .Block, group: 1, act: .Turn(.Callout), name: "Turn into callout" },
+    Choice { menu: .Block, group: 1, act: .Turn(.Code), name: "Turn into code block", cmd: .Some(.CodeBlock) },
+    Choice { menu: .Block, group: 2, act: .Double, name: "Duplicate", cmd: .Some(.DuplicateLine) },
+    Choice { menu: .Block, group: 2, act: .CopyLink, name: "Copy link to heading" },
+    Choice { menu: .Block, group: 3, act: .Drop, name: "Delete", cmd: .Some(.DeleteLine) },
+
+    Choice { menu: .Heading, group: 1, act: .GoTo, name: "Go to heading" },
+    Choice { menu: .Heading, group: 1, act: .CopyLink, name: "Copy link to heading" },
+    // Without the shortcuts, which work where the caret is.
+    Choice { menu: .Heading, group: 2, act: .FoldSection, name: "Fold section in note" },
+    Choice { menu: .Heading, group: 2, act: .UnfoldSection, name: "Unfold section in note" },
+    Choice { menu: .Contents, group: 1, act: .OpenAll, name: "Expand all in list" },
+    Choice { menu: .Contents, group: 1, act: .ShutAll, name: "Collapse all in list" },
+]
+
+/// Where the button went down. `Page` has the point on the page of a pane, `Heading` a place in
+/// `Layout.headings`, `Map` a point in the box of a mind map.
+pub enum Under { Tab(u64), Note(str), Folder(str), Files, Heading(u64), Contents, Page { pane: u64, x: f32, y: f32 }, Block { pane: u64, line: u64 }, Map { id: u64, cam: u64, x: f32, y: f32 } }
+
+pub enum ContextMsg {
+    /// `x` and `y` are in the window.
+    Open { on: Under, x: f32, y: f32 }
+    Step(bool), Edge(bool), Type(str), Hover(u64), Pick(u64), Accept, Scroll(bool), Close
+}
+
+/// What was right-clicked, by names that last: tabs by `Doc.id`, notes and folders by path. A folder
+/// ends in `/`, and the top of the vault is empty.
+@derive(Eq)
+pub enum Thing { Tab(u64), Note(str), Folder(str), Link(LinkSpot), Drawing(DrawingSpot), Heading(HeadSpot), Page, Card(MapSpot), MindMap(MapSpot), Block(HeadSpot) }
+
+/// A link in the note in use. `line` is where to go in the note it leads to, and `embed` which embed
+/// of the line it is, if it is one.
+@derive(Eq)
+pub struct LinkSpot { pub doc: u64, pub at: core.buffer.Pos, pub to: str, pub line: Option<u64> = .None, pub embed: Option<u64> = .None }
+
+/// A drawing in the note in use, on line `line`.
+@derive(Copy, Eq)
+pub struct DrawingSpot { pub doc: u64, pub line: u64 }
+
+/// A mind map by `MapView.id`, on the page or in the whole window (`cam` 1), and the note of a card.
+@derive(Eq)
+pub struct MapSpot { pub id: u64, pub cam: u64, pub path: str = "" }
+
+/// A row of `CHOICES`. `line`: the first of its group, with a line above.
+@derive(Copy)
+pub struct ContextRow { pub choice: u64, pub on: bool, pub line: bool, pub owner: Option<u64> = .None }
+
+pub struct Context {
+    pub thing: Thing
+    pub rows: Vec<ContextRow>
+    pub x: f32, pub y: f32
+    pub pick: Option<u64> = .None
+    /// The first row in sight, when the window is too low for all.
+    pub first: u64 = 0
+    pub typed: str = ""
+    pub typed_ns: u64 = 0
+}
+
+pub const CONTEXT_W: f32 = 250.0
+const CHOICE_H: f32 = 26.0
+priv const LINE_H: f32 = 9.0
+const CARD_PAD: f32 = 5.0
+/// Room kept to the edges of the window.
+priv const EDGE: f32 = 6.0
+/// Letters typed closer together than this look for one name.
+priv const TYPE_NS: u64 = 1_000_000_000
+/// How long a note shown in the file list stays marked.
+priv const MARK_NS: u64 = 2_500_000_000
+
+// ---- What it holds
+
+/// Whether anything in the vault or the note could change.
+fn Action.writes(a: Action) -> bool { a.edits() || a is .Rename | .Move | .Duplicate | .Trash | .NewHere }
+
+/// Whether the text of the note in use could change.
+priv fn Action.edits(a: Action) -> bool {
+    match a {
+        .EditLink | .Cut | .Paste | .Turn(_) | .Double | .Drop => true
+        .Do(c) => c.edits()
+        _ => false
+    }
+}
+
+/// The path of a note, or of a folder with its `/`.
+priv fn State.path_of(s: State, t: Thing) -> Option<str> {
+    match t {
+        .Tab(id) => { for i in 0..s.docs.len() { if s.docs[i].id == id { return .Some(s.docs[i].path.clone()) } }; .None }
+        .Note(path) | .Folder(path) => .Some(path.clone())
+        .Link(l) => if s.vault.resolve(l.to, s.here()) is .Some(id) { .Some(s.vault.notes[id.to_u64()].path.clone()) } else { .None }
+        .Heading(h) | .Block(h) => s.path_of(.Tab(h.doc))
+        .Card(c) => .Some(c.path.clone())
+        .Drawing(_) | .Page | .MindMap(_) => .None
+    }
+}
+
+fn State.here(s: State) -> str { if s.has_doc() { s.docs[s.cur].path.clone() } else { "" } }
+
+fn State.tab_at(s: State, path: str) -> Option<u64> {
+    for i in 0..s.docs.len() { if s.docs[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// The tabs beside tab `i` that `a` closes, by `Doc.id`.
+priv fn State.to_close(s: State, i: u64, a: Action) -> Vec<u64> {
+    [s.docs[k].id for k in s.tabs(s.docs[i].pane) if match a {
+        .CloseOthers => k != i
+        .CloseRight => k > i
+        .CloseLeft => k < i
+        _ => true
+    }]
+}
+
+/// Whether `a` can be picked now.
+pub fn State.can(s: State, t: Thing, a: Action) -> bool {
+    if s.vault.read_only && a.writes() { return false }
+    // The source of a drawing shows where the caret is, and there is none.
+    if s.reading() && (a.edits() || a is .EditSource) { return false }
+    let path = s.path_of(t) ?? ""
+    if t is .Block(h) && !s.can_on_block(h, a) { return false }
+    match a {
+        .CloseOthers | .CloseRight | .CloseLeft => s.tab_at(path) is .Some(i) && !s.to_close(i, a).is_empty()
+        .SplitRight | .SplitDown => s.tab_at(path) is .Some(i) && s.tabs(s.docs[i].pane).len() > 1 && s.has_room(s.docs[i].pane, a is .SplitDown)
+        .NextPane => s.tab_at(path) is .Some(i) && (s.pane_ids().len() > 1 || (s.tabs(s.docs[i].pane).len() > 1 && s.has_room(s.docs[i].pane, false)))
+        .OpenBeside => {
+            if s.vault.find(path) is .None { return false }
+            if s.tab_at(path) is .Some(i) { return if s.tabs(s.docs[i].pane).len() > 1 { s.has_room(s.docs[i].pane, false) } else { s.pane_ids().len() > 1 } }
+            !s.has_doc() || s.has_room(s.focus, false)
+        }
+        .Rename | .Move | .Trash | .Reveal | .Duplicate => s.vault.find(path) is .Some(_)
+        .CopyPath => !path.is_empty()
+        .CopyLink => t is .Link(_) || s.vault.find(path) is .Some(_)
+        .Collapse => { for f in s.open_folders.items() { if f.starts_with(path) && f != s.top { return true } }; false }
+        .Expand => { for f in s.folders() { let full = "$f/"; if full.starts_with(path) && full != s.top && !s.open_folders.contains(full) { return true } }; false }
+        .EditLink => {
+            let .Link(l) = t else { return false }
+            if l.at.line >= s.docs[s.cur].buf.line_count() || s.is_verbatim(l.at.line) { return false }
+            let content = s.docs[s.cur].layout.lines[l.at.line].kind.content.to_u64()
+            core.link.find(s.docs[s.cur].buf.line(l.at.line), content, l.at.col, l.at.col) is .Some(k) && !(k.form is .Image)
+        }
+        .GoTo | .FoldSection | .UnfoldSection | .ShutAll | .OpenAll => s.can_on_heading(t, a)
+        .Focus | .Shut | .Unshut | .Fit | .Reset => s.can_on_map(t, a)
+        .Enlarge | .EditSource | .CopyImage | .CopySvg => {
+            if t is .MindMap(_) { return s.can_on_map(t, a) }
+            let .Drawing(d) = t else { return false }
+            if (a is .CopyImage | .CopySvg) && s.has_doc() && s.docs[s.cur].layout.is_map(d.line) { return false }
+            s.has_doc() && s.docs[s.cur].id == d.doc && d.line < s.docs[s.cur].layout.lines.len() && s.docs[s.cur].layout.drawing_on(d.line) is .Some(_)
+        }
+        .Do(.Table(op)) => s.can_change_table(op)
+        .Do(.ToggleProps | .StartProps) => s.has_doc()
+        .Do(c) => s.has_doc() && (c is .PastePlain || !s.in_verbatim())
+        _ => true
+    }
+}
+
+/// The rows of `menus`, in the order of the table.
+priv fn State.context_rows(s: State, t: Thing, menus: Vec<Menu>) -> Vec<ContextRow> {
+    let out: Vec<ContextRow> = []
+    for m in menus {
+        let last: Option<u32> = .None
+        for k in 0..CHOICES.len() {
+            if CHOICES[k].menu != m { continue }
+            let action = CHOICES[k].act
+            if action is .Pin | .Unpin | .Overview {
+                let path = s.path_of(t) ?? ""
+                if action is .Overview {
+                    if s.catalog.overviews(path).is_empty() { continue }
+                } else if (action is .Unpin) != s.places.pins.contains(path) { continue }
+            }
+            let group = CHOICES[k].group
+            // A link or embed owns its link actions. Copy path belongs to the
+            // containing tab, even if the command is picked after a focus change.
+            let owner: Option<u64> = if m is .EditorNote { .Some(s.docs[s.cur].id) } else { .None }
+            let on = if owner is .Some(id) { s.can(.Tab(id), action) } else { s.can(t, action) }
+            out.push(ContextRow { choice: k, on, owner, line: !out.is_empty() && last != .Some(group) })
+            last = .Some(group)
+        }
+    }
+    out
+}
+
+// ---- Opening, moving in it and closing
+
+/// Whether `m` can happen while the menu stays open. Anything else closes it.
+pub fn Msg.keeps_context(m: Msg) -> bool { m is .Context(_) | .Tick | .Tip(_) | .Drag { .. } | .Release | .Grab(.Move { .. }) | .Grab(.Cancel) || m.moves_map() }
+
+pub fn State.context_msg(mut s: State, move m: ContextMsg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    if m is .Open { on, x, y } {
+        s.open_context(on, x, y)
+        if s.context is .Some(_) { cmds.focus(context_id()) }
+        return
+    }
+    let .Some(c) = std.mem.replace(mut s.context, .None) else { return }
+    let n = c.rows.len()
+    let chosen: Option<u64> = .None
+    match move m {
+        .Step(down) => c.pick = c.next(c.pick, down)
+        .Edge(last) => c.pick = c.next(.None, !last)
+        .Hover(k) => if k < n { c.pick = if c.rows[k].on { .Some(k) } else { .None }; s.context = .Some(move c); return }
+        .Type(t) => {
+            // A blank picks, as in the menus of macOS, unless it belongs to a name being typed.
+            if t == " " && (c.typed.is_empty() || s.now_ns > c.typed_ns + TYPE_NS) { chosen = c.pick } else { c.look_for(t, s.now_ns) }
+        }
+        .Scroll(down) => {
+            if down && c.end(s.win_h) < n { c.first += 1 } else if !down && c.first > 0 { c.first -= 1 }
+            s.context = .Some(move c)
+            return
+        }
+        .Accept => chosen = c.pick
+        .Pick(k) => chosen = .Some(k)
+        .Close | .Open { .. } => return s.leave_context(mut cmds)
+    }
+    if chosen is .Some(k) && k < n && c.rows[k].on {
+        s.leave_context(mut cmds)
+        let action = CHOICES[c.rows[k].choice].act
+        if c.rows[k].owner is .Some(id) { return s.act(.Tab(id), action) }
+        return s.act(c.thing, action)
+    }
+    // The pick stays in sight.
+    if c.pick is .Some(k) {
+        if k < c.first { c.first = k }
+        while k >= c.end(s.win_h) && c.first < k { c.first += 1 }
+    }
+    s.context = .Some(move c)
+}
+
+/// Gives the keyboard back to what had it.
+priv fn State.leave_context(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.context = .None
+    if s.panel is .None { s.want_page = true } else if s.panel.is_whole() { s.want_viewer = true } else { cmds.focus(field_id()) }
+}
+
+/// Opens the menu for what is at a point of the window.
+pub fn State.open_context(mut s: State, on: Under, x: f32, y: f32) needs { ui.WindowHost, std.sys.Fs } {
+    // The text of a property may move what is below it.
+    if s.leave_field() is .Some(_) { s.settle() }
+    s.complete = .None
+    s.slash = .None
+    s.composing = ""
+    s.dragging = false
+    let menus: Vec<Menu> = []
+    let thing: Thing = match on {
+        .Tab(id) => { menus.push(.Tab); .Tab(id) }
+        .Note(path) => { menus.push(.Note); .Note(path.clone()) }
+        .Folder(path) => { menus.push(.Folder); .Folder(path.clone()) }
+        .Files => { menus.push(.Files); .Folder(s.top.clone()) }
+        .Heading(k) => {
+            if !s.has_doc() || k >= s.docs[s.cur].layout.headings.len() { return }
+            menus.push(.Heading)
+            menus.push(.Contents)
+            .Heading(HeadSpot { doc: s.docs[s.cur].id, line: s.docs[s.cur].layout.headings[k].line })
+        }
+        .Contents => { if !s.has_doc() { return }; menus.push(.Contents); .Page }
+        .Page { pane, x: px, y: py } => {
+            if pane != s.focus { s.focus_pane(pane) }
+            if !s.has_doc() { return }
+            s.right_press(px, py, mut menus)
+        }
+        .Block { pane, line } => {
+            if pane != s.focus { s.focus_pane(pane) }
+            if !s.has_doc() || line >= s.docs[s.cur].buf.line_count() { return }
+            s.take_grip(.Block(line), mut menus)
+            s.block_thing(line)
+        }
+        .Map { id, cam, x: mx, y: my } => {
+            let .Some(spot) = s.map_press(id, cam, mx, my) else { return }
+            if spot.path.is_empty() { menus.push(.MindMap); .MindMap(spot) } else { menus.push(.Card); .Card(spot) }
+        }
+    }
+    let rows = s.context_rows(thing, menus)
+    s.context = .Some(Context { thing: move thing, rows: move rows, x, y })
+}
+
+/// A right press on the page: outside the selection the caret goes there first. Says what is there.
+priv fn State.right_press(mut s: State, x: f32, y: f32, mut menus: Vec<Menu>) -> Thing needs { ui.WindowHost } {
+    let i = s.cur
+    s.goal_x = .None
+    let left = x - s.text_x(s.docs[i].pane)
+    let at = y + s.docs[i].scroll - PAGE_TOP
+    if s.handle_at(x, y) is .Some(g) { s.take_grip(g, mut menus); return if g is .Block(n) { s.block_thing(n) } else { .Page } }
+    // The caret stays: in the properties, it would show their source in place of the header.
+    if s.docs[i].layout.on_header(at) { menus.push(.Props); return .Page }
+    if s.picked_run() is .Some(r) {
+        let n = s.place_at(x, y).line
+        if n >= r.first && n < r.end { menus.push(.Block); return s.block_thing(n) }
+        s.picked = .None
+    }
+    // The caret stays: in the block, it would show the source in place of what was clicked.
+    let on = s.place_at(x, y).line
+    if !s.docs[i].layout.is_tasks(on) && s.docs[i].layout.drawing_box(on) is .Some(q) && holds(q, left, at - s.docs[i].layout.tops[on]) {
+        menus.push(.Drawing)
+        return .Drawing(DrawingSpot { doc: s.docs[i].id, line: on })
+    }
+    let inside = false
+    for r in s.docs[i].sel_rects { if left >= r.x && left < r.x + r.w && at >= r.y && at < r.y + r.h { inside = true } }
+    let p = s.place_at(x, y)
+    let link: Option<LinkSpot> = .None
+    let id = s.docs[i].id
+    if s.docs[i].layout.door_at(p.line, left, at - s.docs[i].layout.tops[p.line]) is .Some(d) {
+        let embed: Option<u64> = .None
+        for k in 0..s.docs[i].layout.lines[p.line].embeds.len() {
+            let e = s.docs[i].layout.lines[p.line].embeds[k]
+            let from = s.docs[i].layout.tops[p.line] + e.y
+            if e.y >= 0.0 && at >= from && at < from + e.h { embed = .Some(k) }
+        }
+        link = .Some(LinkSpot { doc: id, at: p, to: "/${d.path}", line: d.line, embed })
+    } else if !s.is_verbatim(p.line) {
+        // Anywhere in it, also in its address on the line being edited.
+        let line = s.docs[i].buf.line(p.line)
+        if core.link.find(line, s.docs[i].layout.lines[p.line].kind.content.to_u64(), p.col, p.col) is .Some(l) && p.col < l.to {
+            link = .Some(LinkSpot { doc: id, at: p, to: line[l.url_from..l.url_to].clone() })
+        }
+    }
+    if !inside {
+        s.point_to(p, left, false)
+        s.reveal(false)
+    }
+    if link is .Some(_) { menus.push(.Link) }
+    if inside { menus.push(.Words) } else if link is .None { menus.push(.Page) }
+    if s.cell_spot() is .Some(_) { menus.push(.Table) }
+    if p.line < s.docs[i].layout.front_end { menus.push(.Props) }
+    menus.push(.EditorNote)
+    if link is .Some(l) { .Link(l.clone()) } else { .Page }
+}
+
+/// The next row that can be picked, round the ends.
+fn Context.next(c: Context, from: Option<u64>, down: bool) -> Option<u64> {
+    let n = c.rows.len()
+    if n == 0 { return .None }
+    let k = from ?? (if down { n - 1 } else { 0 })
+    for _ in 0..n {
+        k = if down { (k + 1) % n } else { (k + n - 1) % n }
+        if c.rows[k].on { return .Some(k) }
+    }
+    .None
+}
+
+/// Goes to the row whose name starts with what was typed; the same letter again goes to the next one.
+priv fn Context.look_for(mut c: Context, text: str, now: u64) {
+    let again = now <= c.typed_ns + TYPE_NS && !c.typed.is_empty()
+    let one = core.vault.bare(text)
+    let same = again && c.typed == one
+    let all = if again && !same { "${c.typed}$one" } else { one.clone() }
+    c.typed_ns = now
+    let n = c.rows.len()
+    // A longer name may still fit the row it is on.
+    let start = if c.pick is .Some(k) { if again && !same { k } else { k + 1 } } else { 0 }
+    for step in 0..n {
+        let k = (start + step) % n
+        if c.rows[k].on && core.vault.bare(CHOICES[c.rows[k].choice].name).starts_with(all) { c.pick = .Some(k); c.typed = move all; return }
+    }
+    // What fits nothing starts over with the next letter.
+    c.typed = if same { move one } else { "" }
+}
+
+fn Context.row_h(c: Context, k: u64) -> f32 { if c.rows[k].line && k > c.first { CHOICE_H + LINE_H } else { CHOICE_H } }
+
+/// One past the last row that fits below `first` in a window `h` high.
+fn Context.end(c: Context, h: f32) -> u64 {
+    let room = h - EDGE * 2.0 - CARD_PAD * 2.0
+    let k = c.first
+    while k < c.rows.len() && (room >= c.row_h(k) || k == c.first) { room -= c.row_h(k); k += 1 }
+    k
+}
+
+/// Where its card is in a window of `w` by `h`: at the pointer, moved as little as it takes to fit.
+pub fn Context.card(c: Context, w: f32, h: f32) -> ui.Rect {
+    let tall = CARD_PAD * 2.0
+    for k in c.first..c.end(h) { tall += c.row_h(k) }
+    let x = std.num.max(EDGE, std.num.min(c.x, w - CONTEXT_W - EDGE))
+    let y = std.num.max(EDGE, std.num.min(c.y, h - tall - EDGE))
+    ui.Rect { x, y, w: CONTEXT_W, h: tall }
+}
+
+// ---- What picking does
+
+/// Does `a` to `t`, which may be gone by now.
+pub fn State.act(mut s: State, t: Thing, a: Action) needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    if t is .Link(l) && (!s.has_doc() || s.docs[s.cur].id != l.doc) { return }
+    if !s.can(t, a) { return }
+    if t is .Card(c) { return s.act_on_map(t, c, a) }
+    if t is .MindMap(c) { return s.act_on_map(t, c, a) }
+    let path = s.path_of(t) ?? ""
+    let tab = s.tab_at(path)
+    match a {
+        .Do(c) => s.run(c)
+        .Cut => if s.has_doc() { s.edit_msg(.Cut) }
+        .Copy => if s.has_doc() { s.edit_msg(.Copy) }
+        .SelectAll => if s.has_doc() { s.edit_msg(.SelectAll) }
+        .Paste => if s.has_doc() && !s.fold_stops_msg(.Paste) { s.paste(false) }
+        .Close => if tab is .Some(i) { s.close_tab(i) }
+        .CloseOthers | .CloseRight | .CloseLeft | .CloseAll => if tab is .Some(i) { s.close_tabs(s.to_close(i, a), s.docs[i].id) }
+        .SplitRight | .SplitDown => if tab is .Some(i) { s.split_off(i, a is .SplitDown) }
+        .NextPane => if tab is .Some(i) { s.show_tab(i); s.move_tab() }
+        .Open => match t {
+            .Link(l) => if l.embed is .Some(_) { s.visit(path, l.line) } else { s.follow(l.to) }
+            _ => s.visit(path, .None)
+        }
+        .OpenBeside => s.open_beside(path, if t is .Link(l) { l.line } else { .None })
+        .Rename => s.ask_about(path, .Rename)
+        .Move => s.ask_about(path, .MoveTo)
+        .Trash => s.ask_about(path, .Trash)
+        .Duplicate => s.duplicate(path)
+        .CopyPath => s.copy_out(s.vault.disk_path(path), "path")
+        .CopyLink => s.copy_out(if t is .Link(l) { s.link_text(l.to) } else { s.link_for(t, path) }, "link")
+        .GoTo | .FoldSection | .UnfoldSection | .ShutAll | .OpenAll => s.act_on_heading(t, a)
+        .Reveal => s.reveal_note(path)
+        .Finder => if (try ui.desktop.reveal_file(s.vault.disk_path(path))).is_err() { s.say("Could not show $path", true) }
+        .NewHere => {
+            s.show_panel(.NewNote)
+            s.query = path.clone()
+            s.fill_items()
+        }
+        .Pin | .Unpin => s.toggle_pin(path)
+        .Overview => s.navigate(.Overview(path))
+        .SearchFolder => {
+            if !s.indexed_folder(path) { return s.say("That folder changed. Pick another.", false) }
+            s.restore_research(Research { search: SavedSearch { folder: path.clone() } })
+        }
+        .Only => s.show_only(path)
+        .Expand => {
+            for f in s.folders() { let full = "$f/"; if full.starts_with(path) { let _ = s.open_folders.insert(move full) } }
+            s.plant()
+        }
+        .Collapse => {
+            // How the folder on top is in the whole list is not seen now, so it stays.
+            let top = s.top.clone()
+            s.open_folders.retain { f => !f.starts_with(path) || f == top }
+            s.plant()
+            s.scroll_tree(0.0)
+        }
+        .Enlarge => if t is .Drawing(d) { let _ = s.enlarge(d.line) }
+        .EditSource => if t is .Drawing(d) && s.docs[s.cur].layout.framed_at(d.line) is .Some(k) { s.edit_drawing(s.docs[s.cur].layout.framed[k].from) }
+        .CopyImage | .CopySvg => if t is .Drawing(d) && s.docs[s.cur].layout.drawing_on(d.line) is .Some(n) {
+            let had = s.docs[s.cur].layout.lines[n].drawing[0].clone()
+            if had.art is .Some(art) { s.copy_art(art, had.brief, a is .CopySvg) }
+        }
+        .EditLink => if t is .Link(l) { s.docs[s.cur].buf.set_caret(l.at, false); s.open_link() }
+        .Focus | .Shut | .Unshut | .Fit | .Reset => {}
+        .Turn(to) => s.turn_blocks(to, false)
+        .Double => s.double_blocks()
+        .Drop => s.delete_blocks()
+    }
+}
+
+/// The commands that do to the tab in front what its menu does.
+pub fn State.act_on_front(mut s: State, a: Action) needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    let t: Thing = .Tab(s.docs[s.cur].id)
+    if s.can(t, a) { return s.act(t, a) }
+    s.say(if a is .CloseOthers | .CloseRight | .CloseLeft { "There are no such tabs in this pane" } else if a is .OpenBeside { if s.tabs(s.focus).len() > 1 { "There is no room for another pane" } else { "It is the only note in this pane" } } else if a is .SplitRight | .SplitDown { if s.tabs(s.focus).len() > 1 { "There is no room for another pane" } else { "It is the only note in this pane" } } else { "This note is no longer on disk" }, false)
+}
+
+fn State.copy_out(mut s: State, text: str, what: str) needs { ui.WindowHost } {
+    if s.put_clipboard(text) { s.say("Copied the $what", false) } else { s.say("Could not copy the $what", true) }
+}
+
+/// What to copy for a link to `to`, written in the note in use: a web address as it is, else a link to
+/// the note that means it anywhere in the vault.
+priv fn State.link_text(s: State, to: str) -> str {
+    if to.contains("://") || to.starts_with("mailto:") { return to.clone() }
+    let .Some(id) = s.vault.resolve(to, s.here()) else { return "[[$to]]" }
+    let cut = to.find("#") catch { std.NotFound {} => to.len() }
+    s.vault.link_to(id, to[cut..].clone())
+}
+
+/// Saves and closes the tabs `ids`, all of one pane. Those that can't be saved, or that also changed on
+/// disk, stay open. If the tab in front goes, `beside` takes its place unless it goes too.
+pub fn State.close_tabs(mut s: State, ids: Vec<u64>, beside: u64) needs { std.sys.Fs } {
+    let gone: Vec<u64> = []
+    let paths: Vec<str> = []
+    let kept: Vec<str> = []
+    let stuck: Option<u64> = .None
+    let pane = s.focus
+    for i in 0..s.docs.len() {
+        if !ids.contains(s.docs[i].id) { continue }
+        pane = s.docs[i].pane
+        s.save_doc(i, false)
+        if s.docs[i].dirty() || s.docs[i].conflict {
+            kept.push("“${s.docs[i].title}”")
+            if stuck is .None { stuck = .Some(s.docs[i].id) }
+            continue
+        }
+        gone.push(s.docs[i].id)
+        paths.push(s.docs[i].path.clone())
+        s.keep_folds(i)
+    }
+    // Reopening starts at the end, and puts each tab after the others.
+    while (try paths.pop()) is .Ok(p) { s.closed.push(p) }
+    let front = if s.front(pane) is .Some(i) { s.docs[i].id } else { 0 }
+    s.docs.retain { d => !gone.contains(d.id) }
+    if gone.contains(front) { front = if gone.contains(beside) { 0 } else { beside } }
+    if stuck is .Some(id) { front = id; s.focus = pane }
+    s.set_front(pane, front)
+    if s.tabs(pane).is_empty() { s.drop_pane(pane) }
+    s.focus_pane(s.focus)
+    if !kept.is_empty() {
+        s.say("Still open: ${std.text.join(kept, ", ")}. ${if kept.len() == 1 { "It" } else { "They" }} could not be saved, or changed on disk too.", true)
+    }
+}
+
+/// Moves tab `i` to a new pane beside or below its own.
+priv fn State.split_off(mut s: State, i: u64, down: bool) needs { std.sys.Fs } {
+    s.show_tab(i)
+    if !s.split(down) { return }
+    s.step_aside(i)
+    s.docs[i].pane = s.focus
+    s.show(i)
+    s.after_switch()
+}
+
+/// Shows a note in a new pane. A note is open once, so its tab moves there if it has one.
+fn State.open_beside(mut s: State, path: str, line: Option<u64>) needs { ui.WindowHost, std.sys.Fs } {
+    if s.tab_at(path) is .Some(i) {
+        s.visit(path, line)
+        if s.tabs(s.docs[i].pane).len() > 1 { s.split_off(i, false) }
+        return
+    }
+    if !s.has_doc() { return s.visit(path, line) }
+    let from = Visit { path: s.docs[s.cur].path.clone(), line: s.docs[s.cur].buf.sel.head.line }
+    s.save_doc(s.cur, false)
+    if !s.split(false) { return }
+    s.back.push(move from)
+    s.forward.clear()
+    s.open_note(path, line)
+    // It could not be read.
+    if s.tabs(s.focus).is_empty() { s.drop_pane(s.focus); s.focus_pane(s.focus) }
+}
+
+/// Copies a note beside itself under a free name, and opens the copy. An open note is copied as it is on
+/// screen.
+priv fn State.duplicate(mut s: State, path: str) needs { ui.WindowHost, std.sys.Fs } {
+    let text = if s.tab_at(path) is .Some(i) { s.save_doc(i, false); s.docs[i].buf.text() } else {
+        let got = s.vault.read(path) catch { std.sys.IoError { kind, .. } => return s.say("Could not read $path: ${kind.message()}", true) }
+        got.0
+    }
+    let ending = path[path.len() - 3..].clone()
+    let stem = copy_stem(path[..path.len() - 3].clone())
+    for n in 1..1000u64 {
+        let to = if n == 1 { "$stem copy$ending" } else { "$stem copy $n$ending" }
+        match (try s.vault.save(to, text, .None)) {
+            .Ok(_) => { s.plant(); s.visit(to, .None); return s.say("Copied to $to", false) }
+            // The name is taken.
+            .Err(e) => if e is .Io(why) { return s.say("Not copied: $why", true) }
+        }
+    }
+    s.say("Not copied: too many copies", true)
+}
+
+/// `path` without the ` copy` or ` copy 2` that an earlier copy got.
+priv fn copy_stem(path: str) -> str {
+    let b: [u8] = path
+    let end = b.len()
+    while end > 0 && b[end - 1] >= '0' && b[end - 1] <= '9' { end -= 1 }
+    let base = if end < b.len() && end > 0 && b[end - 1] == ' ' { path[..end - 1].clone() } else { path.clone() }
+    if (try std.text.strip_suffix(base, " copy")).ok() is .Some(s) && !s.is_empty() && !s.ends_with("/") { return s.clone() }
+    path.clone()
+}
+
+// ---- The file list
+
+/// Shows the file list with the note at `path` in sight, and marks it for a moment.
+pub fn State.reveal_note(mut s: State, path: str) {
+    if s.compact() { s.drawer = true }
+    s.sidebar = true
+    s.focus_mode = false
+    // It was asked for, so the list makes way.
+    if !path.starts_with(s.top) { s.set_top("") }
+    s.show_path(path)
+    s.marked = path.clone()
+    s.marked_until = s.now_ns + MARK_NS
+}
+
+pub fn State.set_follow(mut s: State, on: bool) {
+    s.follow = on
+    if on && s.has_doc() { s.show_path(s.here()) }
+    s.say(if on { "The file list goes to each note you open" } else { "The file list stays where you leave it" }, false)
+}
+
+/// Whether the row or tab of `t` has a ring: its menu is open, or it was just shown in the file list.
+pub fn State.is_ringed(s: State, t: Thing) -> bool {
+    if s.context is .Some(c) && c.thing == t { return true }
+    t is .Note(path) && !path.is_empty() && s.marked == path
+}
+
+/// The link that the menu is about, on the page of tab `i`, for `settle`.
+pub fn State.context_rects(s: State, i: u64, lay: Layout, from: u64, to: u64, mut r: Ruler, mut out: Vec<ui.Rect>) needs { ui.WindowHost } {
+    let .Some(c) = s.context else { return }
+    let .Link(l) = c.thing else { return }
+    let n = l.at.line
+    if s.docs[i].id != l.doc || n >= lay.lines.len() || !lay.lines[n].ready || lay.lines[n].away { return }
+    if l.embed is .Some(k) {
+        if k >= lay.lines[n].embeds.len() { return }
+        let e = lay.lines[n].embeds[k]
+        if e.y >= 0.0 { out.push(ui.Rect { x: lay.lines[n].inset, y: lay.tops[n] + e.y, w: e.w, h: e.h }) }
+        return
+    }
+    if core.link.find(s.docs[i].buf.line(n), lay.lines[n].kind.content.to_u64(), l.at.col, l.at.col) is .Some(k) {
+        select_rects(lay, s.docs[i].buf, core.buffer.Pos { line: n, col: k.from }, core.buffer.Pos { line: n, col: k.to }, from, to, mut r, mut out)
+    }
+}
+
+// ---- Input and drawing
+
+pub fn context_id() -> ui.Id { ui.key("root").child("context").child("card") }
+
+/// Opens the menu of `on` when the right button goes down, or the left one with ⌃, as on any Mac.
+pub fn context_press(on: Under, e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, .. } => {
+            if !(button is .Right) && !(button is .Left && e.mods.ctrl) { return .Pass }
+            .Send(.Context(.Open { on: on.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }))
+        }
+        _ => .Pass
+    }
+}
+
+/// While the menu is open every key is for it.
+priv fn context_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Text { text } => .Send(.Context(.Type(text.clone())))
+        .Key { key, .. } => {
+            if e.mods.cmd || e.mods.ctrl || e.mods.opt { return .Take }
+            match key {
+                .Down => .Send(.Context(.Step(true)))
+                .Up => .Send(.Context(.Step(false)))
+                .Home | .PageUp => .Send(.Context(.Edge(false)))
+                .End | .PageDown => .Send(.Context(.Edge(true)))
+                .Enter => .Send(.Context(.Accept))
+                .Space => .Send(.Context(.Type(" ")))
+                .Escape => .Send(.Context(.Close))
+                _ => .Take
+            }
+        }
+        .Wheel { dy, .. } => if dy > 0.0 { .Send(.Context(.Scroll(true))) } else if dy < 0.0 { .Send(.Context(.Scroll(false))) } else { .Take }
+        .Down { .. } | .Composing { .. } => .Take
+        _ => .Pass
+    }
+}
+
+pub fn draw_context(s: State, p: Palette, c: Context, mut v: ui.View<Msg>) {
+    let at = c.card(s.win_w, s.win_h)
+    let hold = v.style(ui.Style { overlay: true, blocks_input: true, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0, specified: true } })
+    v.col("context", ui.Box { h: .Fill, style: hold }) { mut v =>
+        // The keys behind it are out of reach, and Escape must work wherever the keyboard is.
+        capture_key(mut v)
+        v.key(.Escape, ui.Mods {}, .Context(.Close))
+        let card = v.style(ui.Style {
+            bg: .Some(p.raised), radius: CARD_RADIUS, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(CARD_PAD), clip_children: true
+            shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.28
+        })
+        let end = c.end(s.win_h)
+        v.col("card", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, style: card }) { mut v =>
+            for k in c.first..end {
+                if c.rows[k].line && k > c.first {
+                    let pad = v.style(ui.Style { pad: ui.Insets.xy(10.0, (LINE_H - 1.0) / 2.0) })
+                    v.col("line$k", ui.Box { h: .Fixed { pt: LINE_H }, style: pad }) { mut v =>
+                        let line = v.style(ui.Style { bg: .Some(p.line) })
+                        v.rect("l", ui.Box { h: .Fixed { pt: 1.0 }, style: line })
+                    }
+                }
+                draw_choice(p, c, k, mut v)
+            }
+        }
+        v.describe_label("Menu")
+        v.on_input { move e => context_input(move e) }
+    }
+    // A press beside it only closes it.
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Wheel)) { move e => if e.kind is .Down { .. } { .Send(.Context(.Close)) } else { .Take } }
+}
+
+priv fn draw_choice(p: Palette, c: Context, k: u64, mut v: ui.View<Msg>) {
+    let on = c.rows[k].on
+    let picked = c.pick == .Some(k)
+    let ch = CHOICES[c.rows[k].choice]
+    let keys = if ch.cmd is .Some(m) { m.keys() } else { ch.keys.clone() }
+    let st = v.style(ui.Style { radius: ROW_RADIUS, pad: ui.Insets.xy(10.0, 0.0), bg: .Some(if picked { p.active } else { p.raised }) })
+    v.row_ix(k, ui.Box { h: .Fixed { pt: CHOICE_H }, align: .Center, style: st }) { mut v =>
+        if on { v.on_click(.Context(.Pick(k))) }
+        label(mut v, "a", ch.name, 13.0, ui.FACE_REGULAR, if on { p.text } else { p.faint })
+        v.space()
+        label(mut v, "b", keys, 11.5, ui.FACE_REGULAR, p.faint)
+    }
+    v.describe(if on { ui.SELECTABLE } else { ui.DISABLED }, keys)
+    v.on_input_masked(ui.InputMask.of(.Move)) { move _ => if picked { .Pass } else { .Send(.Context(.Hover(k))) } }
+}
+
+test "copies are numbered from the first name" {
+    assert copy_stem("a/Note") == "a/Note" && copy_stem("a/Note copy") == "a/Note" && copy_stem("a/Note copy 12") == "a/Note"
+    assert copy_stem("Plan 2") == "Plan 2" && copy_stem("a/ copy") == "a/ copy" && copy_stem("12") == "12" && copy_stem("Ação copy 2") == "Ação"
+}
+
+test "each menu holds an action once, and its groups stand together" {
+    for i in 0..CHOICES.len() {
+        for j in i + 1..CHOICES.len() {
+            if CHOICES[i].menu != CHOICES[j].menu { continue }
+            assert CHOICES[i].act != CHOICES[j].act && CHOICES[i].name != CHOICES[j].name && CHOICES[i].group <= CHOICES[j].group
+        }
+    }
+}

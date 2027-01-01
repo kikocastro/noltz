@@ -1,0 +1,35 @@
+namespace app
+
+test "worktree listings include committed drafts and untracked notes in the right nested scope" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let root = "$dir/Home/Nested project"
+        let wt = "$dir/New ideas"
+        std.sys.Fs.make_dir_all("$root/Notes")?
+        std.sys.write_text("$root/Notes/Plan.md", "one\n")?
+        git(at, root, ["init", "-q", "-b", "main"])?
+        git(at, root, ["add", "."])?
+        git(at, root, ["commit", "-q", "-m", "one"])?
+        git(at, root, ["worktree", "add", "-q", "-b", "feat/plan", wt.clone()])?
+        std.sys.write_text("$wt/Notes/Plan.md", "two\n")?
+        git(at, wt, ["commit", "-a", "-q", "-m", "change"])?
+        std.sys.write_text("$wt/Notes/Ação.md", "new\n")?
+        std.sys.write_text("$wt/Other.md", "outside scope")?
+        let q = DraftQuery { dirs: ["Nested project"], near: "$root/Notes/Plan.md", choose: false }
+        let result = list_checkouts(.Some(at.clone()), "$dir/Home", q)
+        assert result.notes == [] && result.repo == root
+        assert result.rows.len() == 3 && result.rows[2].committed
+        assert result.rows[2].file.branch == "feat/plan" && result.rows[2].file.home == root && result.rows[2].file.path == "Notes/Plan.md"
+        let result = list_checkouts(.Some(at.clone()), "$root/Notes", DraftQuery { dirs: [], near: "", choose: false })
+        assert result.notes == [] && result.rows.len() == 2 && result.rows[0].kind is .Untracked
+        assert result.rows[1].file.path == "Plan.md" && result.rows[1].file.root == "$wt/Notes"
+        assert result.rows[1].file.valid()
+        git(at, wt, ["checkout", "--detach", "-q"])?
+        assert !result.rows[1].file.valid()
+        let detached = list_checkouts(.Some(at.clone()), "$root/Notes", DraftQuery { dirs: [], near: "", choose: false })
+        assert detached.rows[1].file.branch.len() == 8 && detached.rows[1].file.valid()
+    }
+}

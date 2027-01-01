@@ -1,0 +1,245 @@
+/// A projection maps every painted line back to the same aligned row in both originals.
+/// Kept separate from tabs, saves, embedded notes, external links and task updates.
+namespace app
+
+@derive(Copy, Eq)
+pub struct ReviewView { pub mode: u64 = 0, pub context: u64 = 0, pub quiet: bool = false }
+
+pub struct ReviewLine {
+    pub row: u64
+    pub sign: str = ""
+    pub literal: bool = false
+    pub minus: Vec<(u64,u64)> = []
+    pub plus: Vec<(u64,u64)> = []
+}
+
+pub struct ReviewPage {
+    pub buf: core.buffer.Buffer
+    pub layout: Layout = Layout {}
+    pub lines: Vec<ReviewLine> = []
+    pub marks: Vec<ReviewMark> = []
+}
+
+@derive(Copy)
+pub struct ReviewMark { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub added: bool }
+
+pub struct ReviewBook {
+    pub a: Vec<str> = []
+    pub b: Vec<str> = []
+    pub diff: core.review.Diff = core.review.Diff {}
+    pub steps: Vec<u64> = []
+    pub sections: Vec<u64> = []
+    pub error: str = ""
+    pub digest: str = ""
+}
+
+pub struct ReviewSpread {
+    pub main: ReviewPage
+    pub other: Option<ReviewPage> = .None
+    pub folded: u64 = 0
+}
+
+struct ReviewBuilder {
+    text: Vec<str> = []
+    lines: Vec<ReviewLine> = []
+}
+
+fn ReviewBuilder.put(mut b: ReviewBuilder, move text: str, move line: ReviewLine) {
+    b.text.push(move text)
+    b.lines.push(move line)
+}
+
+fn ReviewBuilder.finish(move b: ReviewBuilder, document: bool) -> ReviewPage {
+    let buf = core.buffer.Buffer.from_text(std.text.join(b.text, "\n"))
+    buf.locked = true
+    let l = Layout {}
+    l.rebuild(buf)
+    if document {
+        l.review_drawings()
+        for i in 0..b.lines.len() {
+            if b.lines[i].literal && i >= l.front_end && l.lines[i].role is .Plain {
+                l.lines[i].kind = core.md.Line { block: .Front, indent: 0, content: 0 }
+            }
+        }
+        // A diagram occupies the opening fence. Carry its change indicator onto that row.
+        for f in l.framed {
+            for j in f.from..f.to {
+                if !b.lines[j].sign.is_empty() {
+                    b.lines[f.from].sign = b.lines[j].sign.clone()
+                    break
+                }
+            }
+        }
+    } else {
+        // Never let an unmatched fence swallow a change or an old query run against today's vault.
+        l.frame(Framer {}, (0, 0))
+        l.front_end = 0
+        for i in 0..b.lines.len() {
+            if b.lines[i].literal || l.lines[i].kind.block is .Front | .Fence {
+                l.lines[i].kind = core.md.Line { block: .Front, indent: 0, content: 0 }
+            }
+        }
+    }
+    l.restack()
+    ReviewPage { buf: move buf, layout: move l, lines: move b.lines }
+}
+
+fn ReviewBook.read(move pair: ReviewPair) -> ReviewBook {
+    if !pair.error.is_empty() { return ReviewBook { error: move pair.error } }
+    let a = pair.before.split("\n")
+    let b = pair.after.split("\n")
+    if a.len() + b.len() > 90000 { return ReviewBook { error: "Too many lines for interactive review (90,000 combined)." } }
+    for line in a { if line.len() > 32768 { return ReviewBook { error: "A line exceeds 32 KiB. Preview unavailable." } } }
+    for line in b { if line.len() > 32768 { return ReviewBook { error: "A line exceeds 32 KiB. Preview unavailable." } } }
+    let digest = std.enc.hex_32(std.hash.blake3(pair.after))
+    let diff = core.review.compare(pair.before, pair.after)
+    let steps: Vec<u64> = []
+    let sections: Vec<u64> = []
+    let last = ""
+    for i in 0..diff.rows.len() {
+        let r = diff.rows[i]
+        if !r.changed { continue }
+        steps.push(i)
+        if sections.is_empty() || r.heading != last || r.level > 0 { sections.push(i); last = r.heading.clone() }
+    }
+    ReviewBook { a: move a, b: move b, diff: move diff, steps: move steps, sections: move sections, digest }
+}
+
+fn ReviewBook.original(b: ReviewBook, i: u64, old: bool) -> str {
+    if i >= b.diff.rows.len() { return "" }
+    let r = b.diff.rows[i]
+    if old && r.a is .Some(k) { return b.a[k].clone() }
+    if !old && r.b is .Some(k) { return b.b[k].clone() }
+    ""
+}
+
+/// Merge only if the untouched runs match exactly. Preserve both originals in every other case.
+priv fn ReviewBuilder.inline_edit(mut out: ReviewBuilder, i: u64, r: core.review.Row, a: str, b: str) -> bool {
+    let track = core.review.tracked(a, b, r)
+    if track.is_none() { track = core.review.tracked_block(a, b, r) }
+    let .Some((body, minus, plus)) = move track else { return false }
+    // A replacement heading reads as two titles, never as a splice of the two.
+    // Only strip a shared heading marker after tracked() validated both as plain text.
+    if r.level > 0 && r.note == "Heading renamed" {
+        let carry: core.md.Carry = .Body
+        let cut = core.md.scan_line(a, mut carry).content.to_u64()
+        if cut >= b.len() || a[..cut] != b[..cut] { return false }
+        let old = a[cut..].clone()
+        if review_structure(old) { return false }
+        out.put(old.clone(), ReviewLine { row: i, sign: "−", minus: [(0, old.len())] })
+        out.put(b.clone(), ReviewLine { row: i, sign: "+", plus: [(cut, b.len())] })
+        return true
+    }
+    // Keep a rewritten sentence legible when most words on both sides changed.
+    if r.level == 0 && r.note.is_empty() && a.len() + b.len() >= 48 {
+        let removed: u64 = 0
+        let added: u64 = 0
+        for (start, end) in minus { removed += end - start }
+        for (start, end) in plus { added += end - start }
+        if removed * 2 > a.len() && added * 2 > b.len() { return false }
+    }
+    let sign = if minus.is_empty() { "+" } else if plus.is_empty() { "−" } else { "±" }
+    out.put(move body, ReviewLine { row: i, sign, minus: move minus, plus: move plus })
+    true
+}
+
+priv fn review_part(i: u64, r: core.review.Row, old: bool, raw: str, literal: bool) -> (str, ReviewLine) {
+    let text = core.review.visible(raw)
+    let on = if old { r.a.is_some() } else { r.b.is_some() }
+    let sign = if !on || !r.changed { "" } else if old { "−" } else { "+" }
+    let line = ReviewLine { row: i, sign, literal: literal || raw != text }
+    if r.changed && on {
+        let runs = if old { r.left.clone() } else { r.right.clone() }
+        if runs.is_empty() || raw != text { runs = [(0, text.len())] }
+        if old { line.minus = move runs } else { line.plus = move runs }
+    }
+    (text, move line)
+}
+
+priv fn review_markup(line: str) -> bool {
+    line.contains("[") || line.contains("*") || line.contains("_") || line.contains("~") ||
+    line.contains("`") || line.contains("==") || line.contains("\\")
+}
+
+priv fn review_structure(line: str) -> bool {
+    review_markup(line) || line.contains("|") || line.starts_with(" ") || line.starts_with(">") ||
+    line.starts_with("#") || line.starts_with("-") || line.starts_with("+") || line.starts_with("<")
+}
+
+fn ReviewBook.project(b: ReviewBook, view_mode: ReviewView) -> ReviewSpread {
+    let out = ReviewBuilder {}
+    let side = ReviewBuilder {}
+    let mode = view_mode.mode
+    let split = mode == 2 || mode == 5
+    let rendered = mode == 2
+    let doc = mode == 3 || mode == 4
+    let folded: u64 = 0
+    let skip: u64 = 0
+    let rows = b.diff.rows.len()
+    for i in 0..rows {
+        let r = b.diff.rows[i]
+        if doc {
+            if (mode == 3 && r.a.is_some()) || (mode == 4 && r.b.is_some()) {
+                out.put(b.original(i, mode == 3), ReviewLine { row: i })
+            }
+            continue
+        }
+        let hide = mode == 0 && view_mode.quiet && r.quiet && r.changed
+        if !rendered && !r.changed && view_mode.context > 0 {
+            hide = true
+            for j in i - std.num.min(i, view_mode.context)..std.num.min(rows, i + view_mode.context + 1) {
+                if b.diff.rows[j].changed { hide = false; break }
+            }
+        }
+        if hide { skip += 1; if r.changed { folded += 1 }; continue }
+        if skip > 0 {
+            let line = ReviewLine { row: i - skip, sign: "…", literal: true }
+            out.put("⋯  $skip folded lines  ·  Show full document", line.clone())
+            if split { side.put("", move line) }
+            skip = 0
+        }
+        let a = b.original(i, true)
+        let z = b.original(i, false)
+        if mode == 0 && r.changed && r.a.is_some() && r.b.is_some() && core.review.visible(a) == a && core.review.visible(z) == z && out.inline_edit(i, r, a, z) { continue }
+        // Keep changed delimiters, link targets, indentation, and metadata explicitly readable.
+        let literal = mode != 0 || (r.changed && !r.code && (review_structure(a) || review_structure(z) || r.quiet))
+        // Preserve the native grid only when the changed cells have plain text.
+        // Changes to alignment, delimiters, links or whitespace keep both raw rows.
+        if mode == 0 && (r.note == "Table cell" || r.note.ends_with(" cells")) &&
+           !review_markup(a) && !review_markup(z) && a.trim() == a && z.trim() == z &&
+           a.replace(" ", "") != z.replace(" ", "") && !a.contains("---") && !z.contains("---") {
+            literal = false
+        }
+        // Preserve the Markdown structure independently on each side. Expose changed
+        // destinations and otherwise invisible markup in place, even with identical labels.
+        if rendered {
+            literal = r.changed && !r.code && (a.contains("[") || z.contains("[") || r.quiet ||
+                r.note == "Whitespace" || r.note == "Indentation" || r.note == "Table structure")
+            if r.note == "Completed" || r.note == "Reopened" { literal = false }
+        }
+        if split || (r.changed && r.a.is_some()) {
+            let (t, l) = review_part(i, r, true, a, literal)
+            out.put(move t, move l)
+        }
+        if split || r.b.is_some() {
+            let (t, l) = review_part(i, r, false, z, literal)
+            if split { side.put(move t, move l) } else { out.put(move t, move l) }
+        }
+    }
+    if skip > 0 {
+        out.put("⋯  $skip folded lines  ·  Show full document", ReviewLine { row: rows - skip, sign: "…", literal: true })
+        if split { side.put("", ReviewLine { row: rows - skip, literal: true }) }
+    }
+    let main = out.finish(doc || rendered)
+    if !split { return ReviewSpread { main: move main, folded } }
+    let other = side.finish(rendered)
+    // Keep estimates in the same coordinate system even before the first scroll.
+    for i in 0..main.layout.lines.len() {
+        let h = std.num.max(main.layout.lines[i].h, other.layout.lines[i].h)
+        main.layout.lines[i].h = h
+        other.layout.lines[i].h = h
+    }
+    main.layout.restack()
+    other.layout.restack()
+    ReviewSpread { main: move main, other: .Some(move other), folded }
+}

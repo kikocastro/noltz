@@ -1,0 +1,747 @@
+/// `noltz [--read-only] [FOLDER]` opens the window. `noltz --shot OUT.png FOLDER [NOTE] [light]..` draws one frame
+/// to a file without a window, for reviewing the interface.
+namespace app
+
+priv fn usage() -> str { "usage: noltz [--read-only] [FOLDER]\n       noltz open /absolute/path.md [--heading TEXT]\n       noltz layout --folder /absolute/folder --left /path.md --right /path.md [--tab /path.md]\n       noltz diff /absolute/path.md [--history | --worktree /absolute/checkout | RANGE]\n       noltz review [/absolute/checkout] [RANGE]\n       RANGE = --staged | --unstaged | --worktrees | --base REF [--to REF] | --from REF --to REF | --commit SHA | --today | --yesterday | --week\n       noltz [--read-only] --shot OUT.png FOLDER [NOTE] [light|reading|files|commands|search|keys|move|trash|templates|settings|props|addprop|outline|folded|foldall|panes|unseen|slash|toolbar|link|tabmenu|filemenu|foldermenu|pagemenu|propsmenu|linkmenu|table|cells|rowmenu|columnmenu|diagram|diagrammenu|source|small|large|tall|wide|narrow|serif|mono|contents|backlinks|tree|aside|about|tip|low|headingmenu|map|maplinks|mapmenu|cardmenu|blocks|blockmenu|drag|dragin|undo|capture|spaces|spacename|spacedrop|spacefind|graph|graph2|graph3|graphall|graphmark|worktrees|draft|compare|changes|tracked|splitdiff|splitsource|splitnote|agents|branches|scope|options|folders|timeline|afterdiff]..\n       noltz --bench FOLDER [contents|graph|review]\n\n  --read-only   change nothing in the folder; remembered until turned off with ⌥⌘R\n" }
+
+/// The date and time where the person is, not UTC.
+pub fn local_now() -> Option<std.time.DateTime> needs { std.sys.Clock } {
+    (try std.time.local(std.sys.Clock.wall())).ok()
+}
+
+/// Run image decoding, Git indicators and document review on separate workers.
+priv fn run_window(move s: State) -> u8 needs { ui.WindowHost, MacWindow, MacDrop, MacFolder, core.vault.ExclusiveMove, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, ui.desktop.Host, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let done = std.sync.Channel.new<Decoded>(4)
+    let asks = std.sync.Channel.new<GitJob>(GIT_IN_FLIGHT + 1)
+    let told = std.sync.Channel.new<GitSeen>(GIT_IN_FLIGHT + 1)
+    let reads = std.sync.Channel.new<ReviewJob>(1)
+    let replies = std.sync.Channel.new<ReviewReply>(1)
+    let code = scope {
+        let reviewer = fork { review_worker(reads, replies) }
+        let decoder = fork { decode_all(jobs, done) }
+        let asker = fork { ask_all(asks, told) }
+        let code = run_loop(move s, jobs, done, asks, told, reads, replies)
+        std.sync.Channel.close(reads)
+        std.tasks.Task.join_ok(move reviewer)
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(asks)
+        std.tasks.Task.join_ok(move decoder)
+        std.tasks.Task.join_ok(move asker)
+        code
+    }
+    std.sync.Channel.release(move reads)
+    std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move told)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    code
+}
+
+/// Takes what the decoder finished, lays out the turn, and hands over what is on screen without pixels.
+priv fn trade_images(mut s: State, mut r: ui.app.Runner<Win, Msg>, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Decoded>) needs { ui.WindowHost, std.sys.Fs } {
+    while done.try_recv().ok() is .Some(d) { if s.pics.finish(move d) { s.forget_pictures() } }
+    s.settle()
+    while s.pics.next_job(s.vault.folder()) is .Some(j) { let _ = jobs.try_send(move j) }
+    let redraw = false
+    r.with_window(Win.Main) { mut sh => redraw = s.pics.sync(mut sh) }
+    if redraw { r.invalidate(Win.Main) }
+}
+
+/// Takes what Git said, and asks about what is on screen.
+priv fn trade_git(mut s: State, mut r: ui.app.Runner<Win, Msg>, front: bool, asks: std.sync.Channel<GitJob>, told: std.sync.Channel<GitSeen>) {
+    let news = false
+    while told.try_recv().ok() is .Some(g) {
+        if g.listing.is_some() {
+            if std.mem.replace(mut g.listing, .None) is .Some(list) { s.listed(g.dir, move list); news = true }
+        } else if s.git.finish(move g) { news = true }
+    }
+    if std.mem.replace(mut s.drafts.query, .None) is .Some(job) { let _ = asks.try_send(move job) }
+    if news { r.invalidate(Win.Main) }
+    s.want_git(front)
+    while s.git.next_job(s.now_ns) is .Some(j) { let _ = asks.try_send(move j) }
+}
+
+priv fn run_loop(move s: State, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Decoded>, asks: std.sync.Channel<GitJob>, told: std.sync.Channel<GitSeen>, reads: std.sync.Channel<ReviewJob>, replies: std.sync.Channel<ReviewReply>) -> u8 needs { ui.WindowHost, MacWindow, MacDrop, MacFolder, core.vault.ExclusiveMove, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, ui.desktop.Host } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.set_fonts(page_fonts())
+    let w = Watcher {}
+    defer Watcher.close(move w)
+    let recovery = Recovery { dir: spaces_dir() ?? "" }
+    let waiting = false
+    let cursor = ui.PointerCursor.Default
+    s.review_store.dir = recovery.dir.clone()
+    let last_save: u64 = 0
+    let going = true
+    // Kept at once, not only on quitting: after a crash the next launch must not start writing.
+    let kept = false
+    let changes: u64 = 0
+    // A standalone preview should leave the installed app its system-wide shortcut.
+    let asked = std.sys.Env.var("NOLTZ_PREVIEW") == .Some("1")
+    while going {
+        s.now_ns = std.perf.now_ns()
+        s.clock = local_now()
+        if !recovery.dir.is_empty() { recovery.activate(mut s) }
+        // First read before the window opens, so no frame has the wrong theme. The tick keeps turns coming.
+        s.system_dark = MacWindow.system_dark() != 0
+        s.still = MacWindow.reduce_motion() != 0
+        s.use_host(r.window_handle(Win.Main))
+        if s.want_zoom { s.want_zoom = false; MacWindow.titlebar_double_click() }
+        MacDrop.accept()
+        if dropped() is .Some(d) && !s.home && !(s.panel is .Worktrees) { s.dropped = .Some(d) }
+        if r.is_open(.Main) && incoming_file() is .Some(file) {
+            let _ = r.send(mut s, .Main, .Draft(move file)) { mut s, move m, mut cmds => s.update(move m, mut cmds) }
+            r.invalidate(.Main)
+        }
+        let pinch = MacWindow.take_pinch()
+        if pinch != 0.0 && s.pinch(1.0 + pinch) { r.invalidate(Win.Main) }
+        if r.window(Win.Main) is .Some(info) && info.w > 0.0 {
+            s.win_w = info.w
+            s.win_h = info.h
+        }
+        let front = if r.window(Win.Main) is .Some(info) { info.focused } else { false }
+        w.turn(mut s, front, std.time.wall_ns())
+        if trade_review(mut s, reads, replies, mut waiting) { r.invalidate(.Main) }
+        trade_images(mut s, mut r, jobs, done)
+        let resize = if front { s.resize_cursor() } else { ui.PointerCursor.Default }
+        if resize != cursor {
+            cursor = resize
+            r.with_window(.Main) { mut sh => let _ = sh.set_cursor(resize) }
+        }
+        if s.review_store.dirty && s.now_ns > last_save + 500_000_000 {
+            s.review_store.save(recovery.dir)
+            last_save = s.now_ns
+        }
+        trade_git(mut s, mut r, front, asks, told)
+        // Once there is a window to send it to.
+        if !asked && r.window_handle(.Main) != 0 {
+            asked = true
+            let ours = false
+            r.with_window(.Main) { mut sh => ours = ask_for_shortcut(mut sh) }
+            if !ours { s.say("macOS did not give Noltz the shortcut ${Cmd.Capture.keys()}, so it works only in this window.", true); r.invalidate(.Main) }
+        }
+        if s.want_capture && r.is_open(.Capture) { let _ = r.send(mut s, .Capture, .Capture(.Focus)) { mut s, move m, mut cmds => s.update(move m, mut cmds) } }
+        if s.in_text() && !s.reading() {
+            // Where macOS puts the accent and input-method popups.
+            let at = s.pane_box(s.focus)
+            let c = s.docs[s.cur].caret
+            let x = s.side_w() + at.x + s.text_x(s.focus) + c.x
+            let y = at.y + TOPBAR_H + PAGE_TOP + c.y - s.docs[s.cur].scroll
+            let h = c.h
+            r.with_window(Win.Main) { mut sh => let _ = sh.set_ime_cursor(ui.ImeCursor { x, y, w: 2.0, h, sel_start: 0, sel_end: 0, active: 1, pad: 0 }) }
+        }
+        going = r.next(mut s, { s, mut sh =>
+            let title = if s.review.active { "Changes · Noltz" } else if s.panel is .Worktrees { "Worktrees · Noltz" } else if s.home { "Home · Noltz" } else if s.has_doc() { "${s.docs[s.cur].title} · Noltz" } else { "Noltz" }
+            sh.window_with(Win.Main, title, ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: 1180.0, h: 780.0 }, min: .Some(ui.Size { w: 520.0, h: 360.0 }), tabbed: true, close: .Ask }
+                theme: if s.is_dark() { .Dark } else { .Light }, motion: if s.still { .Reduced } else { .Full }
+            })
+            sh.on_close(.Quit)
+            sh.on_quit(.Quit)
+            if s.capture is .Some(_) { sh.window_with(.Capture, "Quick Capture", capture_window(s)) }
+            sh.every("tick", std.time.millis(250), .Tick)
+            // Gives the page the keyboard as soon as it is there, before the first key.
+            if s.want_page { sh.every("start", std.time.millis(1), .Tick) }
+            if s.tip is .Some(t) && !t.shown { sh.every("tip", std.time.millis(60), .Tick) }
+            if s.dropped is .Some(_) { sh.every("drop", std.time.millis(1), .Tick) }
+            // Shows an image soon after it is decoded.
+            if s.carry is .Some(c) && c.moved { sh.every("carry", std.time.millis(16), .Tick) }
+            if s.graph_moves() { sh.every("graph", std.time.millis(16), .Tick) }
+            if s.git.busy > 0 || s.drafts.busy || s.review.active && s.review.loading { sh.every("git", std.time.millis(16), .Tick) }
+            if s.pics.busy > 0 { sh.every("pictures", std.time.millis(16), .Tick) }
+        }, { id, s, mut v => if id is .Capture { draw_capture(s, mut v) } else { draw(s, mut v) } }, { mut s, move msg, mut cmds =>
+            s.now_ns = std.perf.now_ns()
+            s.clock = local_now()
+            s.update(move msg, mut cmds)
+            s.commit_move()
+            s.settle()
+        })
+        if !recovery.dir.is_empty() { recovery.record(mut s) }
+        if kept != s.vault.read_only || changes != s.spaces.changes { kept = s.vault.read_only; changes = s.spaces.changes; s.store_spaces() }
+    }
+    s.review_store.save(recovery.dir)
+    s.store_spaces()
+    0
+}
+
+priv fn shoot_page_menu(mut s: State, link: bool) needs { ui.WindowHost, std.sys.Fs } {
+    s.settle()
+    let i = s.cur
+    let p = s.docs[i].buf.sel.head
+    if link {
+        while p.line < s.docs[i].buf.line_count() {
+            let content = s.docs[i].layout.lines[p.line].kind.content.to_u64()
+            if !s.is_verbatim(p.line) && core.link.find(s.docs[i].buf.line(p.line), content, 0, std.u64.MAX) is .Some(l) { p.col = l.text_from + 1; break }
+            p.line += 1
+        }
+        if p.line == s.docs[i].buf.line_count() { return }
+        s.docs[i].buf.set_caret(p, false)
+        s.settle()
+    }
+    let c = s.docs[i].caret
+    let x = s.text_x(s.focus) + c.x + (if link { 2.0 } else { -4.0 })
+    let y = PAGE_TOP - s.docs[i].scroll + c.y + c.h / 2.0
+    s.open_context(.Page { pane: s.focus, x, y }, s.side_w() + x, TOPBAR_H + y)
+}
+
+priv fn shoot_table(mut s: State, what: str) needs { ui.WindowHost, std.sys.Fs } {
+    s.settle()
+    let i = s.cur
+    for n in 0..s.docs[i].layout.lines.len() {
+        let .Some(t) = s.docs[i].layout.table_at(s.docs[i].buf, n) else { continue }
+        if t.end < n + 3 || t.width() < 2 { return }
+        if what == "cells" { s.select_cells(t, (n + 2, 0), (t.end - 1, 1)) } else { s.go_to_cell(t, (n + 2, 1), true) }
+        s.reveal(false)
+        s.settle()
+        for h in s.handles(i) {
+            if if what == "rowmenu" { !(h.on is .Row(_)) } else { what != "columnmenu" || !(h.on is .Column { .. }) } { continue }
+            let x = s.text_x(s.focus) + h.at.x + h.at.w / 2.0
+            let y = PAGE_TOP - s.docs[i].scroll + h.at.y + h.at.h / 2.0
+            return s.open_context(.Page { pane: s.focus, x, y }, s.side_w() + x, TOPBAR_H + y)
+        }
+        return
+    }
+}
+
+priv fn shot(out: str, move s: State) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let sh = ui.Window.open(s.win_w, s.win_h, "shot", if s.is_dark() { .Dark } else { .Light }, .Headless { scale: .Retina2x })
+    if !sh.is_open() { return false }
+    defer sh.close()
+    let _ = add_fonts(mut sh)
+    s.use_host(sh.host_handle())
+    s.settle()
+    while s.pics.next_job(s.vault.folder()) is .Some(j) { if s.pics.finish(decode(j)) { s.forget_pictures() } }
+    let _ = s.pics.sync(mut sh)
+    let program = find_git()
+    s.want_git(true)
+    while s.git.next_job(s.now_ns) is .Some(j) { let _ = s.git.finish(ask(program, j)) }
+    s.settle()
+    let w = ui.Scene.open<Msg>(1024, s.win_w, s.win_h)
+    w.prefer(.Instant)
+    let kind = w.step_host_with(s, mut sh, { s, mut v => if s.capture is .Some(_) { draw_capture(s, mut v) } else { draw(s, mut v) } })
+    let _ = sh.present_offscreen(mut w, kind, false)
+    let .Some(png) = png_of(mut sh) else { return false }
+    (try std.sys.Fs.write(out, png)).is_ok()
+}
+
+/// What window `sh` last drew.
+priv fn png_of(mut sh: ui.Window) -> Option<Vec<u8>> needs { ui.WindowHost } {
+    let sz = sh.pixel_size()
+    let px: Vec<u8> = Vec.filled(sz.byte_len(), 0)
+    if sh.read_pixels(mut px) != sz.byte_len() { return .None }
+    let i: u64 = 0
+    while i + 3 < px.len() {
+        let b = px[i]
+        px[i] = px[i + 2]
+        px[i + 2] = b
+        i += 4
+    }
+    (try image.png_encode(image.Image { w: sz.w, h: sz.h, pixels: move px })).ok()
+}
+
+priv fn shoot_block(mut s: State, what: str) needs { ui.WindowHost, std.sys.Fs } {
+    s.settle()
+    let o = s.blocks_of(s.cur)
+    if o.all.len() < 2 { return }
+    let k = for i in 0..o.all.len() { if o.all[i].kind == .Item { break i } } else { 1 }
+    let line = o.all[k].first
+    let pane = s.docs[s.cur].pane
+    let (x, y) = (s.side_w() + s.text_x(pane) - 28.0, TOPBAR_H + PAGE_TOP + s.docs[s.cur].layout.tops[line] - s.docs[s.cur].scroll + 12.0)
+    if what == "blockmenu" { return s.open_context(.Block { pane, line }, x, y) }
+    if what == "blocks" { return s.pick(o, o.run_of(k)) }
+    let cmds = ui.Cmds.new<Msg>()
+    s.grab_msg(.Down { pane, line, x, y, extend: false }, mut cmds)
+    s.grab_msg(.Move { pane, line, x: x + (if what == "dragin" { 40.0 } else { 14.0 }), y: y + s.docs[s.cur].layout.tops[o.all[k].end] - s.docs[s.cur].layout.tops[line] + s.zoom * 1.6 }, mut cmds)
+    for _ in 0..60u64 { s.now_ns += 16_000_000; s.carry_tick(); s.settle() }
+}
+
+priv fn ms(ns: u64) -> str {
+    let us = ns / 1000
+    "${us / 1000}.${us % 1000 / 100}${us % 100 / 10} ms"
+}
+
+fn report(what: str, move took: Vec<u64>) needs { std.sys.Stdio } {
+    took.sort()
+    let n = took.len()
+    if n == 0 { return }
+    std.sys.Stdio.eprintln("$what: median ${ms(took[n / 2])}, least ${ms(took[0])}, p99 ${ms(took[n * 99 / 100])}, worst ${ms(took[n - 1])}")
+}
+
+/// Times the graph of the whole vault: making it, then each turn while it settles, while it is panned at rest, with a
+/// note lit and close up, and turns in which nothing happens.
+priv fn bench_graph(root: str) -> u8 needs { std.sys.Process, ui.desktop.Host, ui.WindowHost, MacWindow, std.sys.Fs, std.sys.Stdio } {
+    MacWindow.warm_symbols()
+    let Ok(vault) = try core.vault.Vault.open(root) else { return 1 }
+    let s = State.new(move vault)
+    let sh = ui.Window.open(1180.0, 780.0, "bench", .Dark, .Headless { scale: .Retina2x })
+    defer sh.close()
+    let _ = add_fonts(mut sh)
+    s.use_host(sh.host_handle())
+    let w = ui.Scene.open<Msg>(4096, 1180.0, 780.0)
+    s.graph_depth = 0
+    s.settle()
+    let t0 = std.perf.now_ns()
+    s.toggle_graph()
+    let t1 = std.perf.now_ns()
+    let .Some(first) = s.graph else { return 1 }
+    std.sys.Stdio.eprintln("graph of ${count(first.graph.nodes.len(), "note")}, ${count(first.graph.edges.len(), "link")}: ${ms(t1 - t0)}")
+    // The steps alone, on a graph of its own.
+    let g = core.graph.of_vault(s.vault, .None, 0, 1)
+    let steps: Vec<u64> = []
+    loop {
+        let t = std.perf.now_ns()
+        let more = g.step()
+        steps.push(std.perf.now_ns() - t)
+        if !more { break }
+    }
+    std.sys.Stdio.eprintln("steps until it rests: ${steps.len()}")
+    report("step", move steps)
+    let cmds = ui.Cmds.new<Msg>()
+    for what in ["settling", "panning", "lit and panning", "close up and panning", "at rest"] {
+        if what == "lit and panning" { s.graph_msg(.Go(.First)) }
+        if what == "close up and panning" { for _ in 0..8 { s.graph_msg(.Closer(true)) } }
+        let turns: Vec<u64> = []
+        let builds: Vec<u64> = []
+        let renders: Vec<u64> = []
+        let frames: Vec<u64> = []
+        for n in 0..400u64 {
+            if what == "settling" && !s.graph_moves() { break }
+            s.now_ns += 16_666_667
+            let a = std.perf.now_ns()
+            if what.ends_with("panning") { let by: f32 = if n % 40 < 20 { 9.0 } else { -9.0 }; s.update(.Graph(.Pan { dx: by, dy: by }), mut cmds) }
+            s.settle()
+            let b = std.perf.now_ns()
+            w.invalidate()
+            let kind = w.step_host_with(s, mut sh, draw)
+            let c = std.perf.now_ns()
+            let _ = sh.present_offscreen(mut w, kind, false)
+            let d = std.perf.now_ns()
+            turns.push(b - a)
+            builds.push(c - b)
+            renders.push(d - c)
+            frames.push(d - a)
+        }
+        report("$what, move", move turns)
+        report("$what, paint", move builds)
+        report("$what, render", move renders)
+        report("$what, frame", move frames)
+    }
+    0
+}
+
+/// Starts what the first frame needs of macOS on other threads. Returns at once.
+priv fn warm_up() needs { MacWindow } {
+    MacWindow.warm_symbols()
+    MacWindow.warm_gpu()
+}
+
+/// Times what a person waits for, on the longest note of a vault, with the table of contents open if `contents`. Edits stay in memory.
+priv fn bench(root: str, contents: bool) -> u8 needs { std.sys.Process, ui.desktop.Host, ui.WindowHost, MacWindow, std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    warm_up()
+    let opened = (try core.vault.Vault.open(root)).ok()
+    let .Some(vault) = move opened else { return 1 }
+    let s = State.new(move vault)
+    std.sys.Stdio.eprintln("open vault (${s.vault.notes.len()} notes): ${ms(std.perf.now_ns() - t0)}")
+    if s.vault.notes.len() == 0 { return 0 }
+    if contents { s.toggle_aside(.Contents) }
+    let sh = ui.Window.open(1180.0, 780.0, "bench", .Dark, .Headless { scale: .Retina2x })
+    defer sh.close()
+    let _ = add_fonts(mut sh)
+    s.use_host(sh.host_handle())
+    let w = ui.Scene.open<Msg>(4096, 1180.0, 780.0)
+    let big: u64 = 0
+    for i in 0..s.vault.notes.len() { if s.vault.notes[i].size > s.vault.notes[big].size { big = i } }
+    let path = s.vault.notes[big].path.clone()
+    let t1 = std.perf.now_ns()
+    s.open_note(path, .None)
+    s.settle()
+    let t2 = std.perf.now_ns()
+    let first = w.step_host_with(s, mut sh, draw)
+    let t3 = std.perf.now_ns()
+    let _ = sh.present_offscreen(mut w, first, false)
+    let t4 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("open longest note (${s.docs[0].buf.line_count()} lines): ${ms(t3 - t1)}")
+    // Fonts, symbols and shaders load here if nothing has loaded them before.
+    std.sys.Stdio.eprintln("first frame: ${ms(t4 - t1)} (open and lay out ${ms(t2 - t1)}, build ${ms(t3 - t2)}, render ${ms(t4 - t3)})")
+    s.docs[0].buf.set_caret(core.buffer.Pos { line: s.docs[0].buf.line_count() / 2, col: 0 }, false)
+    s.reveal(true)
+    let keys: Vec<u64> = []
+    let cmds = ui.Cmds.new<Msg>()
+    for i in 0..600u64 {
+        // Never idle, so autosave does not run and nothing is written.
+        s.now_ns = 1
+        let t = std.perf.now_ns()
+        s.update(.Insert(if i % 6 == 5 { " " } else { "a" }), mut cmds)
+        s.settle()
+        w.invalidate()
+        let kind = w.step_host_with(s, mut sh, draw)
+        let _ = sh.present_offscreen(mut w, kind, false)
+        keys.push(std.perf.now_ns() - t)
+    }
+    report("key press to finished frame", move keys)
+    // The clock moves from here on, and what was typed must not be saved.
+    s.docs[0].saved_rev = s.docs[0].buf.rev
+    let moves: Vec<u64> = []
+    for _ in 0..600u64 {
+        let t = std.perf.now_ns()
+        s.docs[0].scroll = s.docs[0].scroll + 37.0
+        s.clamp_scroll(0)
+        s.settle()
+        w.invalidate()
+        let kind = w.step_host_with(s, mut sh, draw)
+        let _ = sh.present_offscreen(mut w, kind, false)
+        moves.push(std.perf.now_ns() - t)
+    }
+    report("scroll frame", move moves)
+    // The frames that a person sees move, on the whole note at once.
+    let folds: Vec<u64> = []
+    for k in 0..40u64 {
+        for step in 0..8u64 {
+            let t = std.perf.now_ns()
+            s.now_ns += 16_666_667
+            if step == 0 { s.fold_all(k % 2 == 0) }
+            s.settle()
+            w.invalidate()
+            let kind = w.step_host_with(s, mut sh, draw)
+            let _ = sh.present_offscreen(mut w, kind, false)
+            folds.push(std.perf.now_ns() - t)
+        }
+    }
+    report("fold all frame", move folds)
+    // A block dragged by its handle down the page, which scrolls near the end.
+    s.fold_all(false)
+    s.docs[0].scroll = 0.0
+    s.now_ns += 1_000_000_000
+    s.settle()
+    let drags: Vec<u64> = []
+    let o = s.blocks_of(0)
+    if !o.all.is_empty() {
+        let (pane, line) = (s.docs[0].pane, o.all[0].first)
+        s.grab_msg(.Down { pane, line, x: 300.0, y: 100.0, extend: false }, mut cmds)
+        for k in 0..600u64 {
+            let t = std.perf.now_ns()
+            s.now_ns += 16_666_667
+            s.grab_msg(.Move { pane, line, x: 300.0 + (k % 60).to_f32(), y: std.num.min(770.0, 100.0 + k.to_f32() * 3.0) }, mut cmds)
+            s.carry_tick()
+            s.settle()
+            w.invalidate()
+            let kind = w.step_host_with(s, mut sh, draw)
+            let _ = sh.present_offscreen(mut w, kind, false)
+            drags.push(std.perf.now_ns() - t)
+        }
+        report("drag block frame", move drags)
+        let t = std.perf.now_ns()
+        s.grab_msg(.Up, mut cmds)
+        s.settle()
+        std.sys.Stdio.eprintln("drop block: ${ms(std.perf.now_ns() - t)}")
+    }
+    let finds: Vec<u64> = []
+    let opens: Vec<u64> = []
+    for q in ["a", "no", "the", "nota", "ação", "zzzz", "plan b", "meeting"] {
+        let t = std.perf.now_ns()
+        let _ = s.vault.search(q, 200)
+        finds.push(std.perf.now_ns() - t)
+        s.panel = .Files
+        s.query = q.clone()
+        let u = std.perf.now_ns()
+        s.fill_items()
+        opens.push(std.perf.now_ns() - u)
+    }
+    report("search all notes", move finds)
+    report("quick open", move opens)
+    s.bench_tasks()
+    0
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, MacWindow, MacDrop, MacFolder, MacMove, ExclusiveOnMac, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let a: Vec<str> = []
+        let read_only = false
+        for x in std.os.args() { if x == "--read-only" { read_only = true } else { a.push(x.clone()) } }
+        if a.len() == 3 && a[0] == "--bench" && a[2] == "review" { return bench_review(a[1]) }
+        if a.len() == 3 && a[0] == "--bench" && a[2] == "graph" { return bench_graph(a[1]) }
+        if a.len() >= 2 && a[0] == "--bench" { return bench(a[1], a.len() > 2 && a[2] == "contents") }
+        let shooting = a.len() >= 3 && a[0] == "--shot"
+        if a.len() > 0 && (a[0].starts_with("-") && !shooting) {
+            std.sys.Stdio.eprintln(usage())
+            return 2
+        }
+        let layout_root = ""
+        let review_root = ""
+        // While the folder is read, so it is done by the first frame.
+        if !shooting {
+            let request = ""
+            if a.len() > 0 && a[0] == "layout" {
+                let .Some(packet) = layout_packet(a) else { std.sys.Stdio.eprintln(usage()); return 2 }
+                if read_only { std.sys.Stdio.eprintln(usage()); return 2 }
+                let .Some(.Layout(layout)) = decode_handoff(packet) else { return 2 }
+                if !layout.available() {
+                    std.sys.Stdio.eprintln("noltz: expected distinct, existing Markdown files inside the layout folder")
+                    return 1
+                }
+                layout_root = layout.root.clone()
+                request = move packet
+                a.clear()
+            } else if a.len() > 0 && (a[0] == "diff" || a[0] == "review") {
+                let .Some(packet) = review_packet(a, std.sys.Fs.resolve(".") ?? "") else {
+                    std.sys.Stdio.eprintln(usage())
+                    return 2
+                }
+                if read_only { std.sys.Stdio.eprintln("noltz: review already runs read-only. Omit --read-only."); return 2 }
+                if decode_handoff(packet) is .Some(.Review(q)) { review_root = q.root.clone() }
+                request = move packet
+                a.clear()
+            } else if a.len() > 0 && a[0] == "open" {
+                if read_only || !(a.len() == 2 || a.len() == 4 && a[2] == "--heading") || !a[1].starts_with("/") {
+                    std.sys.Stdio.eprintln(usage())
+                    return 2
+                }
+                if exact_ref("", a[1], "") is .None || !core.vault.bare(a[1]).ends_with(".md") {
+                    std.sys.Stdio.eprintln("noltz: expected an existing absolute Markdown file")
+                    return 1
+                }
+                let heading = if a.len() == 4 { a[3].clone() } else { "" }
+                request = "${a[1]}\0$heading"
+                a.clear()
+            }
+            let store = spaces_dir() ?? ""
+            let result = MacWindow.prepare_open(store, request, if a.is_empty() && !read_only { 0 } else { 1 })
+            if result == 1 { return 0 }
+            if result != 0 {
+                std.sys.Stdio.eprintln("noltz: another window may own this workspace. Open folders there with ⇧⌘O.")
+                return 1
+            }
+            warm_up()
+        }
+        if !shooting {
+            let spaces = Spaces.load()
+            if !layout_root.is_empty() { a.push(move layout_root) }
+            let opened = if a.len() > 0 { spaces.open_at(a[0]) } else { spaces.open_first() }
+            if opened is .None && a.len() > 0 {
+                std.sys.Stdio.eprintln("noltz: cannot open folder ${a[0]}")
+                return 1
+            }
+            if opened.is_none() && !review_root.is_empty() {
+                // A first-ever review needs no folder dialog. Never reassign a missing workspace.
+                let folder = review_canonical(review_root)
+                if (std.sys.Fs.resolve(folder) ?? "") == folder && core.git.around(folder).is_some() {
+                    opened = spaces.open_at(folder)
+                }
+                if opened.is_none() { std.sys.Stdio.eprintln("noltz: cannot open the requested checkout"); return 1 }
+                read_only = true
+            }
+            if opened is .None {
+                // There is no window yet to say it in.
+                let title = if spaces.list.is_empty() { "Choose a folder of notes" } else { "The folder of “${spaces.list[0].name}” is missing. Where is it now?" }
+                let .Some(root) = ask_folder(title) else { return 0 }
+                opened = spaces.open_found(root)
+                if opened is .None {
+                    std.sys.Stdio.eprintln("noltz: cannot open folder $root")
+                    return 1
+                }
+            }
+            let .Some(vault) = move opened else { return 1 }
+            let s = State.start(move vault, move spaces, read_only)
+            if s.docs.is_empty() && std.sys.Env.var("NOLTZ_PREVIEW") == .Some("1") { s.show_home(true) }
+            return run_window(move s)
+        }
+        let opened = (try core.vault.Vault.open(a[2])).ok()
+        let .Some(vault) = move opened else {
+            std.sys.Stdio.eprintln("noltz: cannot open folder ${a[2]}")
+            return 1
+        }
+        vault.read_only = read_only
+        let s = State.new(move vault)
+        s.clock = local_now()
+        if a.len() > 3 { s.open_note(a[3], .None) }
+        for k in 4..std.num.max(a.len(), 4) {
+            match a[k] {
+                "light" => s.look = .Light
+                "reading" => if s.has_doc() { s.run(.ReadMode); s.toast = "" }
+                "small" => s.zoom = 12.0
+                "large" => s.zoom = 24.0
+                "wide" => s.page_width = .Some(100)
+                "narrow" => s.page_width = .Some(50)
+                "serif" => s.font = .Serif
+                "mono" => s.font = .Mono
+                // A page of many blocks in one picture.
+                "tall" => s.win_h = 1900.0
+                "files" => s.show_panel(.Files)
+                "commands" => s.show_panel(.Commands)
+                "search" => { s.show_panel(.Search); s.query = "vault"; s.fill_items() }
+                "keys" => s.show_panel(.Shortcuts)
+                "move" => s.run(.MoveNote)
+                "unseen" => s.show_panel(.Unseen)
+                "trash" => s.run(.TrashNote)
+                "templates" => s.run(.InsertTemplate)
+                "settings" => s.run(.Settings)
+                "props" => s.run(.EditProps)
+                "outline" => s.run(.Outline)
+                "addprop" => { s.show_panel(.AddProp); s.query = "due: 2026-12-30"; s.fill_items() }
+                // At the end of the note, where nothing is saved.
+                "slash" => if s.has_doc() {
+                    s.docs[s.cur].buf.move_to(.DocEnd, false)
+                    s.edited(s.docs[s.cur].buf.insert("/"))
+                    s.suggest("/")
+                }
+                "toolbar" => if s.has_doc() {
+                    s.docs[s.cur].buf.select_word(s.docs[s.cur].buf.sel.head)
+                }
+                // The caret at the end of the third line, with its Markdown; the languages of the first code.
+                "markdown" => if s.has_doc() { s.markdown = true; s.docs[s.cur].buf.set_caret(core.buffer.Pos { line: 2, col: std.u64.MAX }, false) }
+                "languages" => if s.has_doc() {
+                    for n in 0..s.docs[s.cur].layout.lines.len() { if s.docs[s.cur].layout.lines[n].kind.starts { s.docs[s.cur].buf.set_caret(core.buffer.Pos { line: n, col: 0 }, false); break } }
+                    s.run(.CodeLanguage)
+                }
+                "link" => if s.has_doc() { s.run(.InsertLink) }
+                "tabmenu" => if s.has_doc() { s.open_context(.Tab(s.docs[s.cur].id), s.side_w() + 60.0, 30.0) }
+                "filemenu" => { let path = s.vault.notes[s.vault.notes.len() - 1].path.clone(); s.reveal_note(path); s.open_context(.Note(path), 90.0, 200.0) }
+                // The list with one folder only: the one of the note, else the first.
+                "only" => { if s.has_doc() && s.docs[s.cur].path.contains("/") { s.run(.OnlyFolder) } else { let path = s.tree[0].path.clone(); if path.ends_with("/") { s.show_only(path) } } }
+                "foldermenu" => { let path = s.tree[0].path.clone(); s.open_context(.Folder(path), 90.0, 58.0) }
+                // On the selection, or on the first link after the caret.
+                "propsmenu" => if s.has_doc() {
+                    s.settle()
+                    let (x, y) = (s.text_x(s.focus) + 60.0, PAGE_TOP + s.docs[s.cur].layout.tops[0] + 8.0)
+                    s.open_context(.Page { pane: s.focus, x, y }, s.side_w() + x, TOPBAR_H + y)
+                }
+                "pagemenu" | "linkmenu" => if s.has_doc() { shoot_page_menu(mut s, a[k] == "linkmenu") }
+                // In a cell of the first table, over several, or the menu of a handle.
+                "table" | "cells" | "rowmenu" | "columnmenu" => if s.has_doc() { shoot_table(mut s, a[k]) }
+                "contents" => s.run(.ToggleContents)
+                "backlinks" => s.run(.ToggleLinks)
+                // The keyboard in the file list, or in the panel beside the page.
+                "tree" => s.run_at(.GoFiles, .None)
+                "aside" => s.run_at(.GoAside, .None)
+                "about" => { let at = s.chosen(); s.run_at(.Palette, at) }
+                "tip" => s.tip = .Some(Tip { name: "Close tab", keys: "⌘W", at: ui.Rect { x: s.side_w() + 90.0, y: 14.0, w: 16.0, h: 16.0 }, shown: true })
+                // Made up, as no session is read here.
+                "spaces" | "spacename" | "spacedrop" | "spacefind" => {
+                    for name in ["Personal", "Reading"] { s.spaces.list.push(Workspace { name: name.clone(), was: Session { root: "/Users/me/Notes/${name.clone()}" } }) }
+                    s.spaces.list[0].name = "Work"
+                    match a[k] {
+                        "spacename" => { s.show_panel(.NameSpace); s.query = "Garden"; s.fill_items() }
+                        "spacedrop" | "spacefind" => { s.subject = "Personal"; s.show_panel(if a[k] == "spacedrop" { .DropSpace } else { .FindSpace }) }
+                        _ => s.show_panel(.Spaces)
+                    }
+                }
+                "undo" => { s.say("Now at Projects/Garden plan.md", false); s.toast_undo = true }
+                // That window, alone in the picture.
+                "capture" => { s.capture_msg(.Open); s.capture_msg(.Text("Ring Ana about the seeds")); s.win_w = CAPTURE_W; s.win_h = CAPTURE_H }
+                "low" => s.win_h = 420.0
+                "home" => s.show_home(true)
+                "drawer" => s.drawer = true
+                "pins" => { for i in 0..std.num.min(2, s.tree.len()) { let path = s.tree[i].path.clone(); s.toggle_pin(path) } }
+                "slim" => s.win_w = 520.0
+                "headingmenu" => { if !s.aside { s.run(.ToggleContents) }; s.settle(); s.open_context(.Heading(1), s.win_w - 270.0, 100.0) }
+                // The first drawing of the note, larger, or with its source.
+                "diagram" | "diagrammenu" | "source" => if s.has_doc() {
+                    s.settle()
+                    if !s.docs[s.cur].layout.framed.is_empty() {
+                        let line = s.docs[s.cur].layout.framed[0].from
+                        if a[k] == "source" { s.edit_drawing(line) } else if a[k] == "diagram" { let _ = s.enlarge(line) } else {
+                            let pane = s.docs[s.cur].pane
+                            let x = s.text_x(pane) + s.text_w(pane) / 2.0
+                            let y = PAGE_TOP + s.docs[s.cur].layout.tops[line] - s.docs[s.cur].scroll + s.docs[s.cur].layout.lines[line].h / 2.0
+                            s.open_context(.Page { pane, x, y }, s.side_w() + x, TOPBAR_H + y)
+                        }
+                    }
+                }
+                // The panel of the first map, or what a card in its middle is linked to.
+                "map" | "maplinks" => if s.has_doc() {
+                    s.settle()
+                    if !s.maps.is_empty() {
+                        s.settle()
+                        s.maps[0].show_off(a[k] == "map")
+                    }
+                }
+                // The first map in the whole window, with a mark on a card, in the panel or in the links.
+                "mapkeys" | "mappanel" | "maplist" => if s.has_doc() {
+                    s.settle()
+                    if !s.maps.is_empty() {
+                        s.settle()
+                        s.map_msg(s.maps[0].id, 0, .Enlarge)
+                        s.settle()
+                        s.maps[0].show_mark(a[k])
+                    }
+                }
+                // The larger view of the first drawing, with a mark on a button.
+                "diagramkeys" => if s.has_doc() && !s.docs[s.cur].layout.framed.is_empty() { s.settle(); if s.enlarge(s.docs[s.cur].layout.framed[0].from) { s.viewer_msg(.Step(true)); s.viewer_msg(.Step(true)) } }
+                // Of the first map, over its middle or its first card.
+                "mapmenu" | "cardmenu" => if s.has_doc() {
+                    s.settle()
+                    s.settle()
+                    if !s.maps.is_empty() && !s.maps[0].placed.shown.is_empty() {
+                        let c = s.maps[0].cams[0]
+                        let q = s.maps[0].placed.spots[s.maps[0].placed.shown[0]]
+                        let (x, y): (f32, f32) = if a[k] == "cardmenu" { (c.x + (q.x.to_f32() + 20.0) * c.k, c.y + (q.y.to_f32() + 20.0) * c.k) } else { (c.w / 2.0, 2.0) }
+                        s.open_context(.Map { id: s.maps[0].id, cam: 0, x, y }, s.side_w() + s.text_x(s.focus) + x, TOPBAR_H + 180.0 + y)
+                    }
+                }
+                // The first item of a list, or else the second block: selected, with its menu, or on its way down.
+                "blocks" | "blockmenu" | "drag" | "dragin" => if s.has_doc() { shoot_block(mut s, a[k]) }
+                // As it is once it rests; "graphmark" with a mark of the keyboard on a neighbour.
+                "graph" | "graph2" | "graph3" | "graphall" | "graphmark" => {
+                    s.graph_depth = match a[k] { "graph2" => 2, "graph3" => 3, "graphall" => 0, _ => 1 }
+                    s.show_graph()
+                    if a[k] == "graphmark" { s.graph_msg(.Go(.First)); s.graph_msg(.Go(.Right)) }
+                }
+                "changes" | "splitdiff" | "splitsource" | "splitnote" | "timeline" | "tracked" | "afterdiff" | "agents" | "branches" | "scope" | "options" | "folders" => {
+                    let scope = match a[k] { "timeline" => "history", "agents" => "worktrees", _ => "working" }
+                    let file = if a[k] == "splitnote" || a[k] == "timeline" || a[k] == "tracked" || a[k] == "afterdiff" { s.vault.disk_path(a[3]) } else { "" }
+                    s.start_review(ReviewQuery { root: s.vault.folder(), scope, path: file }, false)
+                    if a[k] == "folders" { s.review.group = 2 }
+                    s.review.options.mode = match a[k] { "splitdiff" | "splitnote" => 2, "splitsource" => 5, "afterdiff" => 4, _ => 0 }
+                    let book = ReviewBook {}
+                    while std.mem.replace(mut s.review.pending, .None) is .Some(job) {
+                        let reply = review_work(find_git(), move job, mut book)
+                        s.receive_review(move reply.result)
+                    }
+                    if a[k] == "scope" { s.review.menu = "scope" }
+                    if a[k] == "options" { s.review.menu = "actions" }
+                    if a[k] == "branches" {
+                        s.review.menu = "branches"
+                        s.review.choices = review_choices(find_git(), s.vault.folder())
+                        s.review.match_choices()
+                    }
+                }
+                "worktrees" | "draft" | "compare" => {
+                    s.show_worktrees()
+                    if std.mem.replace(mut s.drafts.query, .None) is .Some(job) {
+                        let found = ask(find_git(), job)
+                        if found.listing is .Some(list) { s.listed(job.dir, list.clone()) }
+                    }
+                    if a[k] != "worktrees" {
+                        let task: Option<DraftRef> = .None
+                        for change in s.drafts.list.rows {
+                            if !change.readable() || change.file.root == change.file.home { continue }
+                            if task.is_none() || change.file.path == a[3] { task = .Some(change.file.clone()) }
+                        }
+                        if task is .Some(file) { s.read_draft(file, a[k] == "compare") }
+                    }
+                }
+                "folded" => s.show_props = false
+                "foldall" => s.run(.FoldAll)
+                // The first notes of the vault around the one asked for.
+                "panes" => {
+                    for down in [false, true] {
+                        let _ = s.split(down)
+                        for i in 0..s.vault.notes.len() {
+                            let path = s.vault.notes[i].path.clone()
+                            if s.has_doc() { break }
+                            let taken = false
+                            for d in s.docs { if d.path == path { taken = true } }
+                            if !taken { s.open_note(path, .None) }
+                        }
+                    }
+                }
+                // "keys=cmd k": the ⌘/ sheet with that typed in it.
+                x => if x.starts_with("keys=") { s.show_panel(.Shortcuts); s.query = x[5..].clone(); s.fill_items() }
+            }
+        }
+        if shot(a[1], move s) { 0 } else { 3 }
+    }
+}

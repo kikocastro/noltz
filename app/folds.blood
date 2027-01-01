@@ -1,0 +1,476 @@
+/// Folding a heading's section or what is nested in a list item. Only the layout knows about folds:
+/// the note never changes, and lines keep their numbers.
+///
+/// A folded line has `fold_to`, one past the last line it hides; hidden lines are `away`. Both sit in
+/// the lines' boxes, so they move along when an edit adds or removes lines above them. Three rules
+/// keep hidden lines safe:
+/// - The caret never stays on a hidden line. Moves skip them; whatever else leads to one opens its
+///   fold (`State.show_caret`, called by `reveal` and `settle`).
+/// - An edit that would change hidden lines, or move a folded one, opens the fold and does nothing
+///   more (`State.fold_stops`).
+/// - An edit never hides a line that was in sight, and one that did reach hidden lines, as undo can,
+///   opens their fold (`Layout.open_over` and `Layout.refold`).
+namespace app
+
+/// A folded line as it is remembered: which one, and a hash of its text, so that no part of a note
+/// ends up in the session file.
+@derive(Copy, Eq, Show)
+pub struct Fold { pub line: u64, pub mark: u64 }
+
+/// What a note keeps while it is closed. `props`: whether its properties are open, if someone chose that for it.
+pub struct NoteFolds { pub path: str, pub folds: Vec<Fold> = [], pub props: Option<bool> = .None, pub tables: Vec<TableWidths> = [] }
+
+pub fn NoteFolds.is_empty(n: NoteFolds) -> bool { n.folds.is_empty() && n.props is .None && n.tables.is_empty() }
+
+/// How many notes keep their folds while they are closed.
+priv const MOST_NOTES: u64 = 300
+
+fn mark_of(line: str) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    let b: [u8] = line
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(0x100000001B3) }
+    h
+}
+
+// ---- What belongs to a line
+
+priv fn is_item(k: core.md.Line) -> bool { k.block is .Bullet | .Ordered | .Task(_) }
+
+/// Whether `next`, which is not blank, is outside the section or item that `own` starts.
+priv fn ends(own: core.md.Line, next: core.md.Line) -> bool {
+    if own.block is .Heading(a) { return next.block is .Heading(b) && b <= a }
+    next.block is .Heading(_) || next.indent <= own.indent
+}
+
+/// Whether anything but blank lines belongs to line `i`.
+pub fn Layout.can_fold(l: Layout, i: u64) -> bool {
+    let own = l.lines[i].kind
+    if !(own.block is .Heading(_)) && !is_item(own) { return false }
+    let k = i + 1
+    while k < l.lines.len() && l.lines[k].kind.block is .Blank { k += 1 }
+    k < l.lines.len() && !ends(own, l.lines[k].kind)
+}
+
+/// One past the last line that belongs to line `i`; `i + 1` if none does. A section takes the blank
+/// lines before the next heading along. Those at the end of an item or of the note stay in sight.
+pub fn Layout.section_end(l: Layout, i: u64) -> u64 {
+    if !l.can_fold(i) { return i + 1 }
+    let own = l.lines[i].kind
+    let end = i + 1
+    // Code in an item belongs to it, however little it is indented.
+    let fenced = false
+    for k in i + 1..l.lines.len() {
+        let kind = l.lines[k].kind
+        if kind.block is .Blank { continue }
+        if !fenced && ends(own, kind) { return if own.block is .Heading(_) { k } else { end } }
+        if kind.block is .Fence { fenced = !fenced }
+        end = k + 1
+    }
+    end
+}
+
+/// What to fold for line `i`: itself, or else the nearest line above that it belongs to.
+priv fn Layout.fold_around(l: Layout, i: u64) -> Option<u64> {
+    if l.lines[i].fold_to == 0 && l.can_fold(i) { return .Some(i) }
+    let k = i
+    while k > l.front_end {
+        k -= 1
+        if !l.lines[k].away && l.section_end(k) > i { return .Some(k) }
+    }
+    .None
+}
+
+// ---- Folding and unfolding
+
+priv fn Layout.hide_line(mut l: Layout, i: u64) {
+    if l.lines[i].away { return }
+    l.lines[i].away = true
+    l.lines[i].ready = false
+    l.lines[i].tinted = false
+    l.lines[i].h = 0.0
+    l.lines[i].rows.clear()
+    l.lines[i].segs.clear()
+    l.lines[i].tints.clear()
+    l.lines[i].pics.clear()
+    l.lines[i].embeds.clear()
+}
+
+/// Folds each of the lines `at` that has something to hide.
+pub fn Layout.fold_lines(mut l: Layout, b: core.buffer.Buffer, at: Vec<u64>) {
+    for i in at {
+        let end = l.section_end(i)
+        if end == i + 1 { continue }
+        l.lines[i].fold_to = end
+        l.any_fold = true
+        for k in i + 1..end { l.hide_line(k) }
+    }
+    l.refold(b)
+    l.restack()
+}
+
+pub fn Layout.unfold_line(mut l: Layout, b: core.buffer.Buffer, i: u64) {
+    l.lines[i].fold_to = 0
+    l.refold(b)
+    l.restack()
+}
+
+/// Opens every fold that hides one of lines `from..to`. `refold` must follow.
+pub fn Layout.open_over(mut l: Layout, from: u64, to: u64) {
+    let any = for i in from..std.num.min(to, l.lines.len()) { if l.lines[i].away { break true } } else { false }
+    if !any { return }
+    for i in 0..std.num.min(to, l.lines.len()) {
+        if l.lines[i].fold_to > from && i + 1 < to { l.lines[i].fold_to = 0 }
+    }
+}
+
+/// Puts folds right after lines or their kinds changed. One that would now hide a line in sight
+/// opens. Costs nothing in a note without folds.
+pub fn Layout.refold(mut l: Layout, b: core.buffer.Buffer) {
+    if !l.any_fold { return }
+    let n = l.lines.len()
+    for i in 0..n {
+        if l.lines[i].fold_to == 0 { continue }
+        let end = l.section_end(i)
+        let fits = end > i + 1
+        for k in i + 1..end { if !l.lines[k].away { fits = false; break } }
+        l.lines[i].fold_to = if fits { end } else { 0 }
+    }
+    let until: u64 = 0
+    l.any_fold = false
+    for i in 0..n {
+        let away = i < until
+        if l.lines[i].fold_to > 0 {
+            l.any_fold = true
+            until = std.num.max(until, l.lines[i].fold_to)
+        }
+        if away { l.lines[i].h = 0.0 } else if l.lines[i].away {
+            l.lines[i].away = false
+            l.lines[i].ready = false
+            l.lines[i].h = if l.lines[i].role is .Hidden { 0.0 } else { guess_height(b.line(i).len(), l.lines[i].kind, l.width, l.size) }
+        }
+    }
+}
+
+/// Line `i`, or the folded line that hides it.
+pub fn Layout.in_sight(l: Layout, i: u64) -> u64 {
+    let k = i
+    while k > 0 && l.lines[k].away { k -= 1 }
+    k
+}
+
+// The same on a tab: its text and its layout together.
+priv fn Doc.fold_lines(mut d: Doc, at: Vec<u64>) { d.layout.fold_lines(d.buf, at) }
+priv fn Doc.unfold_line(mut d: Doc, i: u64) { d.layout.unfold_line(d.buf, i) }
+priv fn Doc.refold(mut d: Doc) { d.layout.refold(d.buf); d.layout.restack() }
+
+// ---- Remembering folds
+
+pub fn Layout.folds(l: Layout, b: core.buffer.Buffer) -> Vec<Fold> {
+    if !l.any_fold { return [] }
+    [Fold { line: i, mark: mark_of(b.line(i)) } for i in 0..l.lines.len() if l.lines[i].fold_to > 0]
+}
+
+/// Folds what was folded before, in text that may have changed since. A fold needs a line that reads
+/// the same: at the same place, or else the only one in the note. Otherwise it stays open.
+pub fn Layout.restore_folds(mut l: Layout, b: core.buffer.Buffer, folds: Vec<Fold>) {
+    if folds.is_empty() { return }
+    let marks = [mark_of(b.line(i)) for i in 0..l.lines.len()]
+    let at: Vec<u64> = []
+    for f in folds {
+        if f.line < marks.len() && marks[f.line] == f.mark { at.push(f.line); continue }
+        let twins: u64 = 0
+        for g in folds { if g.mark == f.mark { twins += 1 } }
+        let found: Vec<u64> = [i for i in 0..marks.len() if marks[i] == f.mark]
+        if twins == 1 && found.len() == 1 { at.push(found[0]) }
+    }
+    l.fold_lines(b, at)
+}
+
+/// What tab `i` has to keep.
+priv fn State.folds_of(s: State, i: u64) -> NoteFolds {
+    NoteFolds { path: s.docs[i].path.clone(), folds: s.docs[i].layout.folds(s.docs[i].buf), props: s.docs[i].props, tables: s.docs[i].layout.chosen.clone() }
+}
+
+/// The folds kept for a closed note, which is about to open.
+pub fn State.take_folds(mut s: State, path: str) -> NoteFolds {
+    let out = NoteFolds { path: path.clone() }
+    for n in s.folds { if n.path == path { out = n.clone() } }
+    s.folds.retain { n => n.path != path }
+    out
+}
+
+/// Keeps the folds of tab `i`, which is about to close.
+pub fn State.keep_folds(mut s: State, i: u64) {
+    let now = s.folds_of(i)
+    let _ = s.take_folds(now.path)
+    if !now.is_empty() { s.folds.push(move now) }
+    if s.folds.len() > MOST_NOTES { s.folds.drop_front(s.folds.len() - MOST_NOTES) }
+}
+
+/// The folds of every note, open or not.
+pub fn State.all_folds(s: State) -> Vec<NoteFolds> {
+    let out = s.folds.clone()
+    for i in 0..s.docs.len() {
+        let now = s.folds_of(i)
+        if !now.is_empty() { out.push(move now) }
+    }
+    out
+}
+
+// ---- Properties
+
+/// Whether tab `i` shows its properties: as was chosen for that note, else as notes start.
+pub fn State.props_open(s: State, i: u64) -> bool { s.docs[i].peek || (s.docs[i].props ?? s.show_props) }
+
+/// Folds or unfolds the properties of the note in use, which is remembered for that note.
+pub fn State.toggle_props(mut s: State) {
+    let i = s.cur
+    if s.docs[i].layout.front_end == 0 { return s.say("This note has no properties", false) }
+    s.docs[i].props = .Some(!s.props_open(i))
+    s.docs[i].peek = false
+}
+
+/// Changes how the properties start in every note that nobody folded or unfolded them in.
+pub fn State.start_props(mut s: State, open: bool) {
+    s.show_props = open
+    for i in 0..s.docs.len() { s.docs[i].peek = false }
+    let own = s.has_doc() && s.docs[s.cur].props is .Some(_)
+    s.say("Properties start ${if open { "open" } else { "folded" }}${if own { ". This note keeps its own choice." } else { "" }}", false)
+}
+
+// ---- Commands
+
+/// Moves the caret and selection off lines that were just hidden, to the line that hides them.
+priv fn State.leave_hidden(mut s: State) {
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    let line = s.docs[i].layout.in_sight(sel.head.line)
+    if line != sel.head.line {
+        s.docs[i].buf.set_caret(core.buffer.Pos { line, col: s.docs[i].buf.line(line).len() }, false)
+    } else if s.docs[i].layout.lines[sel.anchor.line].away {
+        s.docs[i].buf.set_caret(sel.head, false)
+    }
+    s.goal_x = .None
+    s.complete = .None
+}
+
+pub fn State.fold_here(mut s: State) needs { ui.WindowHost } {
+    let i = s.cur
+    let .Some(k) = s.docs[i].layout.fold_around(s.docs[i].buf.sel.head.line) else { return s.say("There is nothing to fold here", false) }
+    s.before_slide()
+    s.docs[i].fold_lines([k])
+    s.leave_hidden()
+    s.reveal(false)
+}
+
+pub fn State.unfold_here(mut s: State) needs { ui.WindowHost } {
+    let i = s.cur
+    let line = s.docs[i].buf.sel.head.line
+    if s.docs[i].layout.lines[line].fold_to == 0 { return s.say("Nothing is folded here", false) }
+    s.before_slide()
+    s.docs[i].unfold_line(line)
+    s.reveal(false)
+}
+
+pub fn State.fold_all(mut s: State, on: bool) needs { ui.WindowHost } {
+    let i = s.cur
+    let n = s.docs[i].layout.lines.len()
+    if on {
+        let at: Vec<u64> = [k for k in 0..n if s.docs[i].layout.can_fold(k)]
+        if at.is_empty() { return s.say("There is nothing to fold here", false) }
+        s.before_slide()
+        s.docs[i].fold_lines(at)
+        s.leave_hidden()
+    } else {
+        s.before_slide()
+        for k in 0..n { s.docs[i].layout.lines[k].fold_to = 0 }
+        s.docs[i].refold()
+    }
+    s.reveal(false)
+}
+
+/// A click on the arrow of line `line`, or on the mark after a folded one. The page stays where it is.
+pub fn State.toggle_fold(mut s: State, line: u64) {
+    let i = s.cur
+    s.before_slide()
+    if s.docs[i].layout.lines[line].fold_to > 0 {
+        s.docs[i].unfold_line(line)
+    } else {
+        s.docs[i].fold_lines([line])
+        s.leave_hidden()
+    }
+    s.clamp_scroll(i)
+}
+
+// ---- The caret
+
+/// Opens whatever hides either end of the selection in tab `i`. Every way of going to a line ends here.
+pub fn State.show_caret(mut s: State, i: u64) {
+    let sel = s.docs[i].buf.sel
+    for line in [sel.head.line, sel.anchor.line] {
+        if line >= s.docs[i].layout.lines.len() || !s.docs[i].layout.lines[line].away { continue }
+        s.docs[i].layout.open_over(line, line + 1)
+        s.docs[i].refold()
+    }
+}
+
+/// `Buffer.move_to`, stepping over hidden lines. `move_caret` also steps over marks.
+pub fn State.move_raw(mut s: State, m: core.buffer.Move, extend: bool) {
+    let i = s.cur
+    s.docs[i].buf.move_to(m, extend)
+    // Selecting to the end of the note must not leave out the end without a word: its fold opens.
+    if extend && m is .DocEnd { return }
+    let back = m is .Left | .WordLeft | .LineStart | .Up | .DocStart
+    loop {
+        let line = s.docs[i].buf.sel.head.line
+        if !s.docs[i].layout.lines[line].away { return }
+        // To the edge of the hidden lines, then the same move from there.
+        let edge = line
+        let n = s.docs[i].layout.lines.len()
+        if back {
+            while s.docs[i].layout.lines[edge - 1].away { edge -= 1 }
+            s.docs[i].buf.set_caret(core.buffer.Pos { line: edge, col: 0 }, extend)
+        } else {
+            while edge + 1 < n && s.docs[i].layout.lines[edge + 1].away { edge += 1 }
+            let last = edge + 1 == n
+            if last { edge = s.docs[i].layout.in_sight(edge) }
+            s.docs[i].buf.set_caret(core.buffer.Pos { line: edge, col: s.docs[i].buf.line(edge).len() }, extend)
+            if last { return }
+        }
+        s.docs[i].buf.move_to(m, extend)
+    }
+}
+
+/// Selects a line with its line break; only the text of a folded one, as what comes next is hidden.
+pub fn State.select_line(mut s: State, line: u64) {
+    let i = s.cur
+    if s.docs[i].layout.lines[line].fold_to == 0 { s.docs[i].buf.select_line(line); return }
+    s.docs[i].buf.set_caret(core.buffer.Pos { line, col: 0 }, false)
+    s.docs[i].buf.set_caret(core.buffer.Pos { line, col: s.docs[i].buf.line(line).len() }, true)
+}
+
+// ---- Edits
+
+/// Opens the folds that an edit of lines `from..=to` would reach into, or that start there if
+/// `whole` lines move or go. True if there were any: then the edit must not happen, because the
+/// person has not seen what it would do.
+pub fn State.fold_stops(mut s: State, from: u64, to: u64, whole: bool) -> bool {
+    let i = s.cur
+    if !s.docs[i].layout.any_fold || s.docs[i].buf.locked { return false }
+    let hit = false
+    for k in from..std.num.min(to + 1, s.docs[i].layout.lines.len()) {
+        if s.docs[i].layout.lines[k].away || (whole && s.docs[i].layout.lines[k].fold_to > 0) { hit = true }
+    }
+    if !hit { return false }
+    s.docs[i].layout.open_over(from, to + 1)
+    if whole { for k in from..std.num.min(to + 1, s.docs[i].layout.lines.len()) { s.docs[i].layout.lines[k].fold_to = 0 } }
+    s.docs[i].refold()
+    s.say("Unfolded first, to show what this would change. Do it again to go ahead.", true)
+    true
+}
+
+/// `fold_stops` for replacing the selection.
+pub fn State.fold_stops_selection(mut s: State) -> bool {
+    let sel = s.docs[s.cur].buf.sel
+    s.fold_stops(std.num.min(sel.anchor.line, sel.head.line), std.num.max(sel.anchor.line, sel.head.line), false)
+}
+
+/// The same for commands on whole lines, and `above` or `below` for the line they trade places with.
+priv fn State.fold_stops_lines(mut s: State, above: bool, below: bool) -> bool {
+    let sel = s.docs[s.cur].buf.sel
+    let (lo, hi) = if sel.anchor < sel.head { (sel.anchor, sel.head) } else { (sel.head, sel.anchor) }
+    // As in the buffer, a selection that ends at the start of a line leaves that line out.
+    let last = if hi.line > lo.line && hi.col == 0 { hi.line - 1 } else { hi.line }
+    s.fold_stops(if above && lo.line > 0 { lo.line - 1 } else { lo.line }, if below { last + 1 } else { last }, true)
+}
+
+pub fn State.fold_stops_cmd(mut s: State, c: Cmd) -> bool {
+    match c {
+        .Bold | .Italic | .Strike | .Highlight | .InlineCode | .InsertLink | .Heading(_) | .ToggleBullet | .ToggleOrdered | .ToggleQuote | .PastePlain => s.fold_stops_selection()
+        .Indent | .Outdent | .DuplicateLine | .DeleteLine | .CodeBlock => s.fold_stops_lines(false, false)
+        .LineUp => s.fold_stops_lines(true, false)
+        .LineDown => s.fold_stops_lines(false, true)
+        .Table(_) => if s.cell_spot() is .Some(q) { s.fold_stops(q.t.top, q.t.end - 1, false) } else { false }
+        _ => false
+    }
+}
+
+pub fn State.fold_stops_msg(mut s: State, m: Msg) -> bool {
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    let picking = s.complete is .Some(_)
+    if picking && (m is .Enter | .TabKey(_) | .Choose(_)) { return s.adds_lines(m) && s.fold_stops_lines(false, false) }
+    match m {
+        .Insert(_) | .Paste | .Cut => s.fold_stops_selection()
+        .Enter => s.fold_stops_selection()
+        .TabKey(_) => s.fold_stops_lines(false, false)
+        .Erase(to) => {
+            if sel.anchor != sel.head { return s.fold_stops_selection() }
+            // Takes the line break when it starts beside one.
+            let p = sel.head
+            if to is .Left | .WordLeft | .LineStart {
+                s.at_edge(p, true) && p.line > 0 && s.fold_stops(p.line - 1, p.line, false)
+            } else {
+                s.at_edge(p, false) && s.fold_stops(p.line, p.line + 1, false)
+            }
+        }
+        _ => false
+    }
+}
+
+// ---- On the page
+
+priv const ARROW_W: f32 = 14.0
+priv const MORE_W: f32 = 26.0
+
+/// Where the arrow of line `i` goes, from the text column and the line's top: left of its marker.
+/// `.None` if it has nothing to fold or `room`, the margin, is too narrow.
+pub fn Layout.arrow(l: Layout, i: u64, room: f32) -> Option<ui.Rect> {
+    if i < l.front_end || l.lines[i].away || l.lines[i].rows.is_empty() || !l.can_fold(i) { return .None }
+    let source = l.lines[i].source
+    let hang: f32 = match l.lines[i].kind.block {
+        .Bullet if !source => l.size * 0.95
+        .Task(_) if !source => l.size * 1.4
+        _ => if l.lines[i].segs.is_empty() { 0.0 } else { std.num.max(0.0, 0.0 - l.lines[i].segs[0].x) }
+    }
+    let x = l.lines[i].inset - hang - ARROW_W - 4.0
+    if x + room < 0.0 { return .None }
+    let row = l.lines[i].rows[0]
+    // Beside the top of an image or embed, not its middle.
+    .Some(ui.Rect { x, y: row.y, w: ARROW_W, h: if row.pic { std.num.min(row.h, l.size * LEADING) } else { row.h } })
+}
+
+/// Where a folded line shows that there is more: after its text.
+pub fn Layout.more(l: Layout, i: u64) -> Option<ui.Rect> {
+    if l.lines[i].fold_to == 0 || l.lines[i].away || l.lines[i].rows.is_empty() { return .None }
+    if l.embed_corner(i, MORE_W) is .Some(q) { return .Some(q) }
+    let row = l.lines[i].rows[l.lines[i].rows.len() - 1]
+    let x = l.lines[i].inset
+    if row.end > row.first { let g = l.lines[i].segs[row.end.to_u64() - 1]; x += g.x + g.w }
+    .Some(ui.Rect { x: x + 8.0, y: row.y, w: MORE_W, h: row.h })
+}
+
+/// Whether a click at a point of line `i` is for its fold.
+pub fn Layout.fold_at(l: Layout, i: u64, room: f32, x: f32, y: f32) -> bool {
+    for at in [l.arrow(i, room), l.more(i)] {
+        if at is .Some(q) && x >= q.x - 3.0 && x < q.x + q.w + 3.0 && y >= q.y && y < q.y + q.h { return true }
+    }
+    false
+}
+
+priv fn paint_fold(s: State, p: Palette, d: u64, n: u64, x0: f32, y0: f32, mut v: ui.View<Msg>) {
+    let y = y0 + s.docs[d].layout.tops[n]
+    let folded = s.docs[d].layout.lines[n].fold_to > 0
+    // Only where the person is, so that arrows don't line the margin.
+    let near = folded || s.pointed(d) == .Some(n) || (d == s.cur && !s.docs[d].reading && s.docs[d].buf.sel.head.line == n)
+    if near && s.docs[d].layout.arrow(n, x0) is .Some(q) {
+        let size = s.zoom * 1.05
+        words(mut v, if folded { "▸" } else { "▾" }, x0 + q.x + 1.0, y + q.y + (q.h - size * 1.2) / 2.0, q.w + 6.0, size * 1.3, size, ui.FACE_REGULAR, if folded { p.accent } else { p.faint })
+    }
+    if s.docs[d].layout.more(n) is .Some(q) {
+        let h = s.zoom
+        let top = y + q.y + (q.h - h) / 2.0
+        mark(mut v, x0 + q.x, top, q.w, h, p.active, 5.0)
+        for k in 0..3u64 { mark(mut v, x0 + q.x + 6.0 + k.to_f32() * 5.5, top + h / 2.0 - 1.5, 3.0, 3.0, p.muted, 1.5) }
+    }
+}

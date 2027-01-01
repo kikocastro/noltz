@@ -1,0 +1,472 @@
+/// What the window shows, and every message that can change it.
+namespace app
+
+pub enum Msg {
+    Run(Cmd), Places(PlaceMsg)
+    Insert(str), Compose(str), Enter, Erase(core.buffer.Move), TabKey(bool)
+    Go { to: core.buffer.Move, extend: bool }
+    Page { down: bool, extend: bool }
+    Press { pane: u64, x: f32, y: f32, clicks: u32, extend: bool, follow: bool }
+    /// Every move of the mouse over a page, with a button down or not.
+    Drag { pane: u64, x: f32, y: f32 }
+    Release
+    ResizeSidebar(bool, SidebarMsg), ResizePanes(PaneResizeMsg), ResizeColumns(ColumnResizeMsg)
+    Scroll { pane: u64, by: f32 }, ScrollTree(f32), ScrollPick(f32), ScrollLinks(f32)
+    Copy, Cut, Paste, SelectAll
+    /// `Dismiss` goes back one step; `ClosePanel` closes the panel, whatever led to it.
+    Query(str), PickBy(i64), PickRow(u64), Accept, Dismiss, ClosePanel
+    /// Keys in a list beside the page.
+    List(ListMsg)
+    Discover(DiscoveryMsg)
+    /// The mouse over a button.
+    Tip(TipMsg)
+    /// A click on a row of `complete`, and one beside its rows: both give the keyboard back to the page.
+    Choose(u64), KeepPage
+    /// A click on one of `TOOLS`.
+    Tool(u64)
+    /// In the link box: `LinkFocus(true)` goes to the address.
+    LinkText(str), LinkUrl(str), LinkFocus(bool), LinkDone
+    OpenNote(u32), OpenAt { note: u32, line: u64 }
+    /// The file list with only this folder, or with all if it is empty.
+    ShowOnly(str)
+    Folder(str), ShowTab(u64), CloseTab(u64), RevealTabs(u64)
+    FocusPane(u64), KeepBoth(u64), Compare(u64)
+    FieldText(str), FieldKey(FieldKey)
+    TitleBarDoubleClick
+    /// In the larger view of a drawing.
+    Viewer(ViewerMsg)
+    /// In the map `id`: `cam` is 0 on the page and 1 in the larger view.
+    Map { id: u64, cam: u64, act: MapMsg }
+    Draft(DraftMsg)
+    Changes(ReviewMsg)
+    Graph(GraphMsg)
+    Context(ContextMsg)
+    Contents(ContentsMsg)
+    Capture(CaptureMsg)
+    /// On the handle of a block.
+    Grab(GrabMsg)
+    Tick, Quit
+}
+
+pub struct Doc {
+    /// Never changes, unlike its place in `docs`.
+    pub id: u64
+    pub pane: u64
+    pub tucked: bool = false
+    pub path: str
+    pub title: str
+    pub buf: core.buffer.Buffer
+    pub layout: Layout = Layout {}
+    pub seen: Option<core.vault.Stamp> = .None
+    pub saved_rev: u64 = 0
+    pub edited_ns: u64 = 0
+    pub scroll: f32 = 0.0
+    /// Changed on disk while it had unsaved edits. Saving stops until the person picks a side.
+    pub conflict: bool = false
+    /// Drawn this frame, in page coordinates.
+    pub caret: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 2.0, h: 24.0 }
+    pub sel_rects: Vec<ui.Rect> = []
+    /// The cell of a table that the caret is in.
+    pub cell_rect: Option<ui.Rect> = .None
+    pub held: Option<Held> = .None
+    /// How to write what is typed next, if the caret's place does not say it; see `rich.blood`.
+    pub brush: Option<Brush> = .None
+    /// Set when the caret must be in view: lines around it may still change height this turn.
+    pub aim: Aim = .None
+    /// The line that must be this far below the top of the page again, when the page is next laid out.
+    pub back_at: Option<(u64, f32)> = .None
+    /// Open for reading and not for editing; see `reading.blood`.
+    pub reading: bool = false
+    /// Whether the properties are open, if someone folded or unfolded them in this note.
+    pub props: Option<bool> = .None
+    /// They are open for now, because something in them was asked for. Not remembered.
+    pub peek: bool = false
+}
+
+/// Where the caret should end up on the page: anywhere in view, or a third of the way down.
+@derive(Copy, Eq)
+pub enum Aim { None, Show, Center }
+
+pub fn Doc.dirty(d: Doc) -> bool { d.buf.rev != d.saved_rev }
+
+pub struct TreeRow { pub name: str, pub path: str, pub depth: u64, pub note: Option<u32>, pub open: bool = false }
+
+@derive(Copy, Eq)
+pub enum Panel { None, Files, Commands, Search, SearchFolders, Find, NewNote, Shortcuts, Rename, MoveTo, Review, Trash, Safety, Template, Settings, Unseen, AddProp, Outline, Links, Drawing, Spaces, WhichSpace, NameSpace, DropSpace, FindSpace, TaskList, Graph, Worktrees }
+
+/// Whether it covers the window and takes the keys itself, without a field to type in.
+pub fn Panel.is_whole(p: Panel) -> bool { p is .Drawing | .Graph | .Worktrees }
+
+@derive(Copy)
+pub enum Target {
+    Note(u32), Line { note: u32, line: u64 }, Cmd(Cmd), Create
+    /// This line of the note in use.
+    Heading(u64)
+    /// Rename to the query; move to the folder in the label, to the one typed, or to the top.
+    Rename, Into, IntoNew, IntoTop
+    /// Insert this note as a template.
+    Template(u32)
+    /// Add the property in the query.
+    AddProp
+    /// Go ahead with `plan`, with the Trash or with the settings file. `Info` rows only show what that will do.
+    Confirm, Info
+    /// What `vault.skipped` holds at this index.
+    Unseen(u64)
+    /// A row of `MENU`.
+    Block(u64)
+    Safety(SafetyChoice)
+    Space(SpaceRow)
+    /// One of `tasks.picks`.
+    Task(u64)
+    Saved(u64), SearchIn
+}
+
+/// `depth`: how many steps the label is indented.
+pub struct Item { pub label: str, pub detail: str, pub keys: str = "", pub path: str = "", pub excerpt: core.vault.Excerpt = core.vault.Excerpt {}, pub depth: u64 = 0, pub to: Target }
+
+/// The property value being edited. The note only changes when it is left, as one step to undo.
+pub struct Field {
+    /// Places in `Layout.props` and its items; one past the last item adds one.
+    pub prop: u64, pub item: u64
+    pub text: str
+    /// `text` when it was opened.
+    pub was: str
+    /// Not a date, where there has to be one.
+    pub bad: bool = false
+}
+
+/// `Next` goes to the next or previous value, `Line` to the next or previous property.
+@derive(Copy, Eq)
+pub enum FieldKey { Done, Next(bool), Line(bool), Day(bool), Drop, Toggle }
+
+/// The list beside the caret: notes after `[[`, images after `![[`, or the `/` menu if `menu`,
+/// or languages for code if `language`. `from`
+/// is where the text that filters it starts.
+pub struct Complete { pub from: u64, pub items: Vec<Item>, pub pick: u64 = 0, pub menu: bool = false, pub language: bool = false }
+
+@derive(Copy)
+pub struct Place { pub tab_path: u64, pub line: u64 }
+
+pub struct Visit { pub path: str, pub line: u64, pub research: Option<Research> = .None, pub section: str = "", pub anchor: Option<(u64, f32)> = .None }
+
+pub struct State {
+    pub vault: core.vault.Vault
+    /// The workspaces, the one in use first; see `workspaces.blood`.
+    pub spaces: Spaces = Spaces {}
+    pub ruler: Ruler = Ruler {}
+    pub pics: Gallery = Gallery {}
+    pub tasks: TaskShelf = TaskShelf {}
+    /// The repositories in the folder; see `git.blood`.
+    pub review: ReviewDesk = ReviewDesk {}
+    pub review_store: ReviewStore = ReviewStore {}
+    pub drafts: Drafts = Drafts {}
+    pub git: GitShelf = GitShelf {}
+    /// Every tab of every pane. `cur` is the one with the keyboard, past the end if there is none.
+    pub docs: Vec<Doc> = []
+    pub cur: u64 = 0
+    /// Never empty, and neither is any column.
+    pub cols: Vec<Column> = [Column { id: 1, panes: [Pane { id: 1 }] }]
+    /// The pane with the keyboard.
+    pub focus: u64 = 1
+    pub last_id: u64 = 1
+    pub places: Places = Places {}
+    pub home: bool = false
+    pub drawer: bool = false
+    pub restoring: bool = false
+    pub home_pick: u64 = 0
+    pub home_scroll: f32 = 0.0
+    pub closed: Vec<str> = []
+    pub back: Vec<Visit> = []
+    pub forward: Vec<Visit> = []
+    /// What is folded in notes that are not open, and whether their properties are.
+    pub folds: Vec<NoteFolds> = []
+
+    pub catalog: core.catalog.Catalog = core.catalog.Catalog {}
+    pub tree: Vec<TreeRow> = []
+    pub open_folders: Set<str>
+    /// The folder that the tree shows, with its `/`, or empty for all; see `subtree.blood`.
+    pub top: str = ""
+    pub tree_scroll: f32 = 0.0
+    /// Whether the tree goes to each note that comes to the front, and the last one it went to.
+    pub follow: bool = true
+    /// Whether the line with the caret shows its Markdown; see `rich.blood`.
+    pub markdown: bool = false
+    pub followed: str = ""
+    /// A note marked in the tree for a moment.
+    pub marked: str = ""
+    pub marked_until: u64 = 0
+    pub links: Vec<core.vault.Backlink> = []
+    /// Goes up when `links` changes. `link_rows` are those of `links_as`, for the panel.
+    pub links_no: u64 = 0
+    pub links_as: Option<(u64, u64, f32)> = .None
+    pub link_rows: Vec<AsideLink> = []
+    pub links_scroll: f32 = 0.0
+
+    /// The list beside the page that has the keyboard, instead of the page; see `lists.blood`.
+    pub beside: Option<Beside> = .None
+    /// The row picked in the file list, by path, and in the others, by its place.
+    pub tree_pick: str = ""
+    pub beside_row: u64 = 0
+
+    pub discovery: Discovery = Discovery {}
+    pub panel: Panel = .None
+    pub query: str = ""
+    /// The panels that led to this one, the last at the end.
+    pub steps: Vec<Earlier> = []
+    /// The note or folder that the palette is about, if it was picked in a list.
+    pub on_note: Option<str> = .None
+    /// Commands run from the palette, the last one first.
+    pub recent: Vec<Cmd> = []
+    /// Path of the note that Rename, Move and Trash act on, fixed when their panel opens.
+    pub subject: str = ""
+    /// The move that the Review panel shows.
+    pub move_ready: bool = false
+    pub plan: Option<core.vault.MovePlan> = .None
+    /// What the Template and Settings panels show, or why the settings can't be read.
+    pub daily: core.daily.Settings = core.daily.Settings {}
+    pub daily_bad: str = ""
+    pub items: Vec<Item> = []
+    pub pick: u64 = 0
+    pub pick_scroll: f32 = 0.0
+    pub find: str = ""
+    pub found: Vec<core.buffer.Sel> = []
+    pub complete: Option<Complete> = .None
+    /// The `/` that the menu goes with, until it is used, dismissed or left. It stays while nothing matches.
+    pub slash: Option<core.buffer.Pos> = .None
+    /// In the note in use. While it is there, the keyboard is in it and not in the page.
+    pub field: Option<Field> = .None
+    /// The next message moves the keyboard to `field`.
+    pub want_field: bool = false
+    /// The toolbar over the selection. `settle` keeps it current.
+    pub bar: Option<Bar> = .None
+    /// While it is there, the keyboard is in it and not in the page.
+    pub link: Option<LinkBox> = .None
+    /// The next message moves the keyboard to `link`.
+    pub want_link: bool = false
+    pub composing: str = ""
+    /// What the Drawing panel shows.
+    pub viewer: Option<Viewer> = .None
+    /// The graph, while its panel is open, and how many links away it went last.
+    pub graph: Option<GraphView> = .None
+    pub graph_depth: u32 = 1
+    /// What was done to each mind map on an open tab, and what the notes on them say.
+    pub maps: Vec<MapView> = []
+    pub last_map: u64 = 0
+    pub facts: Map<str, Fact> = Map.new<str, Fact>()
+    /// Goes up when one of `facts` changes. `facts_news`: `news` when they were read.
+    pub facts_no: u64 = 0
+    pub facts_news: u64 = 0
+    /// Puts the keyboard in the name of a view, of this map and camera, or in the larger view.
+    pub want_name: Option<(u64, u64)> = .None
+    pub want_viewer: bool = false
+    /// The menu of the right mouse button. While it is open, the keyboard is in it.
+    pub context: Option<Context> = .None
+
+    pub look: Look = .System
+    /// What macOS last said. The main loop keeps it current.
+    pub system_dark: bool = true
+    pub sidebar: bool = true
+    pub sticky_headings: bool = true
+    pub aside_width: f32 = LINKS_W
+    pub sidebar_width: f32 = SIDEBAR_W
+    pub sizing_files: Option<FileSizer> = .None
+    pub sizing_panes: Option<PaneSizer> = .None
+    pub sizing_cols: Option<ColumnSizer> = .None
+    /// The panel beside the page: whether it is wanted, and its tab. `links_w` says if there is room.
+    pub aside: bool = false
+    pub aside_tab: Aside = .Contents
+    pub contents: Contents = Contents {}
+    pub focus_mode: bool = false
+    /// Whether properties start open; see `State.props_open`.
+    pub show_props: bool = true
+    pub zoom: f32 = 16.0
+    /// Width of the text as a percentage of what a pane has between its margins. `.None` is a comfortable
+    /// line, however wide the pane.
+    pub page_width: Option<u64> = .None
+    /// Of the page only; see `fonts.blood`.
+    pub font: Font = .Sans
+    pub win_w: f32 = 1180.0
+    pub win_h: f32 = 780.0
+
+    /// Drawn this frame over the note in use, in page coordinates.
+    pub found_rects: Vec<ui.Rect> = []
+    /// The link that `context` is about.
+    pub context_rects: Vec<ui.Rect> = []
+    pub dragging: bool = false
+    /// The pane the mouse was last over, and how far down its page.
+    pub pointer: Option<(u64, f32)> = .None
+    /// How far across it.
+    pub pointer_x: f32 = 0.0
+    /// The last thing done was typing in the page, so what is around it is dimmed.
+    pub typing: bool = false
+    /// macOS has Reduce Motion on. The main loop keeps it current.
+    pub still: bool = false
+    /// A fold that is opening or closing on screen, how many there were, and what one about to start needs.
+    pub slide: Option<Slide> = .None
+    pub slide_no: u64 = 0
+    pub before: Option<Before> = .None
+    /// Where the lines of the note in use showed before some of them moved.
+    pub shown: Option<Shown> = .None
+    /// Whole blocks that are selected in the note in use, instead of text; see `picked.blood`.
+    pub picked: Option<Picked> = .None
+    /// The blocks of the note under the mouse, for its handles.
+    pub known: Option<Known> = .None
+    /// The pane and line of the handle that the mouse is on.
+    pub over: Option<(u64, u64)> = .None
+    /// The handle that the mouse holds, and the blocks it drags.
+    pub carry: Option<Carry> = .None
+    pub goal_x: Option<f32> = .None
+
+    /// The button that the mouse is on, and until when the name of the next one shows at once.
+    pub tip: Option<Tip> = .None
+    pub tips_warm: u64 = 0
+    /// The task ticked last, by tab and line, and how many were.
+    pub ticked: Option<(u64, u64)> = .None
+    pub ticked_no: u64 = 0
+
+    pub toast: str = ""
+    pub toast_bad: bool = false
+    pub toast_until: u64 = 0
+    /// The message offers to undo `undo`.
+    pub toast_undo: bool = false
+    /// The last rename, move or Trash, for as long as nothing takes its place.
+    pub undo: Option<Undo> = .None
+    /// What is typed in the small window that adds a line to today's note, while that is open.
+    pub capture: Option<Capture> = .None
+    pub capture_route: Option<str> = .None
+    pub capture_meta: Vec<str> = []
+    /// The next turn gives that window's field the keyboard.
+    pub want_capture: bool = false
+    pub now_ns: u64 = 0
+    /// Goes up when what an embed shows may have changed, which is looked into from `quiet_at` on.
+    pub news: u64 = 0
+    pub quiet_at: u64 = 0
+    /// The local date and time, `.None` if macOS can't tell. The main loop keeps it current.
+    pub clock: Option<std.time.DateTime> = .None
+    pub safety: SafetySheet = SafetySheet {}
+    /// The next message moves the keyboard to where it belongs, `rest_id`: a note was opened or a panel closed.
+    pub want_page: bool = true
+    /// Stands in for the text on the clipboard, so that tests leave the real one alone.
+    pub held_text: Option<str> = .None
+    /// That clipboard takes nothing.
+    pub held_shut: bool = false
+    /// Files dropped on the window; the next tick puts them in.
+    pub dropped: Option<Drop> = .None
+    /// The title bar was double-clicked; the main loop tells macOS.
+    pub want_zoom: bool = false
+}
+
+pub fn State.new(move vault: core.vault.Vault) -> State {
+    let s = State { vault: move vault, open_folders: Set.new() }
+    s.spaces.list.push(Workspace { name: vault_name(s.vault.root), was: Session { root: s.vault.root.clone() } })
+    s.plant()
+    if s.vault.skipped.len() > 0 {
+        s.say("${count(s.vault.skipped.len(), "file")} cannot be shown. ⌥⌘U says why.", true)
+    }
+    s
+}
+
+/// Notes can be opened before there is a window to measure them with; this puts them right.
+pub fn State.use_host(mut s: State, host: u64) {
+    if s.ruler.use_host(host) { for i in 0..s.docs.len() { s.docs[i].layout.forget() } }
+}
+
+pub fn State.has_doc(s: State) -> bool { s.cur < s.docs.len() }
+
+pub fn State.say(mut s: State, text: str, bad: bool) {
+    s.toast = text.clone()
+    s.toast_bad = bad
+    s.toast_undo = false
+    s.toast_until = s.now_ns + (if bad { 6_000_000_000 } else { 2_200_000_000 })
+}
+
+/// Locks every open note that can't be edited now. Done before each message, so no edit can slip in between.
+pub fn State.lock_notes(mut s: State) { for i in 0..s.docs.len() { s.docs[i].buf.locked = s.is_shut(i) } }
+
+pub fn State.is_dark(s: State) -> bool {
+    match s.look { .System => s.system_dark, .Dark => true, .Light => false }
+}
+
+/// Whether typing goes on, `m` being what happens next. The mouse or a look elsewhere ends it.
+pub fn State.typing_after(s: State, m: Msg) -> bool {
+    match m {
+        .Insert(_) | .Compose(_) | .Enter | .Erase(_) | .TabKey(_) => s.has_doc() && !s.shut()
+        .Tick | .Tip(_) | .Go { .. } | .Page { .. } | .Copy | .Cut | .Paste | .SelectAll | .KeepPage => s.typing
+        .Run(c) => s.typing && c.is_typing()
+        .Map { .. } => s.typing && m.moves_map()
+        _ => false
+    }
+}
+
+/// The line under the mouse in tab `i`.
+pub fn State.pointed(s: State, i: u64) -> Option<u64> {
+    if s.typing { return .None }
+    let .Some(at) = s.pointer else { return .None }
+    if at.0 != s.docs[i].pane { return .None }
+    let y = at.1 + s.docs[i].scroll - PAGE_TOP
+    if y < s.docs[i].layout.lead || y >= s.docs[i].layout.height() { .None } else { .Some(s.docs[i].layout.line_at(y)) }
+}
+
+pub fn State.compact(s: State) -> bool { s.win_w < std.num.max(SIDEBAR_W + 424.0, s.panes_minimum() + SIDEBAR_MIN) }
+pub fn State.side_w(s: State) -> f32 { if s.sidebar && !s.focus_mode && !s.compact() { s.files_width() } else { 0.0 } }
+pub fn State.links_w(s: State) -> f32 { if s.aside && !s.focus_mode && !s.home && s.fits_aside() { s.aside_size() } else { 0.0 } }
+pub fn State.page_h(s: State, pane: u64) -> f32 { std.num.max(80.0, s.pane_box(pane).h - TOPBAR_H) }
+/// Widest a map can be: the pane, with a little left on both sides.
+pub fn State.map_room(s: State, pane: u64) -> f32 { std.num.max(s.text_w(pane), s.pane_box(pane).w - 24.0) }
+pub fn State.text_w(s: State, pane: u64) -> f32 {
+    let room = s.text_room(pane)
+    match s.page_width {
+        .Some(p) => std.num.max(std.num.min(room, PAGE_MIN_W), (room * p.to_f32() / 100.0).round())
+        .None => std.num.min(PAGE_MAX_W, room)
+    }
+}
+pub fn State.text_room(s: State, pane: u64) -> f32 {
+    let w = s.pane_box(pane).w
+    std.num.max(160.0, w - page_pad(w) * 2.0)
+}
+
+/// One step of 10 wider or narrower, for every pane. The first one starts from what the pane in use shows.
+pub fn State.step_width(mut s: State, wider: bool) {
+    let now = s.page_width ?? (s.text_w(s.focus) * 100.0 / s.text_room(s.focus)).round().to_u64()
+    // A step too small to see is skipped.
+    let to = if wider { (now + 3) / 10 * 10 + 10 } else { std.num.max(now + 6, 20) / 10 * 10 - 10 }
+    // Automatic can be narrower than the narrowest step, in a wide window.
+    if wider || now > 50 { s.page_width = .Some(std.num.clamp(to, 50, 100)) }
+    s.say(if s.page_width is .Some(p) { "Page width $p%" } else { "The page is as narrow as it gets" }, false)
+}
+
+/// Left edge of the text column inside the page.
+pub fn State.text_x(s: State, pane: u64) -> f32 {
+    let w = s.pane_box(pane).w
+    std.num.max(page_pad(w), (w - s.text_w(pane)) / 2.0)
+}
+priv fn page_pad(w: f32) -> f32 { if w < 480.0 { PAGE_PAD * 0.6 } else { PAGE_PAD } }
+
+/// Rebuilds the visible rows of the file tree: folders first, then notes, both by name.
+pub fn State.plant(mut s: State) {
+    s.stir()
+    s.keep_top()
+    if s.catalog.generation != s.vault.generation {
+        s.catalog = core.catalog.build(s.vault)
+    }
+    let rows: Vec<TreeRow> = []
+    grow(s.catalog, s.vault.notes, s.open_folders, s.top, 0, mut rows)
+    s.tree = move rows
+}
+
+priv fn grow(c: core.catalog.Catalog, notes: Vec<core.vault.Note>, open: Set<str>, folder: str, depth: u64, mut out: Vec<TreeRow>) {
+    if c.children.get_view(folder) is .Some(children) {
+        for full in children {
+            let is_open = open.contains(full)
+            let name = full[folder.len()..full.len() - 1].clone()
+            out.push(TreeRow { name, path: full.clone(), depth, note: .None, open: is_open })
+            if is_open { grow(c, notes, open, full, depth + 1, mut out) }
+        }
+    }
+    if c.files.get_view(folder) is .Some(ids) {
+        for id in ids {
+            let i = id.to_u64()
+            out.push(TreeRow { name: notes[i].title.clone(), path: notes[i].path.clone(), depth, note: .Some(id) })
+        }
+    }
+}

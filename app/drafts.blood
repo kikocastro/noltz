@@ -1,0 +1,327 @@
+/// Temporary documents live outside editor tabs, save queues, capture, search and navigation state.
+/// Even a missing target only enters this reader, never the editor's create-on-miss path.
+namespace app
+
+pub const HANDOFF_LIMIT: u64 = 12
+
+/// Restore only the pointer. Neither the file nor the checkout is touched until explicit selection.
+fn saved_handoff(json: str) -> Option<DraftRef> {
+    if json.len() > 65_536 { return .None }
+    let .Some(d) = (try std.json.decode<DraftRef>(json)).ok() else { return .None }
+    if d.identity.is_none() || d.branch.is_empty() || d.heading.contains("\0") || d.branch.contains("\0") { return .None }
+    if core.checkouts.within("/", d.root).is_none() || core.checkouts.within(d.root, d.full()).is_none() { return .None }
+    if !core.vault.bare(d.path).ends_with(".md") { return .None }
+    if !d.home.is_empty() && core.checkouts.within("/", d.home).is_none() { return .None }
+    if !d.store.is_empty() && (d.git_id.is_none() || core.checkouts.within("/", d.store).is_none()) { return .None }
+    .Some(d.clone())
+}
+
+pub enum DraftMsg {
+    Search(str), Layout(LayoutRequest), Review(ReviewQuery), Exact(str, str), Reopen(u64), PastePath, Back, Close, Refresh, Projects, Compare, Main, CopyPath
+    Type(str), Erase, Scroll(f32), By(i64), Choose(u64), Accept, Click(f32, f32)
+}
+
+pub struct Drafts {
+    pub handoffs: Vec<DraftRef> = []
+    pub query: Option<GitJob> = .None
+    pub busy: bool = false
+    pub list: Listing = Listing {}
+    pub picking_repo: bool = false
+    pub filter: str = ""
+    pub matched: Vec<u64> = []
+    pub selected: u64 = 0
+    pub first: u64 = 0
+    pub wheel: f32 = 0.0
+    pub history: Vec<DraftRef> = []
+    pub from_list: bool = false
+    pub page: Option<DraftPage> = .None
+}
+
+pub struct DraftPage {
+    pub file: DraftRef
+    pub buf: core.buffer.Buffer
+    pub layout: Layout = Layout {}
+    pub message: str = ""
+    pub origin: str = ""
+    pub missing: bool = false
+    pub home_exists: bool = false
+    pub compare: bool = false
+    pub edits: Vec<core.checkouts.Edit> = []
+    pub added: u64 = 0
+    pub removed: u64 = 0
+    pub scroll: f32 = 0.0
+    pub aim: Option<u64> = .None
+    pub check_at: u64 = 0
+}
+
+pub fn DraftRef.full(d: DraftRef) -> str { "${d.root}/${d.path}" }
+
+/// When the active vault is itself a subfolder, preserve its prefix in both checkouts.
+/// An unrelated checkout gets no link to main, even if a note happens to share a name.
+fn exact_ref(vault: str, absolute: str, heading: str) -> Option<DraftRef> needs { std.sys.Fs } {
+    if !absolute.starts_with("/") || absolute.contains("\0") || absolute.contains("/../") || absolute.contains("/./") { return .None }
+    let .Some(stat) = (try std.sys.Fs.lstat(absolute)).ok() else { return .None }
+    if !(stat.kind is .File) { return .None }
+    let .Some(file) = (try std.sys.Fs.resolve(absolute)).ok() else { return .None }
+    // A symlink in the middle must not let a request leave the vault or checkout.
+    let normalized = if absolute.starts_with("/tmp/") || absolute.starts_with("/var/") { "/private$absolute" } else { absolute.clone() }
+    if normalized != file { return .None }
+    let root = (std.path.parent(file) ?? "").clone()
+    let home = ""
+    let store = ""
+    let main = ""
+    if core.git.around(root) is .Some(loc) {
+        root = loc.0.top.clone()
+        store = loc.0.store.clone()
+        if !loc.0.tree_of.is_empty() && (try std.text.split_once(store, "/.git/worktrees/")).ok() is .Some(pair) {
+            let at = pair.before.clone()
+            if core.checkouts.within(vault, at).is_some() || at == vault { home = at.clone() }
+            else if core.checkouts.within(at, vault) is .Some(sub) && core.checkouts.within("$root/$sub", file).is_some() {
+                root = "$root/$sub"
+                home = vault.clone()
+            }
+            if !home.is_empty() { main = branch_at("$at/.git") }
+        }
+    }
+    let .Some(path) = core.checkouts.within(root, file) else { return .None }
+    .Some(DraftRef {
+        root: root.clone(), home: home.clone(), path, branch: branch_at(store), home_branch: main, heading: heading.clone()
+        identity: dir_identity(root), base_id: dir_identity(home), git_id: dir_identity(store), store
+    })
+}
+
+priv fn State.home_text(s: State, f: DraftRef) -> Option<(str, bool)> needs { std.sys.Fs } {
+    if f.home.is_empty() || f.root == f.home || !f.same_home() { return .None }
+    let vault = s.vault.folder()
+    let .Some(rel) = core.checkouts.counterpart(vault, f.home, f.path) else { return .None }
+    let .Some(text) = core.vault.preview_text(vault, rel) else { return .None }
+    for d in s.docs { if d.path == rel && d.dirty() { return .Some((d.buf.text(), true)) } }
+    .Some((text.clone(), false))
+}
+
+priv fn State.open_home_file(mut s: State, path: str, heading: str) needs { std.sys.Fs, ui.WindowHost } {
+    let .Some(text) = core.vault.preview_text(s.vault.folder(), path) else { s.say("Could not read the file in this vault", true); return }
+    let line: Option<u64> = .None
+    let opened: Option<u64> = .None
+    for i in 0..s.docs.len() { if s.docs[i].path == path { opened = .Some(i); break } }
+    if !heading.is_empty() {
+        let body = if opened is .Some(i) { s.docs[i].buf.text() } else { text.clone() }
+        if core.sections.find(body, heading) is .Some(h) { line = .Some(h.line) }
+        else { s.say("Heading “$heading” not found", true) }
+    }
+    if opened is .Some(i) {
+        s.panel = .None
+        s.show(i)
+        if line is .Some(n) { s.jump(n) }
+        s.after_switch()
+    } else { s.visit(path, line) }
+    s.want_page = true
+}
+
+priv fn State.open_exact(mut s: State, path: str, heading: str) needs { std.sys.Fs, ui.WindowHost } {
+    let vault = s.vault.folder()
+    if core.checkouts.within(vault, path) is .Some(rel) && s.vault.find(rel).is_some() { return s.open_home_file(rel, heading) }
+    let .Some(file) = exact_ref(vault, path, heading) else { s.say("Open an existing Markdown file by its absolute path. Links to other folders are blocked.", true); return }
+    if core.vault.preview_text(file.root, file.path).is_none() { s.say("Choose a readable Markdown file up to 2 MB", true); return }
+    s.handoff(file)
+}
+
+priv fn State.handoff(mut s: State, file: DraftRef) needs { std.sys.Fs } {
+    let recent: Vec<DraftRef> = [file.clone()]
+    for d in s.drafts.handoffs {
+        if d.full() != file.full() && recent.len() < HANDOFF_LIMIT { recent.push(d.clone()) }
+    }
+    s.drafts.handoffs = move recent
+    s.spaces.changes += 1
+    s.drafts.history.clear()
+    s.drafts.from_list = false
+    s.read_draft(file, false)
+}
+
+fn State.read_draft(mut s: State, file: DraftRef, compare: bool) needs { std.sys.Fs } {
+    if !(s.panel is .Worktrees) { s.show_panel(.Worktrees) }
+    let page = DraftPage { file: file.clone(), buf: core.buffer.Buffer.from_text("") }
+    let home = s.home_text(file)
+    page.home_exists = home.is_some()
+    if !file.valid() {
+        page.missing = true
+        page.message = "Worktree unavailable"
+    } else if core.vault.preview_text(file.root, file.path) is .Some(text) {
+        let body = text.clone()
+        if home is .Some((other, unsaved)) {
+            page.origin = if unsaved { "Unsaved edits in ${file.home_branch}" } else { "${file.home_branch} on disk" }
+            if compare {
+                let diff = core.checkouts.compare(other, text)
+                body = std.text.join(diff.lines, "\n")
+                page.added = diff.added
+                page.removed = diff.removed
+                page.edits = move diff.edits
+                page.compare = true
+                for i in 0..page.edits.len() { if !(page.edits[i] is .Kept) { page.aim = .Some(i); break } }
+            }
+        } else if !file.home.is_empty() && file.root != file.home {
+            page.origin = if !file.same_home() { "Home checkout changed" }
+            else if (std.sys.Fs.exists("${file.home}/${file.path}") ?? false) { "Home copy unavailable" } else { "Only in this worktree" }
+        }
+        page.buf = core.buffer.Buffer.from_text(body)
+        page.buf.locked = true
+        page.layout.rebuild(page.buf)
+        if !page.compare && !file.heading.is_empty() {
+            if core.sections.find(body, file.heading) is .Some(h) { page.aim = .Some(h.line) }
+            else { s.say("Heading “${file.heading}” not found", true) }
+        }
+    } else { page.missing = true; page.message = "This file is unavailable" }
+    s.drafts.page = .Some(move page)
+    s.want_viewer = true
+}
+
+pub fn State.show_worktrees(mut s: State) {
+    if s.panel is .Worktrees { s.panel = .None; s.drafts.page = .None; return }
+    s.show_panel(.Worktrees)
+    let near = if s.has_doc() { s.vault.disk_path(s.docs[s.cur].path) } else { s.vault.folder() }
+    s.request_listing(near, false)
+}
+
+priv fn State.request_listing(mut s: State, near: str, choose: bool) {
+    if s.drafts.busy { return }
+    let query = DraftQuery { dirs: s.folders(), near: near.clone(), choose }
+    s.drafts.page = .None
+    s.drafts.filter = ""
+    s.drafts.list = Listing {}
+    s.drafts.matched.clear()
+    s.drafts.picking_repo = choose
+    s.drafts.from_list = true
+    s.drafts.busy = true
+    s.drafts.query = .Some(GitJob { dir: s.vault.folder(), folder: "", drafts: .Some(move query) })
+}
+
+pub fn State.listed(mut s: State, dir: str, move list: Listing) {
+    if s.vault.folder() != dir { return }
+    s.drafts.busy = false
+    s.drafts.picking_repo = s.drafts.picking_repo || list.repo.is_empty()
+    s.drafts.list = move list
+    s.drafts.refilter()
+}
+
+fn DraftChange.readable(row: DraftChange) -> bool { !(row.kind is .Deleted) && core.vault.bare(row.file.path).ends_with(".md") }
+
+priv fn Drafts.refilter(mut d: Drafts) {
+    d.selected = 0
+    d.first = 0
+    d.wheel = 0.0
+    d.matched.clear()
+    let needle = core.vault.bare(d.filter)
+    if d.picking_repo {
+        for i in 0..d.list.choices.len() {
+            if needle.is_empty() || core.vault.bare(d.list.choices[i]).contains(needle) { d.matched.push(i) }
+        }
+        return
+    }
+    // Keep readable notes first, then all other files and deletions so status totals make sense.
+    let rest: Vec<u64> = []
+    for i in 0..d.list.rows.len() {
+        let item = d.list.rows[i]
+        if !needle.is_empty() && !core.vault.bare("${item.file.path} ${item.file.branch}").contains(needle) { continue }
+        if item.readable() { d.matched.push(i) } else { rest.push(i) }
+    }
+    for i in rest { d.matched.push(i) }
+}
+
+priv fn State.choose_change(mut s: State, selected: u64) needs { std.sys.Fs, ui.WindowHost } {
+    if selected >= s.drafts.matched.len() { return }
+    let i = s.drafts.matched[selected]
+    s.drafts.selected = selected
+    if s.drafts.picking_repo {
+        let path = s.drafts.list.choices[i].clone()
+        return s.request_listing(path, false)
+    }
+    let file = s.drafts.list.rows[i].file.clone()
+    if !s.drafts.list.rows[i].readable() { s.say("Preview is available for existing Markdown files", false); return }
+    if file.root == file.home {
+        if !file.valid() { s.say("Checkout changed. Refresh Worktrees.", true); return }
+        if core.checkouts.within(s.vault.folder(), file.full()) is .Some(rel) { return s.open_home_file(rel, "") }
+        return
+    }
+    s.drafts.history.clear()
+    s.drafts.from_list = true
+    s.read_draft(file, false)
+}
+
+fn State.follow_draft(mut s: State, target: str) needs { std.sys.Fs } {
+    let .Some(page) = s.drafts.page else { return }
+    let file = page.file.clone()
+    if !file.valid() { return s.read_draft(file, false) }
+    let heading = if core.sections.place(target) is .Heading(h) { h.clone() } else { "" }
+    for path in core.vault.preview_links(target, file.path) {
+        if core.vault.preview_text(file.root, path).is_none() { continue }
+        s.drafts.history.push(file.clone())
+        return s.read_draft(DraftRef { path: path.clone(), heading: heading.clone(), ..file.clone() }, false)
+    }
+    s.say("Link unavailable in this checkout", false)
+}
+
+pub fn State.draft_msg(mut s: State, move msg: DraftMsg) needs { ui.WindowHost, std.sys.Fs } {
+    match move msg {
+        .Search(t) => { s.show_worktrees(); s.drafts.filter = move t }
+        .Layout(q) => s.open_layout(q)
+        .Review(q) => s.review_msg(.Start(move q))
+        .Exact(path, heading) => s.open_exact(path, heading)
+        .Reopen(i) => if i < s.drafts.handoffs.len() { let file = s.drafts.handoffs[i].clone(); s.handoff(file) }
+        .PastePath => {
+            let path = s.clipboard_text().trim().clone()
+            if path.len() > 2 && (path.starts_with("\"") && path.ends_with("\"") || path.starts_with("'") && path.ends_with("'")) {
+                s.open_exact(path[1..path.len()-1], "")
+            } else { s.open_exact(path, "") }
+        }
+        .Type(t) => if s.drafts.page.is_none() && s.drafts.filter.len() < 512 { s.drafts.filter = "${s.drafts.filter}$t"; s.drafts.refilter() }
+        .Erase => if !s.drafts.filter.is_empty() {
+            let f = s.drafts.filter.clone()
+            s.drafts.filter = f[..prev_char(f, f.len())].clone()
+            s.drafts.refilter()
+        }
+        .Close => { s.drafts.page = .None; s.panel = .None }
+        .Back => {
+            if s.drafts.page.is_some() {
+                if (try s.drafts.history.pop()).ok() is .Some(file) { return s.read_draft(file, false) }
+                s.drafts.page = .None
+                if s.drafts.from_list { return }
+            } else if !s.drafts.filter.is_empty() { s.drafts.filter = ""; s.drafts.refilter(); return }
+            s.step_back()
+        }
+        .Projects => s.request_listing("", true)
+        .Refresh => {
+            if s.drafts.page is .Some(p) { let file = p.file.clone(); let compare = p.compare; s.read_draft(file, compare) }
+            else { let root = s.drafts.list.repo.clone(); s.request_listing(root, s.drafts.picking_repo) }
+        }
+        .Compare => if s.drafts.page is .Some(p) {
+            let file = p.file.clone()
+            if p.compare { s.read_draft(file, false) }
+            else if file.valid() && file.same_home() {
+                s.review_msg(.Start(ReviewQuery { root: file.root.clone(), path: file.full(), base: file.home.clone(), scope: "checkout" }))
+            } else { s.say("Checkout changed. Refresh Worktrees.", true) }
+        }
+        .Main => if s.drafts.page is .Some(p) {
+            let file = p.file.clone()
+            if !file.same_home() { s.say("Home checkout changed. Refresh Worktrees.", true); return }
+            if core.checkouts.counterpart(s.vault.folder(), file.home, file.path) is .Some(rel) { s.open_home_file(rel, file.heading) }
+        }
+        .CopyPath => if s.drafts.page is .Some(p) {
+            let path = p.file.full()
+            if s.keep_text(path, false) { s.say("Copied the exact path", false) }
+        }
+        .Choose(k) => s.choose_change(k)
+        .Accept => if s.drafts.page.is_none() { s.choose_change(s.drafts.selected) }
+        .By(delta) => {
+            if s.drafts.page.is_some() { s.scroll_draft(delta.to_f32() * 40.0) }
+            else if !s.drafts.matched.is_empty() {
+                let k = s.drafts.selected
+                s.drafts.selected = if delta < 0 { k - std.num.min(k, (-delta).to_u64()) } else { std.num.min(k + delta.to_u64(), s.drafts.matched.len() - 1) }
+                let count = s.draft_count()
+                if s.drafts.selected < s.drafts.first { s.drafts.first = s.drafts.selected }
+                if s.drafts.selected >= s.drafts.first + count { s.drafts.first = s.drafts.selected + 1 - count }
+            }
+        }
+        .Scroll(delta) => s.scroll_draft(delta)
+        .Click(x, y) => if s.draft_target(x, y) is .Some(target) { s.follow_draft(target) }
+    }
+}

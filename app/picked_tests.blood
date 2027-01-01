@@ -1,0 +1,270 @@
+/// Selecting and moving whole blocks, with real keys.
+namespace app
+
+const OPT: ui.Mods = ui.Mods { opt: true }
+
+const LIST: str = "# Olá\n\num\n\n- a\n    - b\n    - c\n- d\n\nfim\n"
+
+/// The lines of the selected blocks as `first-end`.
+fn Rig.picked(r: Rig) -> str { if r.a.s.picked is .Some(p) { "${p.run.first}-${p.run.end}" } else { "none" } }
+
+test "Escape selects the block of the caret, the arrow keys go on, and Enter goes back" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(LIST)?
+        r.caret(5, 7)
+        r.key(.Escape, NONE)
+        assert r.picked() == "5-6" && r.head() == core.buffer.Pos { line: 5, col: 7 }
+        // The line shows no Markdown while it is selected.
+        assert !r.line(5).source
+        r.key(.Enter, NONE)
+        assert r.picked() == "none" && r.head() == core.buffer.Pos { line: 5, col: 7 } && r.text() == LIST
+        r.key(.Escape, NONE)
+        let seen = ""
+        for _ in 0..5u64 { r.key(.Down, NONE); seen.push("${r.picked()} ") }
+        assert seen == "6-7 7-8 9-10 9-10 9-10 "
+        seen = ""
+        for _ in 0..7u64 { r.key(.Up, NONE); seen.push("${r.picked()} ") }
+        assert seen == "7-8 6-7 5-6 4-7 2-3 0-1 0-1 "
+        r.key(.Down, ui.Mods { cmd: true })
+        assert r.picked() == "9-10"
+        // A second Escape goes back too, and typing goes on in the text.
+        r.key(.Escape, NONE)
+        assert r.picked() == "none"
+        r.key(.Escape, NONE)
+        r.type("!")
+        assert r.picked() == "none" && r.text() == LIST.replace("fim", "fim!")
+        r.sh.close()
+    }
+}
+
+test "shift takes more blocks along, whole items at a time" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(LIST)?
+        r.caret(5, 7)
+        r.key(.Escape, NONE)
+        let seen = ""
+        for k in [ui.KeyIn.Down, .Down, .Up, .Up, .Up, .Up] { r.key(k, SHIFT); seen.push("${r.picked()} ") }
+        assert seen == "5-7 4-8 5-7 5-6 4-7 2-7 "
+        // Selected text takes every block it touches, once the toolbar is gone.
+        r.key(.Enter, NONE)
+        r.caret(2, 1)
+        r.key(.Down, SHIFT)
+        r.key(.Down, SHIFT)
+        r.key(.Escape, NONE)
+        r.key(.Escape, NONE)
+        assert r.picked() == "2-7"
+        r.sh.close()
+    }
+}
+
+test "option and the arrow keys move blocks, each as one step to undo" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = LIST.replace("\n", "\r\n")
+        r.open_text(text)?
+        r.caret(4, 3)
+        r.key(.Escape, NONE)
+        r.key(.Down, OPT)
+        assert r.text() == "# Olá\n\num\n\n- d\n- a\n    - b\n    - c\n\nfim\n".replace("\n", "\r\n") && r.picked() == "5-8" && r.head() == core.buffer.Pos { line: 5, col: 3 }
+        r.key(.Down, OPT)
+        assert r.text() == "# Olá\n\num\n\n- d\n\nfim\n\n- a\n    - b\n    - c\n".replace("\n", "\r\n")
+        // At the end it stays.
+        r.key(.Down, OPT)
+        r.cmd('z')
+        r.cmd('z')
+        assert r.text() == text && r.picked() == "4-7"
+        for _ in 0..3u64 { r.key(.Up, OPT) }
+        assert r.text() == "- a\n    - b\n    - c\n\n# Olá\n\num\n\n- d\n\nfim\n".replace("\n", "\r\n") && r.picked() == "0-3"
+        r.sh.close()
+    }
+}
+
+test "tab changes the level, and other keys copy, delete and convert" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("1. a\n    - b\n2. c\n3. d\n\nfim")?
+        r.caret(2, 3)
+        r.key(.Escape, NONE)
+        r.key(.Tab, NONE)
+        assert r.text() == "1. a\n    - b\n    1. c\n2. d\n\nfim" && r.picked() == "2-3"
+        r.key(.Tab, SHIFT)
+        assert r.text() == "1. a\n    - b\n2. c\n3. d\n\nfim"
+        // The one after it would end up in it, so it goes below.
+        r.caret(1, 6)
+        r.key(.Escape, NONE)
+        r.key(.Tab, SHIFT)
+        assert r.text() == "1. a\n- b\n2. c\n3. d\n\nfim"
+        r.cmd('z')
+        r.caret(0, 3)
+        r.key(.Escape, NONE)
+        r.cmd('c')
+        assert r.a.s.held_text == .Some("1. a\n    - b")
+        r.cmd('d')
+        assert r.text() == "1. a\n    - b\n2. a\n    - b\n3. c\n4. d\n\nfim" && r.picked() == "2-4"
+        r.key(.Backspace, NONE)
+        assert r.text() == "1. a\n    - b\n2. c\n3. d\n\nfim" && r.picked() == "2-3"
+        r.cmd('x')
+        assert r.text() == "1. a\n    - b\n2. d\n\nfim" && r.a.s.held_text == .Some("2. c")
+        r.key(.Down, ui.Mods { cmd: true })
+        r.a.s.run(.Heading(2))
+        r.frames(1)
+        assert r.text() == "1. a\n    - b\n2. d\n\n## fim"
+        r.a.s.run(.Heading(2))
+        r.frames(1)
+        assert r.text() == "1. a\n    - b\n2. d\n\nfim" && r.picked() == "4-5"
+        r.sh.close()
+    }
+}
+
+test "a folded heading takes its section along, and stays folded" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("intro\n\n## A\num\n\n- x\n    - y\n\n## B\ndois\n\n## C\ntrês\n")?
+        r.fold(8)
+        r.fold(2)
+        r.key(.Escape, NONE)
+        assert r.picked() == "2-7"
+        r.key(.Down, OPT)
+        assert r.text() == "intro\n\n## B\ndois\n\n## A\num\n\n- x\n    - y\n\n## C\ntrês\n"
+        assert r.picked() == "5-10" && r.line(2).fold_to == 5 && r.line(5).fold_to == 11 && r.line(3).away && r.line(6).away
+        r.key(.Up, NONE)
+        assert r.picked() == "2-4"
+        r.key(.Down, NONE)
+        assert r.picked() == "5-10"
+        r.key(.Down, NONE)
+        assert r.picked() == "11-12"
+        // Past a folded one with a single step, and then with only its own line.
+        r.key(.Up, OPT)
+        assert r.text() == "intro\n\n## B\ndois\n\n## C\n\n## A\num\n\n- x\n    - y\n\ntrês\n" && r.line(2).fold_to == 5
+        // Nothing that is hidden is deleted unseen.
+        r.key(.Up, NONE)
+        r.key(.Backspace, NONE)
+        assert r.line(2).fold_to == 0 && r.text().contains("dois") && r.picked() == "2-4"
+        r.key(.Backspace, NONE)
+        assert !r.text().contains("dois")
+        r.sh.close()
+    }
+}
+
+test "blocks can be selected and copied in read-only mode, but not changed" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(LIST)?
+        r.a.s.set_read_only(true)
+        r.caret(4, 2)
+        r.key(.Escape, NONE)
+        assert r.picked() == "4-7"
+        r.cmd('c')
+        assert r.a.s.held_text == .Some("- a\n    - b\n    - c")
+        for k in [ui.KeyIn.Backspace, .Tab, .Delete] { r.key(k, NONE); assert r.text() == LIST && r.a.s.toast == READ_ONLY; r.a.s.toast = "" }
+        r.key(.Down, OPT)
+        assert r.text() == LIST && r.a.s.toast == READ_ONLY
+        r.cmd('d')
+        r.cmd('x')
+        assert r.text() == LIST && r.a.s.docs[r.a.s.cur].buf.rev == 0
+        r.sh.close()
+    }
+}
+
+test "Escape closes what is open first, and properties are no block" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("---\nk: v\n---\num\n\ndois\n")?
+        r.cmd('p')
+        r.key(.Escape, NONE)
+        assert r.picked() == "none" && r.a.s.panel is .None
+        r.a.s.focus_mode = true
+        r.key(.Escape, NONE)
+        assert r.picked() == "none" && !r.a.s.focus_mode
+        r.key(.Escape, NONE)
+        assert r.picked() == "3-4"
+        // Nothing goes above the properties.
+        r.key(.Up, OPT)
+        r.key(.Up, NONE)
+        assert r.picked() == "3-4" && r.text() == "---\nk: v\n---\num\n\ndois\n"
+        // A click, another note and an edit elsewhere end the selection.
+        let page = r.page()
+        r.click(page.x + r.a.s.text_x(r.a.s.focus) + 3.0, page.y + PAGE_TOP + r.a.s.docs[r.a.s.cur].layout.tops[5] + 12.0)
+        assert r.picked() == "none"
+        r.key(.Escape, NONE)
+        r.a.s.open_note("One.md", .None)
+        r.frames(1)
+        assert r.picked() == "none"
+        r.sh.close()
+    }
+}
+
+test "a drawing is selected and moved as one block" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("um\n\n```mermaid\nflowchart TD\n  A --> B\n```\n\ndois\n")?
+        r.caret(0, 0)
+        r.key(.Escape, NONE)
+        r.key(.Down, NONE)
+        assert r.picked() == "2-6" && r.line(2).role is .Shown
+        r.key(.Down, OPT)
+        assert r.text() == "um\n\ndois\n\n```mermaid\nflowchart TD\n  A --> B\n```\n" && r.line(4).role is .Shown && r.line(4).h > 60.0
+        r.key(.Enter, NONE)
+        assert r.line(4).role is .Source
+        r.sh.close()
+    }
+}
+
+test "after many changes the page is as if the note was just opened" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "# Olá\n\num\ndois\n\n- a\n    - b\n\n    texto\n- c\n\n> [!tip] T\n> x\n\n```mermaid\nflowchart TD\n  A --> B\n```\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n## F\n\n1. x\n2. y\n\n---\n\nfim"
+        r.open_text(text)?
+        r.caret(0, 0)
+        r.key(.Escape, NONE)
+        // Not random, but in no order that a person would use.
+        let seed: u64 = 7
+        let changes: u64 = 0
+        for _ in 0..160u64 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let before = r.a.s.docs[r.a.s.cur].buf.rev
+            match (seed / 65536) % 9 {
+                0 | 1 => r.key(.Down, OPT)
+                2 => r.key(.Up, OPT)
+                3 | 4 => r.key(.Down, NONE)
+                5 => r.key(.Up, NONE)
+                6 => r.key(.Tab, NONE)
+                7 => r.key(.Tab, SHIFT)
+                _ => r.key(.Down, SHIFT)
+            }
+            let d = r.a.s.cur
+            if r.a.s.docs[d].buf.rev == before { continue }
+            changes += 1
+            assert r.picked() != "none"
+            let fresh = Layout {}
+            fresh.rebuild(r.a.s.docs[d].buf)
+            assert fresh.lines.len() == r.a.s.docs[d].layout.lines.len()
+            for n in 0..fresh.lines.len() { assert fresh.lines[n].kind == r.line(n).kind && !r.line(n).away }
+            assert r.a.s.docs[d].layout.framed.len() == 1
+        }
+        assert changes > 30
+        while r.a.s.docs[r.a.s.cur].buf.undo() is .Some(_) {}
+        assert r.text() == text
+        r.sh.close()
+    }
+}

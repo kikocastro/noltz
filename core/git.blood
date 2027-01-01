@@ -1,0 +1,236 @@
+/// What Git says about the folders of a vault. Reads only: which folder is a repository from its files, and the
+/// rest from bounded plumbing queries on the Git worker.
+namespace core.git
+
+/// Porcelain v2 fixture format. Do not execute this in the app. A real Git status can invoke clean filters.
+pub fn status_args() -> Vec<str> {
+    ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]
+}
+
+/// How a file differs from the last commit. Later ones win when a folder is marked for what is in it.
+@derive(Copy, Eq, Show) pub enum Mark { Deleted, Renamed, Added, Untracked, Modified, Conflict }
+
+priv fn Mark.rank(m: Mark) -> u64 {
+    match m { .Deleted => 0, .Renamed => 1, .Added => 2, .Untracked => 3, .Modified => 4, .Conflict => 5 }
+}
+
+/// The letter that editors show for it.
+pub fn Mark.letter(m: Mark) -> str {
+    match m { .Deleted => "D", .Renamed => "R", .Added => "A", .Untracked => "U", .Modified => "M", .Conflict => "!" }
+}
+
+pub fn Mark.name(m: Mark) -> str {
+    match m {
+        .Deleted => "Deleted", .Renamed => "Renamed", .Added => "Added", .Untracked => "New, not in Git yet"
+        .Modified => "Modified", .Conflict => "Has merge conflicts"
+    }
+}
+
+/// The output of `git status`. Paths are from the top of the repository.
+@derive(Eq, Show) pub struct Status {
+    /// Empty when no branch is checked out.
+    pub branch: str = ""
+    /// Empty before the first commit.
+    pub commit: str = ""
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    pub files: Vec<(str, Mark)> = []
+}
+
+/// Reads the output for `status_args`. Lines it does not know are skipped, as Git asks.
+pub fn parse(out: str) -> Status {
+    let s = Status {}
+    let parts = std.text.split(out, "\0")
+    let i: u64 = 0
+    while i < parts.len() {
+        let line = parts[i].clone()
+        i += 1
+        if line.starts_with("# ") {
+            let words = std.text.split_whitespace(line)
+            if words.len() < 3 { continue }
+            match words[1] {
+                "branch.oid" => if words[2] != "(initial)" { s.commit = words[2].clone() }
+                "branch.head" => if words[2] != "(detached)" { s.branch = words[2].clone() }
+                "branch.ab" => if words.len() == 4 { s.ahead = count_of(words[2]); s.behind = count_of(words[3]) }
+                _ => {}
+            }
+            continue
+        }
+        // How many fields come before the path, which can have spaces.
+        let before: u64 = if line.starts_with("1 ") { 8 } else if line.starts_with("2 ") { 9 } else if line.starts_with("u ") { 10 } else if line.starts_with("? ") { 1 } else { continue }
+        // The path it had before is a part of its own.
+        if before == 9 { i += 1 }
+        let fields = std.text.splitn(line, " ", before + 1)
+        if fields.len() != before + 1 { continue }
+        let mark: Mark = if before == 10 { .Conflict } else if before == 1 { .Untracked } else { mark_of(fields[1]) }
+        s.files.push((fields[before].clone(), mark))
+    }
+    s
+}
+
+/// `xy`: what is staged, then what is not, with `.` for nothing.
+priv fn mark_of(xy: str) -> Mark {
+    if xy.contains("D") { return .Deleted }
+    if xy.starts_with("R") || xy.ends_with("R") { return .Renamed }
+    if xy.starts_with("A") || xy.starts_with("C") || xy.ends_with("A") { return .Added }
+    .Modified
+}
+
+/// The number in `+3` or `-3`.
+priv fn count_of(word: str) -> u64 {
+    let n: u64 = 0
+    let b: [u8] = word
+    for i in 1..b.len() {
+        if b[i] < '0' || b[i] > '9' || n > 100_000_000 { return n }
+        n = n * 10 + (b[i] - '0').to_u64()
+    }
+    n
+}
+
+/// Something begun and not finished.
+@derive(Copy, Eq, Show) pub enum Doing { Nothing, Merging, Rebasing }
+
+/// A repository on disk.
+@derive(Eq, Show) pub struct Place {
+    /// Its top folder.
+    pub top: str
+    /// Where Git keeps what belongs to this checkout.
+    pub store: str
+    /// The name of the folder that a worktree was made from. Empty if this is not a worktree.
+    pub tree_of: str = ""
+}
+
+priv fn metadata(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(st) = (try std.sys.Fs.lstat(path)).ok() else { return .None }
+    if !(st.kind is .File) || st.len > 16_384 { return .None }
+    (try std.sys.Fs.read_text(path)).ok()
+}
+
+/// The repository whose top folder is `dir`.
+pub fn at(dir: str) -> Option<Place> needs { std.sys.Fs } {
+    let dot = "$dir/.git"
+    let .Some(st) = (try std.sys.Fs.lstat(dot)).ok() else { return .None }
+    if st.kind is .Dir { return .Some(Place { top: dir.clone(), store: dot }) }
+    // A special file can block, and a symlink can point outside the checkout.
+    if !(st.kind is .File) || st.len > 16_384 { return .None }
+    // A worktree or a submodule has a file there that says where its folder is.
+    let .Some(text) = metadata(dot) else { return .None }
+    let .Some(to) = (try std.text.strip_prefix(text.trim(), "gitdir: ")).ok() else { return .None }
+    let store = if to.starts_with("/") { to.clone() } else { "$dir/$to" }
+    let tree_of = ""
+    if (try std.text.split_once(to, "/worktrees/")).ok() is .Some(cut) {
+        let main = std.text.strip_suffix(cut.before, "/.git") ?? cut.before.clone()
+        tree_of = std.path.file_name(main) ?? ""
+    }
+    .Some(Place { top: dir.clone(), store, tree_of })
+}
+
+/// The repository that `dir` is in, looking up from it, and the way from its top to `dir`: empty or ending in `/`.
+pub fn around(dir: str) -> Option<(Place, str)> needs { std.sys.Fs } {
+    let up = dir.clone()
+    let inside = ""
+    loop {
+        if at(up) is .Some(p) { return .Some((p.clone(), inside.clone())) }
+        let name = (std.path.file_name(up) ?? "").clone()
+        let above = (std.path.parent(up) ?? "").clone()
+        if name.is_empty() || above.is_empty() || above == up { return .None }
+        inside = "$name/$inside"
+        up = move above
+    }
+}
+
+/// The branch that work starts from, or empty if the repository does not say.
+pub fn Place.trunk(p: Place) -> str needs { std.sys.Fs } {
+    // A worktree shares this with the checkout it was made from.
+    let shared = p.store.clone()
+    if metadata("${p.store}/commondir") is .Some(to) {
+        let to = to.trim().clone()
+        shared = if to.starts_with("/") { to.clone() } else { "${p.store}/$to" }
+    }
+    let .Some(head) = metadata("$shared/refs/remotes/origin/HEAD") else { return "" }
+    (std.text.strip_prefix(head.trim(), "ref: refs/remotes/origin/") ?? "").clone()
+}
+
+/// What was begun and not finished, and the branch that a rebase is of: Git reports none meanwhile.
+pub fn Place.doing(p: Place) -> (Doing, str) needs { std.sys.Fs } {
+    for d in ["rebase-merge", "rebase-apply"] {
+        if !(std.sys.Fs.exists("${p.store}/$d") ?? false) { continue }
+        let head = metadata("${p.store}/$d/head-name") ?? ""
+        return (.Rebasing, (std.text.strip_prefix(head.trim(), "refs/heads/") ?? "").clone())
+    }
+    (if std.sys.Fs.exists("${p.store}/MERGE_HEAD") ?? false { .Merging } else { .Nothing }, "")
+}
+
+/// A repository as the vault shows it.
+@derive(Eq, Show) pub struct Repo {
+    /// The branch, or the start of the commit if there is none.
+    pub head: str
+    pub on_branch: bool = true
+    /// On the branch that work starts from.
+    pub on_trunk: bool = false
+    pub changed: u64 = 0
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    pub doing: Doing = .Nothing
+    pub tree_of: str = ""
+    /// Files that changed, and the folders they are in, by their path in the vault. Folders end in `/`. A deleted
+    /// file marks no folder, as nothing in there would show why.
+    priv marks: Map<str, Mark>
+    /// Those whose path has accents, by `core.vault.bare`: Git may write an accent in other bytes than the disk.
+    priv loose: Map<str, Mark>
+}
+
+/// How the file or folder at `path` in the vault changed. Folders end in `/`.
+pub fn Repo.mark(r: Repo, path: str) -> Option<Mark> {
+    if r.marks.get_cloned(path) is .Some(m) { return .Some(m) }
+    if r.loose.is_empty() || is_plain(path) { .None } else { r.loose.get_cloned(core.vault.bare(path)) }
+}
+
+priv fn is_plain(path: str) -> bool {
+    let b: [u8] = path
+    for i in 0..b.len() { if b[i] >= 128 { return false } }
+    true
+}
+
+/// Puts together what is known of a repository. `folder` is where its top is in the vault, and `inside` where the
+/// vault is in it. One of them is empty, and what is not ends in `/`.
+pub fn Repo.of(s: Status, p: Place, trunk: str, doing: (Doing, str), folder: str, inside: str) -> Repo {
+    let marks: Map<str, Mark> = Map.new()
+    for f in s.files {
+        if !f.0.starts_with(inside) { continue }
+        let path = "$folder${f.0[inside.len()..]}"
+        marks.insert(path.clone(), f.1)
+        if f.1 is .Deleted { continue }
+        let b: [u8] = path
+        for i in folder.len()..b.len() {
+            if b[i] != '/' || i + 1 == b.len() { continue }
+            let up = path[..i + 1].clone()
+            let had = marks.get_cloned(up)
+            if had is .Some(m) && m.rank() >= f.1.rank() { continue }
+            marks.insert(up, f.1)
+        }
+    }
+    let loose: Map<str, Mark> = Map.new()
+    for path in marks.keys_view() { if !is_plain(path) && marks.get_cloned(path) is .Some(m) { loose.insert(core.vault.bare(path), m) } }
+    let named = if s.branch.is_empty() { doing.1.clone() } else { s.branch.clone() }
+    let on_branch = !named.is_empty()
+    let head = if on_branch { named } else { s.commit[..std.num.min(8, s.commit.len())].clone() }
+    let on_trunk = on_branch && (if trunk.is_empty() { head == "main" || head == "master" } else { head == trunk })
+    Repo {
+        head, on_branch, on_trunk, changed: s.files.len(), ahead: s.ahead, behind: s.behind
+        doing: doing.0, tree_of: p.tree_of.clone(), marks, loose
+    }
+}
+
+/// `main · 2 changed · 34 behind`, without the branch: what is worth knowing beside it, the most pressing first.
+pub fn Repo.notes(r: Repo) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.doing is .Merging { out.push("merging") }
+    if r.doing is .Rebasing { out.push("rebasing") }
+    if !r.on_branch { out.push("no branch") }
+    if r.changed > 0 { out.push("${r.changed} changed") }
+    if r.behind > 0 { out.push("${r.behind} behind") }
+    if r.ahead > 0 { out.push("${r.ahead} ahead") }
+    if !r.tree_of.is_empty() { out.push("worktree of ${r.tree_of}") }
+    out
+}

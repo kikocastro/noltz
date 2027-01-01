@@ -1,0 +1,488 @@
+namespace app
+
+test "typing right after opening a note edits it, and a pause saves it" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.cmd('o')
+        assert r.a.s.panel is .Files
+        r.type("two")
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.panel is .None
+        assert r.a.s.docs[r.a.s.cur].path == "Two.md"
+        r.type("ação ")
+        assert r.text() == "ação Second note\n"
+        r.frames(60)
+        assert std.sys.Fs.read_text("${r.dir}/Two.md")? == "ação Second note\n"
+        r.cmd('z')
+        assert r.text() == "Second note\n"
+        r.sh.close()
+    }
+}
+
+test "another program's edit is never overwritten" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.frames(2)
+        r.a.s.docs[0].buf.set_caret(core.buffer.Pos { line: 0, col: 0 }, false)
+        r.a.s.edited(r.a.s.docs[0].buf.insert("mine "))
+        std.sys.write_text("${r.dir}/Two.md", "theirs\n")?
+        r.frames(60)
+        assert r.a.s.docs[0].conflict
+        assert std.sys.Fs.read_text("${r.dir}/Two.md")? == "theirs\n"
+        r.send(.Commit { text: "x" })
+        r.a.s.keep_both()
+        r.frames(2)
+        assert std.sys.Fs.read_text("${r.dir}/Two.md")? == "theirs\n"
+        assert std.sys.Fs.read_text("${r.dir}/Two (my copy).md")?.contains("mine ")
+        r.sh.close()
+    }
+}
+
+test "clicks follow links and tick boxes" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        let page = r.w.rect_of(r.a.s.page_id()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert page.w > 500.0
+        let x0 = page.x + r.a.s.text_x(r.a.s.focus)
+        let mid = page.y + PAGE_TOP + r.a.s.docs[0].layout.tops[4] + 13.0
+        r.click(x0 + 11.0, mid)
+        assert r.text().contains("- [x] a task")
+        let line = page.y + PAGE_TOP + r.a.s.docs[0].layout.tops[2] + 13.0
+        let to = r.a.s.docs[0].layout.lines[2].segs
+        let at: f32 = 0.0
+        for g in to { if g.ink is .Link { at = g.x + g.w / 2.0 } }
+        assert at > 0.0
+        r.click(x0 + at, line)
+        assert r.a.s.docs[r.a.s.cur].path == "Two.md"
+        r.cmd('[')
+        assert r.a.s.docs[r.a.s.cur].path == "One.md"
+        r.sh.close()
+    }
+}
+
+test "every shortcut reaches its command while the page has focus" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.key(.Char { ch: '\\' }, ui.Mods { cmd: true })
+        assert !r.a.s.sidebar
+        r.key(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true })
+        assert !r.a.s.is_dark()
+        r.cmd('/')
+        assert r.a.s.panel is .Shortcuts
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.panel is .None
+        r.key(.Down, ui.Mods { opt: true })
+        assert r.text().starts_with("\n# One")
+        r.cmd('b')
+        assert r.text() != "\n# One"
+        r.cmd('w')
+        assert r.a.s.docs.len() == 0
+        r.key(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true })
+        assert r.a.s.docs.len() == 1
+        r.sh.close()
+    }
+}
+
+test "typing brackets offers notes and completes the link" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.type("[")
+        r.type("[")
+        r.type("aça")
+        assert r.a.s.complete is .Some(_)
+        r.key(.Enter, ui.Mods {})
+        assert r.text() == "[[Ação]]Second note\n"
+        r.sh.close()
+    }
+}
+
+test "a note opened before the window exists is measured again with real fonts" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let host = r.a.s.ruler.host
+        r.a.s.use_host(0)
+        r.a.s.open_note("One.md", .None)
+        r.a.s.settle()
+        let rough = r.a.s.docs[0].layout.lines[2].segs[0].w
+        r.a.s.use_host(host)
+        r.a.s.settle()
+        assert r.a.s.docs[0].layout.lines[2].segs[0].w != rough
+        r.sh.close()
+    }
+}
+
+test "opening the find field after an edit looks again" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("aaaaaa um\n")?
+        r.cmd('f')
+        r.type("um")
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.found.len() == 1 && r.a.s.panel is .None
+        // The match is no longer there, and its place is now inside a character.
+        r.cmd('a')
+        r.type("ç日本日本日本")
+        r.cmd('f')
+        assert r.a.s.panel is .Find && r.a.s.found.is_empty() && r.a.s.found_rects.is_empty()
+        r.sh.close()
+    }
+}
+
+test "random keys, clicks and commands never crash, and disk ends up matching the editor" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        put_image("${r.dir}/p.png", 40, 90)?
+        r.a.s.disk_changed()
+        let seed: u64 = 0x9E3779B97F4A7C15
+        let bits = ["![[p.png]]", "![](p.png) ", "a", "ção", " ", "[[", "]]", "**", "`", "# ", "- [ ] ", "| a | b |", "|---|---|", "```", "日本", "👩‍👩‍👧", "> ", "> [!tip] ", " /", "/t"]
+        let moves: [ui.KeyIn; 14] = [.Left, .Right, .Up, .Down, .Home, .End, .PageUp, .PageDown, .Enter, .Backspace, .Delete, .Tab, .Space, .Escape]
+        for step in 0..1500u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let dice = seed >> 24
+            let n = (dice >> 8) % 1000
+            let mods = ui.Mods { shift: dice % 3 == 0, opt: dice % 5 == 0, cmd: dice % 11 == 0 }
+            match dice % 8 {
+                0 | 1 | 2 => r.send(.Commit { text: bits[n % bits.len()].clone() })
+                3 | 4 => r.send(.Key { key: moves[n % moves.len()], mods })
+                5 => {
+                    let x = 280.0 + n.to_f32() * 0.85
+                    let y = 60.0 + ((dice >> 20) % 660).to_f32()
+                    r.send(.Down { x, y })
+                    if n % 2 == 0 { r.send(.Move { x: x + 60.0, y: y + 40.0 }) }
+                    r.send(.Up { x, y })
+                }
+                6 => {
+                    let e = COMMANDS[n % COMMANDS.len()]
+                    if !(e.cmd is .OpenVault) { r.apply(.Run(e.cmd)) }
+                }
+                _ => r.send(.Wheel { x: 700.0, y: 400.0, dy: n.to_f32() - 500.0 })
+            }
+            if step % 10 == 0 { r.frames(1); r.decode() }
+            if step % 200 == 0 { r.a.s.disk_changed() }
+            if r.a.s.docs.len() == 0 { r.a.s.open_note("Two.md", .None); r.send_tick() }
+        }
+        r.a.s.panel = .None
+        r.frames(60)
+        for i in 0..r.a.s.docs.len() {
+            let tab = i
+            r.a.s.save_doc(tab, false)
+            assert !r.a.s.docs[i].conflict
+            assert std.sys.Fs.read_text("${r.dir}/${r.a.s.docs[i].path}")? == r.a.s.docs[i].buf.text()
+        }
+        r.sh.close()
+    }
+}
+
+test "renaming shows what will change, then updates links and tabs" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.type("unsaved ")
+        r.key(.Char { ch: 'r' }, ui.Mods { cmd: true, shift: true })
+        assert r.a.s.panel is .Rename && r.a.s.query == "Two"
+        r.key(.Char { ch: 'a' }, ui.Mods { cmd: true })
+        r.type("Três")
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.panel is .Review
+        assert r.a.s.items.len() == 2 && r.a.s.items[1].label == "Two  →  Três" && r.a.s.items[1].detail == "One, line 3"
+        // Nothing is written until it is confirmed, and the rows below only inform.
+        assert std.sys.Fs.read_text("${r.dir}/One.md")?.contains("[[Two]]") && std.sys.Fs.exists("${r.dir}/Two.md")?
+        r.key(.Down, ui.Mods {})
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.panel is .Review && std.sys.Fs.exists("${r.dir}/Two.md")?
+        r.key(.Up, ui.Mods {})
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.panel is .None
+        assert !(std.sys.Fs.exists("${r.dir}/Two.md")?)
+        assert std.sys.Fs.read_text("${r.dir}/Três.md")? == "unsaved Second note\n"
+        assert std.sys.Fs.read_text("${r.dir}/One.md")?.contains("[[Três]]")
+        assert r.a.s.docs[1].path == "Três.md" && r.a.s.docs[1].title == "Três"
+        assert r.a.s.docs[0].buf.text().contains("[[Três]]") && !r.a.s.docs[0].conflict
+        // The tab goes on saving at the new path.
+        r.type("more ")
+        r.frames(60)
+        assert std.sys.Fs.read_text("${r.dir}/Três.md")?.contains("more ") && !r.a.s.docs[1].conflict
+        r.sh.close()
+    }
+}
+
+test "moving picks a folder, new or not, and dismissing changes nothing" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.key(.Char { ch: 'm' }, ui.Mods { cmd: true, shift: true })
+        assert r.a.s.panel is .MoveTo
+        r.type("past")
+        r.key(.Enter, ui.Mods {})
+        // No other note links here, so there is nothing to review.
+        assert r.a.s.panel is .None && r.a.s.docs[0].path == "Pasta/One.md"
+        r.key(.Char { ch: 'm' }, ui.Mods { cmd: true, shift: true })
+        r.type(" new / deep/")
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.docs[0].path == "new/deep/One.md" && std.sys.Fs.exists("${r.dir}/new/deep/One.md")?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.key(.Char { ch: 'r' }, ui.Mods { cmd: true, shift: true })
+        r.type("x")
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.panel is .Review
+        // One step back at a time, with the name still there.
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.panel is .Rename && r.a.s.query == "Twox"
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.panel is .None && std.sys.Fs.exists("${r.dir}/Two.md")?
+        assert std.sys.Fs.read_text("${r.dir}/new/deep/One.md")?.contains("[[Two]]")
+        r.sh.close()
+    }
+}
+
+test "a move is refused while a note has a conflict" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.type("mine ")
+        std.sys.write_text("${r.dir}/Two.md", "theirs\n")?
+        r.key(.Char { ch: 'r' }, ui.Mods { cmd: true, shift: true })
+        r.type("x")
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.docs[0].conflict && r.a.s.toast_bad && r.text().contains("mine ")
+        assert std.sys.Fs.read_text("${r.dir}/Two.md")? == "theirs\n"
+        r.key(.Backspace, ui.Mods { cmd: true, shift: true })
+        r.key(.Enter, ui.Mods {})
+        assert std.sys.Fs.exists("${r.dir}/Two.md")? && r.a.s.docs.len() == 1
+        r.sh.close()
+    }
+}
+
+test "Trash asks first, says which links break, and closes the tab" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.type("last words [[Two]] ")
+        r.key(.Backspace, ui.Mods { cmd: true, shift: true })
+        assert r.a.s.panel is .Trash && r.text().contains("last words")
+        assert r.a.s.items.len() == 2 && r.a.s.items[0].detail == "Breaks links on 1 line"
+        assert std.sys.Fs.exists("${r.dir}/Two.md")?
+        r.key(.Enter, ui.Mods {})
+        assert !(std.sys.Fs.exists("${r.dir}/Two.md")?)
+        assert std.sys.Fs.read_text("${r.dir}/.trash/gone.md")? == "last words [[Two]] Second note\n"
+        assert r.a.s.docs.len() == 1 && r.text().contains("[[Two]]") && r.a.s.vault.find("Two.md").is_none()
+        r.sh.close()
+    }
+}
+
+test "up and down pass headings, wrapped lines and tables, one row at a time" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let long = "word ".repeat(60)
+        std.sys.write_text("${r.dir}/H.md", "top\n# One\n## Two\n\n### Three\n$long\n#### Four\n| a | b |\n|---|---|\n| c | d |\n# Last\nend")?
+        r.a.s.disk_changed()
+        for zoom in [11.0f32, 16.0, 28.0] {
+            r.a.s.zoom = zoom
+            r.a.s.open_note("H.md", .None)
+            r.send_tick()
+            r.key(.Down, ui.Mods { cmd: true })
+            assert r.head().line == 11
+            let steps: u64 = 0
+            while r.head().line > 0 && steps < 60 {
+                let was = r.head()
+                r.key(.Up, ui.Mods {})
+                // The line below the heading of a table is no place for the caret.
+                assert r.head() < was && r.head().line + (if was.line == 9 { 2 } else { 1 }) >= was.line && r.head().line != 8
+                steps += 1
+            }
+            assert r.head().line == 0
+            while r.head().line < 11 && steps < 120 {
+                let was = r.head()
+                r.key(.Down, ui.Mods {})
+                assert r.head() > was && r.head().line <= was.line + (if was.line == 7 { 2 } else { 1 }) && r.head().line != 8
+                steps += 1
+            }
+            assert r.head().line == 11
+        }
+        r.sh.close()
+    }
+}
+
+test "properties fold, and folded ones are out of reach" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "---\ntitle: Olá\ntags: [a, b]\n---\n# Body\nlast"
+        std.sys.write_text("${r.dir}/P.md", text)?
+        r.a.s.disk_changed()
+        r.a.s.open_note("P.md", .None)
+        r.send_tick()
+        assert r.head().line == 4 && r.a.s.docs[0].layout.has_header()
+        assert r.a.s.docs[0].layout.lines[2].segs.len() == 3
+        r.key(.Up, ui.Mods {})
+        r.key(.Up, ui.Mods {})
+        assert r.head().line == 2 && r.a.s.docs[0].layout.lines[2].source
+        // A click on the header folds them, and the caret leaves.
+        let page = r.page()
+        let x = page.x + r.a.s.text_x(r.a.s.focus) + 20.0
+        let open_h = r.a.s.docs[0].layout.height()
+        r.click(x, page.y + PAGE_TOP + 10.0)
+        assert !r.a.s.props_open(0) && r.head().line == 4 && r.a.s.docs[0].layout.height() < open_h - 40.0
+        assert r.a.s.docs[0].layout.has_header()
+        for key in [ui.KeyIn.Up, ui.KeyIn.Left, ui.KeyIn.PageUp] {
+            r.key(key, ui.Mods {})
+            assert r.head() == (core.buffer.Pos { line: 4, col: 2 }) && r.text() == text
+        }
+        // The marker goes, and then nothing more.
+        for _ in 0..3u64 {
+            r.key(.Backspace, ui.Mods {})
+            assert r.head() == (core.buffer.Pos { line: 4, col: 0 }) && r.text() == text.replace("# Body", "Body")
+        }
+        r.cmd('z')
+        assert r.text() == text
+        r.key(.Up, ui.Mods { cmd: true })
+        r.key(.Up, ui.Mods { opt: true })
+        assert r.head().line == 4 && r.text() == text
+        r.cmd('a')
+        r.type("new")
+        assert r.text() == "---\ntitle: Olá\ntags: [a, b]\n---\nnew"
+        // Something inside them is asked for, so they open.
+        r.cmd('f')
+        r.type("OLA")
+        assert r.a.s.found.len() == 1
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.props_open(0) && r.head().line == 1
+        r.sh.close()
+    }
+}
+
+/// Quits and starts again from what was saved, through the text of the file.
+fn Rig.restart(mut r: Rig) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.a.s.keep_space()
+    let a = Spaces.decode(r.a.s.spaces.encode())
+    let .Some(v) = a.open_first() else { assert false; return }
+    r.a.s = State.start(move v, move a, false)
+    r.send_tick()
+}
+
+/// Whether the properties of the note at `path` show, opening it if need be.
+fn Rig.unfolded(mut r: Rig, path: str) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.a.s.open_note(path, .None)
+    r.send_tick()
+    assert r.a.s.docs[r.a.s.cur].path == path && r.layout().is_folded() == !r.a.s.props_open(r.a.s.cur)
+    !r.layout().is_folded()
+}
+
+priv const FOLD_PROPS: ui.Mods = ui.Mods { cmd: true, shift: true }
+priv const START_PROPS: ui.Mods = ui.Mods { cmd: true, ctrl: true }
+
+test "properties start as set, but for notes where someone folded or unfolded them" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "---\ntitle: x\n---\nbody\n"
+        for name in ["A", "B", "C", "D"] { std.sys.write_text("${r.dir}/$name.md", text)? }
+        r.a.s.disk_changed()
+        assert r.unfolded("A.md") && r.unfolded("B.md") && r.unfolded("C.md")
+        // Only the note in use folds.
+        r.key(.Char { ch: 'p' }, FOLD_PROPS)
+        assert !r.unfolded("C.md") && r.unfolded("A.md") && r.unfolded("B.md")
+        // Open again, by choice.
+        r.key(.Char { ch: 'p' }, FOLD_PROPS)
+        r.key(.Char { ch: 'p' }, FOLD_PROPS)
+        assert r.unfolded("B.md")
+        // The others follow at once, also those that open later.
+        r.key(.Char { ch: 'p' }, START_PROPS)
+        assert r.a.s.toast == "Properties start folded. This note keeps its own choice."
+        assert !r.unfolded("A.md") && r.unfolded("B.md") && !r.unfolded("C.md") && !r.unfolded("D.md")
+        // The choice outlives the tab, a restart with the note open or closed, and a new name.
+        r.apply(.CloseTab(r.a.s.tab_at("B.md") ?? 9))
+        assert r.unfolded("B.md")
+        r.restart()
+        assert !r.a.s.show_props && !r.unfolded("A.md") && r.unfolded("B.md") && !r.unfolded("C.md")
+        r.apply(.CloseTab(r.a.s.tab_at("B.md") ?? 9))
+        r.restart()
+        r.a.s.go_through(r.a.s.vault.plan_move("B.md", "Pasta/E.md")?)
+        provide { core.vault.PublishMove } { r.a.s.commit_move() }
+        r.a.s.go_through(r.a.s.vault.plan_move("C.md", "Pasta/F.md")?)
+        provide { core.vault.PublishMove } { r.a.s.commit_move() }
+        r.restart()
+        assert r.unfolded("Pasta/E.md") && !r.unfolded("Pasta/F.md")
+        r.key(.Char { ch: 'p' }, START_PROPS)
+        assert r.unfolded("Pasta/E.md") && !r.unfolded("Pasta/F.md") && r.unfolded("A.md") && r.unfolded("D.md")
+        for path in ["A.md", "Pasta/E.md", "Pasta/F.md", "D.md"] { assert std.sys.Fs.read_text("${r.dir}/$path")? == text }
+        // Without properties there is nothing to choose.
+        r.a.s.open_note("Two.md", .None)
+        r.key(.Char { ch: 'p' }, FOLD_PROPS)
+        assert r.a.s.toast == "This note has no properties" && r.a.s.docs[r.a.s.cur].props is .None
+        r.sh.close()
+    }
+}
+
+test "properties that something leads to open for now, and that is not remembered" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        std.sys.write_text("${r.dir}/A.md", "---\ntitle: x\n---\nbody\n")?
+        r.a.s.disk_changed()
+        r.a.s.start_props(false)
+        // A search result in a note that is closed, then a field.
+        r.a.s.visit("A.md", .Some(1))
+        r.send_tick()
+        assert !r.layout().is_folded() && r.head().line == 1 && r.a.s.docs[r.a.s.cur].props is .None
+        r.restart()
+        assert !r.unfolded("A.md")
+        r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, opt: true })
+        assert r.at_field() == "title/0" && !r.layout().is_folded()
+        r.key(.Escape, ui.Mods {})
+        assert !r.layout().is_folded()
+        r.apply(.CloseTab(r.a.s.cur))
+        assert !r.unfolded("A.md") && r.a.s.all_folds().is_empty()
+        // Folding what is open for now is a choice.
+        r.a.s.visit("A.md", .Some(1))
+        r.send_tick()
+        r.key(.Char { ch: 'p' }, FOLD_PROPS)
+        assert r.layout().is_folded() && r.a.s.docs[r.a.s.cur].props == .Some(false)
+        r.sh.close()
+    }
+}

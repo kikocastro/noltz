@@ -1,0 +1,132 @@
+/// Finding commands by their keys: "cmd shift f", "shift+cmd+f" or "⇧⌘F", read as a shortcut.
+namespace app
+
+/// Names for keys, and how `Entry.keys` writes them. A word that is cut short means the first that fits.
+priv const KEY_WORDS: [(str, str); 16] = [
+    ("cmd", "⌘"), ("command", "⌘"), ("shift", "⇧"), ("opt", "⌥"), ("option", "⌥"), ("alt", "⌥"), ("ctrl", "⌃"), ("control", "⌃")
+    ("enter", "↩"), ("return", "↩"), ("backspace", "⌫"), ("delete", "⌫"), ("left", "←"), ("right", "→"), ("up", "↑"), ("down", "↓")
+]
+priv const MODS: str = "⌘⇧⌥⌃"
+priv const SIGNS: str = "⌘⇧⌥⌃↩⌫←→↑↓"
+
+/// Keys that were typed as text. Without `has_key` only modifiers were, and any key goes with them.
+@derive(Copy)
+pub struct Chord { pub bind: Bind, pub has_key: bool }
+
+pub fn Chord.has_mods(c: Chord) -> bool { let m = c.bind.mods; m.cmd || m.shift || m.opt || m.ctrl }
+
+priv fn letters(q: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < q.len() {
+        let n = std.text.decode_char(q, i).len
+        out.push(q[i..i + n].clone())
+        i += n
+    }
+    out
+}
+
+/// The words and signs of `q`. `+` and `-` stand between keys, unless there is no key after them: "cmd-f" is
+/// ⌘F, "cmd-" is ⌘- and "cmd++" is ⌘+, the key that has `=`.
+priv fn pieces(q: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let all: Vec<str> = letters(q)
+    for i in 0..all.len() {
+        let c = all[i].clone()
+        let last = i + 1 == all.len()
+        let spaced = i == 0 || all[i - 1].trim().is_empty()
+        let between = c == "+" && !(last && i > 0 && all[i - 1] == "+") || c == "-" && !spaced && !last && !all[i + 1].trim().is_empty()
+        let sign = SIGNS.contains(c) || last && !between && (c == "+" || c == "-")
+        if between || sign || c.trim().is_empty() {
+            if !word.is_empty() { out.push(word.clone()); word = "" }
+            if sign { out.push(if c == "+" { "=" } else { c.clone() }) }
+        } else { word = "$word$c" }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// `q`, in lower case, as keys. `.None` if some word of it is no key, or if it has two that are not modifiers.
+pub fn read_keys(q: str) -> Option<Chord> {
+    let all = pieces(q)
+    let keys = ""
+    let (mods, others): (u64, u64) = (0, 0)
+    for i in 0..all.len() {
+        let w = all[i]
+        let sign = ""
+        if letters(w).len() == 1 { sign = w.clone() }
+        for (name, s) in KEY_WORDS {
+            // Half a word at the end, after a modifier: more is about to be typed.
+            if sign.is_empty() && (name == w || mods > 0 && i + 1 == all.len() && name.starts_with(w)) { sign = s.clone() }
+        }
+        if sign.is_empty() { return .None }
+        if MODS.contains(sign) { mods += 1 } else { others += 1 }
+        keys = "$keys$sign"
+    }
+    if mods + others == 0 || others > 1 { return .None }
+    .Some(Chord { bind: parse_keys(keys), has_key: others == 1 })
+}
+
+/// How many modifiers `keys` has beyond those of `c`. `.None` if it lacks one, or is another key.
+priv fn Chord.extra(c: Chord, keys: str) -> Option<u64> {
+    if keys.is_empty() { return .None }
+    let b = parse_keys(keys)
+    if c.has_key && b.key() != c.bind.key() { return .None }
+    let n: u64 = 0
+    let (m, w) = (b.mods, c.bind.mods)
+    for (has, want) in [(m.cmd, w.cmd), (m.shift, w.shift), (m.opt, w.opt), (m.ctrl, w.ctrl)] {
+        if want && !has { return .None }
+        if has && !want { n += 1 }
+    }
+    .Some(n)
+}
+
+/// Those of `order`, places in `COMMANDS`, whose shortcut has these keys: first the one that has no others.
+pub fn Chord.find(c: Chord, order: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in 0..4u64 { for k in order { if c.extra(COMMANDS[k].keys) == .Some(n) { out.push(k) } } }
+    out
+}
+
+/// The shortcut that `q` stands for, or "" if it stands for none.
+priv fn found(q: str) -> str {
+    let .Some(c) = read_keys(core.vault.bare(q)) else { return "" }
+    let all = c.find([k for k in 0..COMMANDS.len()])
+    if all.is_empty() { "none" } else { COMMANDS[all[0]].keys.clone() }
+}
+
+test "keys are read in words, in signs and in any order" {
+    for q in ["⇧⌘F", "⌘⇧f", "⇧ ⌘ F", "cmd shift f", "shift+cmd+f", "Shift + Command + F", "f shift cmd", "cmd-shift-f", "⇧cmd f"] { assert "$q ${found(q)}" == "$q ⇧⌘F" }
+    assert found("cmd k") == "⌘K" && found("alt up") == "⌥↑" && found("opt down") == "⌥↓" && found("option cmd 1") == "⌥⌘1"
+    assert found("cmd enter") == "⌘↩" && found("cmd return") == "⌘↩" && found("backspace") == "⇧⌘⌫" && found("cmd shift delete") == "⇧⌘⌫"
+    assert found("cmd alt left") == "⌥⌘←" && found("⌥⌘→") == "⌥⌘→" && found("control cmd [") == "⌃⌘["
+    // The signs that also stand between keys.
+    assert found("cmd-") == "⌘-" && found("cmd -") == "⌘-" && found("⌘-") == "⌘-" && found("cmd+-") == "⌘-" && found("cmd--") == "⌘-"
+    assert found("cmd++") == "⌘=" && found("⌘++") == "⌘=" && found("cmd =") == "⌘=" && found("ctrl+cmd+-") == "⌃⌘-"
+}
+
+test "what is not a shortcut is not read as one" {
+    for q in ["", " ", "+", "dark", "split right", "delete note", "cmd k f", "cmd dark", "cmd f12", "日本", "--"] { assert "$q${found(q)}" == q }
+    assert found("cmd shift q") == "none" && found("ctrl k") == "none"
+}
+
+test "every shortcut finds its own command first" {
+    for e in COMMANDS {
+        if e.keys.is_empty() { continue }
+        assert found(e.keys) == e.keys
+        let words: Vec<str> = []
+        for c in letters(e.keys) {
+            let w = c.clone()
+            for (name, s) in KEY_WORDS { if s == c { w = name.clone(); break } }
+            words.push(w)
+        }
+        assert found(std.text.join(words, " ")) == e.keys && found(std.text.join(words, "+")) == e.keys
+    }
+}
+
+test "half a word at the end is a key already" {
+    assert found("cmd sh") == found("cmd shift") && found("cmd shift en") == "⇧⌘↩" && found("cmd shift opt en") == "none" && found("cmd en") == "⌘↩" && found("cmd opt ri") == "⌥⌘→"
+    // Not without a modifier, where it is the start of a name.
+    assert found("sh") == "" && found("de") == ""
+}

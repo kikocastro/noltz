@@ -1,0 +1,114 @@
+namespace app
+
+/// What the scene drives: the app, plus the messages its input produced.
+struct Desk { s: State, inbox: Vec<Msg> = [] }
+
+struct Rig { a: Desk, w: ui.Scene<Msg>, sh: ui.Window, now: u64, dir: str }
+
+/// Stands in for macOS's `trash`: moves the file to a hidden folder beside it, never to the real Trash.
+/// `open` does nothing, so that no test starts an editor.
+layer PretendTrash: std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "/usr/bin/open" {
+            let from = cmd.args[cmd.args.len() - 1].clone()
+            let at = std.path.parent(from) ?? "/"
+            std.sys.Fs.make_dir_all("$at/.trash")?
+            std.sys.Fs.rename(from, "$at/.trash/gone.md")?
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "# Moved \"$from\" to \"$at/.trash/gone.md\"\n", stderr: "" }
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    ..
+}
+
+layer Real = { ui.WindowHost, std.sys.SystemFs, std.sys.Process.Test, PretendTrash, ui.desktop.Host.Memory }
+
+fn draw_desk(a: Desk, mut v: ui.View<Msg>) { draw(a.s, mut v) }
+
+fn keep(mut a: Desk, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    a.inbox.push(move m)
+    c
+}
+
+fn Rig.open(dir: str) -> Rig needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/Pasta")?
+    std.sys.write_text("$dir/One.md", "# One\n\nHello **world** and [[Two]].\n\n- [ ] a task\n")?
+    std.sys.write_text("$dir/Two.md", "Second note\n")?
+    std.sys.write_text("$dir/Pasta/Ação.md", "Coração\n")?
+    let s = State.new(core.vault.Vault.open(dir)?)
+    let sh = ui.Window.open(1180.0, 780.0, "test", .Dark, .Headless { scale: .Scale1x })
+    let _ = add_fonts(mut sh)
+    s.use_host(sh.host_handle())
+    // Never the clipboard of this Mac.
+    s.held_text = .Some("")
+    s.settle()
+    let r = Rig { a: Desk { s: move s }, w: ui.Scene.open<Msg>(4096, 1180.0, 780.0), sh: move sh, now: 1_000_000_000, dir: dir.clone() }
+    r.w.prefer(.Instant)
+    r.frames(3)
+    r
+}
+
+fn Rig.send(mut r: Rig, ev: ui.Input) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.w.input_with(mut r.a, ev, draw_desk, keep)
+    let got = std.mem.replace(mut r.a.inbox, [])
+    for m in move got { r.apply(move m) }
+}
+
+/// Runs one message as the app's main loop does, then the focus change it asked for.
+fn Rig.apply(mut r: Rig, move m: Msg) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let c = ui.Cmds.new<Msg>()
+    r.a.s.now_ns = r.now
+    r.a.s.update(move m, mut c)
+    provide { core.vault.PublishMove } { r.a.s.commit_move() }
+    r.a.s.settle()
+    r.w.invalidate()
+    let _ = r.w.step_host_with(r.a, mut r.sh, draw_desk)
+    while c.pop() is .Some(e) {
+        if e is .Focus { key } { r.w.input_with(mut r.a, .Focus { id: key }, draw_desk, keep) }
+    }
+}
+
+/// Lets time pass, as the runner does between events.
+fn Rig.frames(mut r: Rig, n: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    for _ in 0..n {
+        r.now += 16_666_667
+        r.a.s.now_ns = r.now
+        r.a.s.settle()
+        r.send(.Tick { now_ns: r.now })
+        let _ = r.w.step_host_with(r.a, mut r.sh, draw_desk)
+    }
+}
+
+/// The app's own timer message, which also hands the keyboard to a note opened at launch.
+fn Rig.send_tick(mut r: Rig) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.apply(.Tick)
+    r.frames(2)
+}
+
+fn Rig.key(mut r: Rig, key: ui.KeyIn, mods: ui.Mods) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.send(.Key { key, mods })
+    r.frames(2)
+}
+
+fn Rig.cmd(mut r: Rig, ch: u32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.key(.Char { ch }, ui.Mods { cmd: true })
+}
+
+fn Rig.type(mut r: Rig, text: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.send(.Commit { text: text.clone() })
+    r.frames(1)
+}
+
+fn Rig.click(mut r: Rig, x: f32, y: f32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.send(.Move { x, y })
+    r.send(.Down { x, y })
+    r.send(.Up { x, y })
+    r.frames(2)
+}
+
+/// Where the page of the pane in use is in the window.
+fn Rig.page(r: Rig) -> ui.Rect { r.w.rect_of(r.a.s.page_id()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+fn Rig.head(r: Rig) -> core.buffer.Pos { r.a.s.docs[r.a.s.cur].buf.sel.head }
+
+fn Rig.text(r: Rig) -> str { r.a.s.docs[r.a.s.cur].buf.text() }

@@ -1,0 +1,200 @@
+/// Which branch each repository in the folder is on and what changed there, as Git says on another thread. Only what
+/// is on screen is asked about, and only while the window is in front. Nothing here ever changes a repository.
+namespace app
+
+/// Questions handed over at once.
+pub const GIT_IN_FLIGHT: u64 = 16
+/// The repository of the note in use is asked this often: no event tells of a commit or another branch.
+priv const HERE_NS: u64 = 5_000_000_000
+/// The others in sight, and folders that are no repository, which may become one.
+priv const SEEN_NS: u64 = 60_000_000_000
+/// Never sooner than this after the last time, whatever changes: here, and for the others.
+priv const HERE_LEAST_NS: u64 = 1_000_000_000
+priv const SEEN_LEAST_NS: u64 = 5_000_000_000
+/// A repository gets at most one part in this many of the time of the thread.
+priv const SLOW: u64 = 20
+priv const GIT_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// `folder` in the vault at `dir`: empty or ending in `/`.
+pub struct GitJob { pub dir: str, pub folder: str, pub drafts: Option<DraftQuery> = .None }
+pub struct GitSeen { pub dir: str, pub folder: str, pub repo: Option<core.git.Repo>, pub took_ns: u64 = 0, pub listing: Option<Listing> = .None }
+
+/// When Git was asked about a folder.
+@derive(Copy) priv struct Asked { at_ns: u64, took_ns: u64 = 0, stale: bool = false, waiting: bool = true }
+
+pub struct GitShelf {
+    /// The vault that this is about.
+    priv dir: str = ""
+    /// By their top folder in the vault.
+    priv repos: Map<str, core.git.Repo> = Map.new<str, core.git.Repo>()
+    /// Every folder asked about, repository or not.
+    priv known: Map<str, Asked> = Map.new<str, Asked>()
+    priv queue: Vec<str> = []
+    /// Questions not answered yet.
+    pub busy: u64 = 0
+    priv front: bool = false
+}
+
+/// Knows nothing, but that answers are still to come.
+pub fn GitShelf.emptied(g: GitShelf) -> GitShelf { GitShelf { busy: g.busy } }
+
+/// A file was written at `path`.
+pub fn GitShelf.touched(mut g: GitShelf, path: str) {
+    let .Some(at) = g.around(path) else { return }
+    if g.known.get_cloned(at) is .Some(a) { g.known.insert(at, Asked { stale: true, ..a }) }
+}
+
+/// Anything may have changed.
+pub fn GitShelf.recheck(mut g: GitShelf) {
+    let all = g.known.values_view_mut()
+    for i in 0..all.len() { all[i].stale = true }
+}
+
+/// The repository whose top is `folder`.
+pub fn GitShelf.repo(g: GitShelf, folder: str) -> Option<view core.git.Repo> { g.repos.get_view(folder) }
+
+/// The top folder of the innermost repository that holds `path`.
+pub fn GitShelf.around(g: GitShelf, path: str) -> Option<str> {
+    if g.repos.is_empty() { return .None }
+    for up in folders_of(path) { if g.repos.contains(up) { return .Some(up.clone()) } }
+    .None
+}
+
+/// `a/b/`, `a/` and the vault itself for `a/b/c.md` and for `a/b/`.
+priv fn folders_of(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 {
+        if b[i - 1] == '/' { out.push(path[..i].clone()) }
+        i -= 1
+    }
+    out.push("")
+    out
+}
+
+/// How the note or folder at `path` changed. A repository is marked for anything in it.
+pub fn State.git_mark(s: State, path: str) -> Option<core.git.Mark> {
+    let .Some(at) = s.git.around(path) else { return .None }
+    let .Some(r) = s.git.repo(at) else { return .None }
+    if at != path { return r.mark(path) }
+    if r.changed == 0 { .None } else if r.doing is .Nothing { .Some(.Modified) } else { .Some(.Conflict) }
+}
+
+/// All there is to say of the row at `path`, for its name under the mouse. Empty if nothing is.
+pub fn State.git_words(s: State, path: str) -> str {
+    if s.git.repo(path) is .Some(r) {
+        let words: Vec<str> = [r.head.clone()]
+        for w in r.notes() { words.push(w.clone()) }
+        let far = r.ahead + r.behind > 0
+        return "${std.text.join(words, " · ")}${if far { " (as of the last fetch)" } else { "" }}"
+    }
+    if path.ends_with("/") { return "" }
+    if s.git_mark(path) is .Some(m) { m.name().clone() } else { "" }
+}
+
+/// Queues what is on screen and not known, or known for too long. The repository of the note in use goes first.
+pub fn State.want_git(mut s: State, front: bool) {
+    let dir = s.vault.folder()
+    if dir != s.git.dir { s.git = GitShelf { dir, ..s.git.emptied() } }
+    if front && !s.git.front { s.git.recheck() }
+    s.git.front = front
+    s.git.queue.clear()
+    if s.git.busy >= GIT_IN_FLIGHT { return }
+    let now = s.now_ns
+    let seen: Set<str> = Set.new()
+    let here = if s.has_doc() { folders_of(s.docs[s.cur].path) } else { [] }
+    for f in here { s.git.want(f, true, now, mut seen) }
+    if s.side_w() == 0.0 { return }
+    let from = (s.tree_scroll / TREE_ROW_H).to_u64()
+    let end = std.num.min(s.tree.len(), from + (s.win_h / TREE_ROW_H).to_u64() + 2)
+    for i in from..end {
+        for f in folders_of(s.tree[i].path) { s.git.want(f, false, now, mut seen) }
+    }
+}
+
+priv fn GitShelf.want(mut g: GitShelf, folder: str, here: bool, now: u64, mut seen: Set<str>) {
+    if !seen.insert(folder.clone()) { return }
+    if g.known.get_cloned(folder) is .Some(a) {
+        if a.waiting || !g.front { return }
+        let near = here && g.repos.contains(folder)
+        let every = if a.stale { if near { HERE_LEAST_NS } else { SEEN_LEAST_NS } } else if near { HERE_NS } else { SEEN_NS }
+        if now < a.at_ns + std.num.max(every, a.took_ns * SLOW) { return }
+    }
+    g.queue.push(folder.clone())
+}
+
+pub fn GitShelf.next_job(mut g: GitShelf, now: u64) -> Option<GitJob> {
+    if g.busy >= GIT_IN_FLIGHT { return .None }
+    let .Some(folder) = (try g.queue.remove(0)).ok() else { return .None }
+    let took_ns: u64 = if g.known.get_cloned(folder) is .Some(a) { a.took_ns } else { 0 }
+    // Not stale from here on: what changes while Git looks counts as new.
+    g.known.insert(folder.clone(), Asked { at_ns: now, took_ns })
+    g.busy += 1
+    .Some(GitJob { dir: g.dir.clone(), folder })
+}
+
+/// Takes in an answer. Returns whether it changes what the window shows.
+pub fn GitShelf.finish(mut g: GitShelf, move got: GitSeen) -> bool {
+    g.busy -= std.num.min(g.busy, 1)
+    if got.dir != g.dir { return false }
+    let .Some(a) = g.known.get_cloned(got.folder) else { return false }
+    g.known.insert(got.folder.clone(), Asked { took_ns: got.took_ns, waiting: false, ..a })
+    match got.repo {
+        .Some(r) => {
+            if g.repos.get_view(got.folder) is .Some(was) && was == r { return false }
+            g.repos.insert(got.folder.clone(), r.clone())
+            true
+        }
+        .None => g.repos.remove(got.folder).is_some()
+    }
+}
+
+// ---- Off the main thread
+
+/// Where Git is. `/usr/bin/git` is left out: on a Mac without the developer tools it opens a window that offers to
+/// install them.
+pub fn find_git() -> Option<str> needs { std.sys.Fs } {
+    for at in ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/Library/Developer/CommandLineTools/usr/bin/git", "/Applications/Xcode.app/Contents/Developer/usr/bin/git", "/run/current-system/sw/bin/git"] {
+        if std.sys.Fs.exists(at) ?? false { return .Some(at.clone()) }
+    }
+    .None
+}
+
+/// Looks at one folder, with the Git at `program`.
+pub fn ask(program: Option<str>, job: GitJob) -> GitSeen needs { std.sys.Fs, std.sys.Process } {
+    if job.drafts is .Some(q) {
+        return GitSeen { dir: job.dir.clone(), folder: job.folder.clone(), repo: .None, listing: .Some(list_checkouts(program, job.dir, q)) }
+    }
+    let began = std.perf.now_ns()
+    let repo = look(program, job)
+    GitSeen { dir: job.dir.clone(), folder: job.folder.clone(), repo, took_ns: std.perf.now_ns() - began }
+}
+
+priv fn look(program: Option<str>, job: GitJob) -> Option<core.git.Repo> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(git) = program else { return .None }
+    let place = core.git.Place { top: "", store: "" }
+    let inside = ""
+    if job.folder.is_empty() {
+        // The vault may be a folder of a repository.
+        let .Some(got) = core.git.around(job.dir) else { return .None }
+        place = got.0.clone()
+        inside = got.1.clone()
+    } else {
+        let .Some(got) = core.git.at("${job.dir}/${job.folder[..job.folder.len() - 1]}") else { return .None }
+        place = got
+    }
+    let .Some(status) = review_status(git, place.top, true) else { return .None }
+    .Some(core.git.Repo.of(status, place, place.trunk(), place.doing(), job.folder, inside))
+}
+
+/// Answers until `jobs` is closed.
+pub fn ask_all(jobs: std.sync.Channel<GitJob>, told: std.sync.Channel<GitSeen>) needs { std.sys.Fs, std.sys.Process } {
+    let program = find_git()
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
+        // Quitting does not wait for the rest.
+        if jobs.is_closed() { return }
+        let _ = told.send(ask(program, job))
+    }
+}

@@ -1,0 +1,37 @@
+/// Writing keys back into a block changes their lines and no others.
+namespace core.mindmap
+
+priv fn put(text: str, keys: Vec<(str, str)>) -> str {
+    match set_keys(text.split("\n"), keys) { .Some(x) => std.text.join(x, "\n"), .None => "refused" }
+}
+
+test "a key is replaced, added or taken out where it stands" {
+    let t = "title: a # b\nheight: 900 # tall\nlevels:\n  - { id: x }\n\n# end\n"
+    assert put(t, [("height", " 400")]) == t.replace("900", "400")
+    assert put(t, [("width", " 80%")]) == t.replace("# tall\n", "# tall\nwidth: 80%\n")
+    assert put(t, [("height", "")]) == t.replace("height: 900 # tall\n", "")
+    assert put(t, [("activeView", text_yaml("Ação: 1"))]) == t.replace("{ id: x }\n", "{ id: x }\nactiveView: \"Ação: 1\"\n")
+    // Not the key of the same name further in.
+    let deep = "gantt:\n  height: 3\nlevels: []"
+    assert put(deep, [("height", " 4")]) == "$deep\nheight: 4"
+    assert put("  title: a\n  levels: []", [("height", " 4")]) == "  title: a\n  height: 4\n  levels: []"
+}
+
+test "a list as far left as its key goes with it" {
+    let t = "views:\n- name: a\n  filters: {}\n- name: b\nactiveView: a\nlevels: []"
+    assert put(t, [("views", ""), ("activeView", "")]) == "levels: []"
+}
+
+test "a block that is one line of braces is left alone" {
+    assert put("{ title: a, levels: [] }", [("height", " 4")]) == "refused"
+    assert put("title: [", [("height", " 4")]) == "refused"
+}
+
+test "views read back as they were, whatever their names" {
+    for name in ["a", "sport · high", "true", "12", "a: b", "#x", "- y", "it's \"q\"", "", " lead", "2026-01-01", "null", "é\\n", "[z]", "x, y", "tab\tbed"] {
+        let v = View { name: name.clone(), filters: [Picked { prop: "kind", values: [name.clone(), "home"] }], closed: ["plan/goals/Água.md"], mode: .Some(.Gantt), rest: [Pair { key: "note", value: .Text("mine") }] }
+        let text = put("title: t\nlevels:\n  - { id: x, from: y }", [("views", views_yaml([v.clone(), v.clone()])), ("activeView", text_yaml(name))])
+        let c = read(text)?
+        assert c.views.len() == 2 && c.views[1] == v && c.active == name
+    }
+}

@@ -1,0 +1,254 @@
+/// Properties: what is read, and that every edit changes only the bytes it has to.
+namespace core.props
+
+priv fn read_all(text: str) -> Vec<Prop> { read_text(text) }
+
+/// Each property as `name=kind:values`.
+priv fn show(text: str) -> str {
+    let out: Vec<str> = []
+    for p in read_all(text) {
+        let k = match p.kind { .Text => "text", .Number => "number", .Date => "date", .Check => "check", .List => "list", .Raw => "raw" }
+        let v = std.text.join([i.text.clone() for i in p.items], "|")
+        out.push("${p.name}=$k:$v")
+    }
+    std.text.join(out, " ; ")
+}
+
+priv fn one(line: str) -> str { show("---\n$line\n---\n") }
+
+/// The note after the edit that `make` asks for on property `name`; "-" if it asks for none.
+priv fn after(text: str, name: str, make: |core.buffer.Buffer, Prop| -> Option<Edit>) -> str {
+    let b = core.buffer.Buffer.from_text(text)
+    let props = read(b, end_of(b))
+    let .Some(i) = find(props, name) else { return "no $name" }
+    let .Some(e) = make(b, props[i]) else { return "-" }
+    let _ = b.splice(e.from, e.to, e.text)
+    let out = b.text()
+    let _ = b.undo()
+    assert b.text() == text
+    out
+}
+
+priv fn set_line(line: str, text: str) -> str {
+    let name = line[..line.find(":") ?? 0].clone()
+    let got = after("---\n$line\n---\n", name) { b, p => set(b, p, 0, text) }
+    if got == "-" { return got }
+    got[4..got.len() - 5].clone()
+}
+
+priv fn add_to(list: str, text: str) -> str { after("---\ntags:$list\n---\n", "tags") { b, p => add(b, p, text) } }
+
+priv fn less(list: str, k: u64) -> str { after("---\ntags:$list\n---\n", "tags") { b, p => remove(b, p, k) } }
+
+priv fn typed(text: str) -> str { line_for(text) ?? "-" }
+
+/// The note with a property added while the caret was on its last line, where it has to stay.
+priv fn put(text: str) -> str {
+    let b = core.buffer.Buffer.from_text(text)
+    let .Some(e) = insert(b, end_of(b), "x: 1") else { return "-" }
+    b.set_caret(core.buffer.Pos { line: b.line_count(), col: 0 }, false)
+    let left = b.line_count() - b.sel.head.line
+    let _ = b.splice(e.from, e.to, e.text)
+    assert b.line_count() - b.sel.head.line == left
+    b.text()
+}
+
+test "values are read with their kind" {
+    assert one("title: Olá mundo  # said so") == "title=text:Olá mundo"
+    assert one("n: 42") == "n=number:42" && one("n: -3.5") == "n=number:-3.5" && one("n: 007") == "n=text:007" && one("n: 1.") == "n=text:1."
+    assert one("d: 2026-02-28") == "d=date:2026-02-28" && one("d: 2026-02-29") == "d=text:2026-02-29"
+    assert one("d: 2026-12-30T09:30") == "d=date:2026-12-30T09:30" && one("d: 2026-12-30 24:00") == "d=text:2026-12-30 24:00"
+    assert one("done: true") == "done=check:true" && one("done: \"true\"") == "done=text:true" && one("done: yes") == "done=text:yes"
+    assert one("empty:") == "empty=text:" && one("empty:   # why") == "empty=text:" && one("empty: ~") == "empty=text:"
+    assert one("url: https://x.y/#a") == "url=text:https://x.y/#a"
+    assert one("up: \"[[Home]]\"") == "up=text:[[Home]]"
+    assert one(r#"q: "say \"hi\" \\ \u00e9""#) == r#"q=text:say "hi" \ é"#
+    assert one("q: 'it''s'") == "q=text:it's"
+    assert one("two words: x") == "two words=text:x" && one("a:b: c") == "a:b=text:c"
+}
+
+test "lists are read in both forms" {
+    assert one("tags: [guide, \"a, b\", ação ] # c") == "tags=list:guide|a, b|ação"
+    assert one("tags: []") == "tags=list:" && one("tags: [a,]") == "tags=list:a" && one("tags:") == "tags=list:"
+    assert one("tags:\n- a\n- 'b: c'") == "tags=list:a|b: c"
+    assert one("tags: # c\n  - a # x\n\n  # y\n  - b\nn: 1") == "tags=list:a|b ; n=number:1"
+}
+
+test "what is not understood stays raw" {
+    for line in ["a: {b: 1}", "a: [[Home]]", "a: [b, [c]]", "a: [b", "a: [b,,c]", "a: |", "a: >-", "a: &x 1", "a: *x", "a: !t 1", "a: b: c", "a: \"b", "a: \"b\" c", r#"a: "b\n""#, "a: 'b'c", "a: [b: c]", "a: @x", "a: - b", r#"a: "\ud800""#, "a: x\ty"] {
+        assert one(line) == "a=raw:"
+    }
+    assert one("a:\n  b: 1\n  c: 2\nd: 1") == "a=raw: ; d=number:1"
+    assert one("a: one\n- two\nd: 1") == "a=raw: ; d=number:1"
+    assert one("a: one\n  two\nd: 1") == "a=raw: ; d=number:1"
+    assert one("a: |\n  # not a comment\n\n  x: 1\nd: 1") == "a=raw: ; d=number:1"
+    assert one("a:\n  - b: 1\n    c: 2") == "a=raw:" && one("a:\n  - b\n - c") == "a=raw:" && one("a:\n  -") == "a=raw:" && one("a:\n\t- b") == "a=raw:"
+    assert one("\"q\": 1") == "=raw:" && one("? x") == "=raw:" && one("- x") == "=raw:" && one("just words") == "=raw:"
+    assert one("# note: x\n\n") == ""
+}
+
+test "properties need both dashed lines at the very top" {
+    assert show("") == "" && show("---") == "" && show("---\na: 1\n") == "" && show("\n---\na: 1\n---") == "" && show("----\na: 1\n---") == ""
+    assert show("---\n---") == "" && show("--- \r\na: 1\r\n---\r\nb: 2\r\n---") == "a=number:1"
+    assert show("---\na: 1\n ---\nb: 2\n---") == "a=raw: ; b=number:2"
+    let b = core.buffer.Buffer.from_text("---\na: 1\n---\nx")
+    assert end_of(b) == 3 && end_of(core.buffer.Buffer.from_text("x")) == 0 && end_of(core.buffer.Buffer.from_text("---\nx")) == 0
+    let p = read(b, 3)
+    assert p[0].line == 1 && p[0].to == 2 && p[0].items[0] == (Item { line: 1, start: 3, end: 4, text: "1" })
+    assert find(p, "a") == .Some(0) && find(p, "b") == .None && read(b, 0).is_empty() && read(b, 99).is_empty()
+}
+
+test "setting a value keeps everything around it" {
+    assert set_line("a:   b   # c", "d") == "a:   d   # c"
+    assert set_line("a: \"b\" # c", "say \"x\" \\") == r#"a: "say \"x\" \\" # c"#
+    assert set_line("a: 'b'", "it's") == "a: 'it''s'"
+    assert set_line("a:", "x") == "a: x" && set_line("a:  # c", "x") == "a: x  # c" && set_line("a: ", "x") == "a: x "
+    assert set_line("a: ~", "x") == "a: x" && set_line("a: b # c", "") == "a:  # c" && set_line("a: 'b'", "") == "a: ''"
+    assert set_line("a: b", "b") == "-" && set_line("a: \"b\"", " b ") == "-" && set_line("a: ~", "") == "-" && set_line("a:", " ") == "-"
+    assert set_line("a: b", "x\r\ny\tz") == "a: x  y z"
+    assert set_line("tags: [a, b]", "c, d") == "tags: [\"c, d\", b]"
+}
+
+test "values are quoted when YAML needs it" {
+    for v in ["a: b", "a:", "x #y", "#y", "- a", "-", "[a", "{a", "*a", "&a", "!a", "|", ">", "%a", "@a", "`a", "? a", "true", "No", "null", "~", "---", "[[Home]]", "'a", "\"a"] {
+        let want = v.replace("\"", "\\\"")
+        assert set_line("a: b", v) == "a: \"$want\""
+    }
+    for v in ["-a", "a#b", "a:b", "https://x.y/z", "42", "2026-01-02", "it's", "a, b", "ação", "a - b"] { assert set_line("a: b", v) == "a: $v" }
+    // An empty value has no kind yet, and a checkbox stays one.
+    assert set_line("a:", "true") == "a: true" && set_line("a: false", "true") == "a: true"
+}
+
+test "a checkbox keeps its spelling" {
+    assert after("---\na: True # c\n---\n", "a") { b, p => toggle(b, p) } == "---\na: False # c\n---\n"
+    assert after("---\na: false\n---\n", "a") { b, p => toggle(b, p) } == "---\na: true\n---\n"
+    assert after("---\na: x\n---\n", "a") { b, p => toggle(b, p) } == "-"
+    let p = read_all("---\na: TRUE\nb: false\nc: x\n---\n")
+    assert p[0].is_on() && !p[1].is_on() && !p[2].is_on()
+}
+
+test "items are added the way the list is written" {
+    assert add_to("", "a") == "---\ntags: [a]\n---\n" && add_to(" # c", "a") == "---\ntags: [a] # c\n---\n"
+    assert add_to(" []", "a") == "---\ntags: [a]\n---\n" && add_to(" [a, b,] # c", "x, y") == "---\ntags: [a, b, \"x, y\",] # c\n---\n"
+    assert add_to("\n  -  a # c\n  # d", "b") == "---\ntags:\n  -  a # c\n  -  b\n  # d\n---\n"
+    assert add_to(" [a]", " ") == "-"
+    assert after("---\na: b\n---\n", "a") { b, p => add(b, p, "c") } == "-"
+    // Line endings: the new line gets the note's, the others keep theirs.
+    assert after("---\r\ntags:\r\n- a\n- b\r\n---\r\n", "tags") { b, p => add(b, p, "c") } == "---\r\ntags:\r\n- a\n- b\r\n- c\r\n---\r\n"
+}
+
+test "items are removed with nothing else" {
+    assert less(" [a, b , c]", 0) == "---\ntags: [b , c]\n---\n" && less(" [a, b , c]", 1) == "---\ntags: [a , c]\n---\n" && less(" [a, b , c]", 2) == "---\ntags: [a, b]\n---\n"
+    assert less(" [ a, ]", 0) == "---\ntags: []\n---\n" && less(" [a, b,]", 1) == "---\ntags: [a,]\n---\n" && less(" [a]", 1) == "-"
+    assert less("\n- a\n# x\n- b", 0) == "---\ntags:\n# x\n- b\n---\n" && less("\n- a\n# x\n- b", 1) == "---\ntags:\n- a\n# x\n---\n"
+    assert less(" # c\n# d\n- a", 0) == "---\ntags: [] # c\n# d\n---\n"
+    assert after("---\r\nt: \n# x\r\n- a\n---\r\n", "t") { b, p => set(b, p, 0, "") } == "---\r\nt: [] \n# x\n---\r\n"
+}
+
+test "dates step over months, years and leap days, and keep their time" {
+    assert step_date("2026-12-31", true) == .Some("2027-01-01") && step_date("2027-01-01", false) == .Some("2026-12-31")
+    assert step_date("2028-02-28", true) == .Some("2028-02-29") && step_date("2100-03-01T08:00", false) == .Some("2100-02-28T08:00")
+    assert step_date("9999-12-31", true) == .None && step_date("0000-01-01", false) == .None && step_date("soon", true) == .None
+    assert is_date("2026-12-30T09:30:59") && !is_date("2026-12-30T09:30:60") && !is_date("2026-13-01") && !is_date("2026-1-1") && !is_date("")
+}
+
+test "a typed line becomes a property" {
+    assert typed("due") == "due:" && typed(" due : ") == "due:" && typed("due: 2026-01-02") == "due: 2026-01-02" && typed("done: true") == "done: true"
+    assert typed("tags: [a, b]") == "tags: [a, b]" && typed("up: [[Home]]") == "up: \"[[Home]]\"" && typed("a: b: c") == "a: \"b: c\"" && typed("a: b #c") == "a: \"b #c\""
+    for bad in ["", " ", "- a", "#a", "a #b", "---", "[a]", ": x", "\"a\": b", "<<: a"] { assert typed(bad) == "-" }
+}
+
+test "a property is added after the others, or with new dashed lines" {
+    assert put("---\r\na: 1\r\n---\r\nb") == "---\r\na: 1\r\nx: 1\r\n---\r\nb" && put("---\n---") == "---\nx: 1\n---"
+    assert put("") == "---\nx: 1\n---\n" && put("# T\n") == "---\nx: 1\n---\n# T\n" && put("---\na: 1") == "---\nx: 1\n---\n---\na: 1"
+    assert put("\u{FEFF}a") == "-"
+}
+
+priv const BITS: [str; 34] = [
+    "a", "b c", "ação", "日本", "👩‍👩‍👧", " ", "  ", "\t", ":", ": ", " #", "#", "-", "- ", ",", "[", "]", "{", "}", "\"", "'", "\\", "true", "null", "~"
+    "2026-12-30", "42", "tags:", "k: ", "|", "\n", "\r\n", "\n- ", "\n  - ",
+]
+
+priv fn noise(mut t: std.Tape, most: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(most + 1) { out.push(BITS[t.pick(34)]) }
+    out
+}
+
+priv const LINES: [str; 12] = [
+    "title: Olá # c", "q: \"a \\\" b\"", "s: 'it''s'", "n: 1", "done: false", "due: 2026-12-31", "tags: [a, \"b, c\" ,d]", "tags:", "l:\n  - a # x\n\n  - 'b'", "m:\n  x: 1"
+    "e:   # c", "t: |\n  text\n  # more",
+]
+
+/// What a property says, without where it is.
+priv fn said(p: Prop) -> (str, Vec<str>) { (p.name.clone(), [i.text.clone() for i in p.items]) }
+
+test "random edits change one property and read back as asked" (seed: u64, mut t: std.Tape) {
+    for _ in 0..30 {
+        let eol = if t.bool() { "\n" } else { "\r\n" }
+        let head = "---\n"
+        for _ in 0..t.pick(6) {
+            head.push(if t.pick(4) == 0 { noise(mut t, 5) } else { LINES[t.pick(12)].clone() })
+            head.push("\n")
+        }
+        let body = noise(mut t, 6)
+        let text = "$head---\n$body".replace("\r\n", "\n").replace("\n", eol)
+        let b = core.buffer.Buffer.from_text(text)
+        for _ in 0..8 {
+            let end = end_of(b)
+            let props = read(b, end)
+            assert props == read_text(b.text())
+            if props.is_empty() { break }
+            let i = t.pick(props.len())
+            let want = noise(mut t, 4)
+            let k = t.pick(props[i].items.len() + 1)
+            let was = b.text()
+            let texts = said(props[i]).1
+            let made = match t.pick(4) {
+                0 => add(b, props[i], want)
+                1 => remove(b, props[i], k)
+                2 => toggle(b, props[i])
+                _ => set(b, props[i], k, want)
+            }
+            let .Some(e) = move made else { continue }
+            assert !(props[i].kind is .Raw)
+            let _ = b.splice(e.from, e.to, e.text)
+            let now = read(b, end_of(b))
+            // The other properties hold what they held.
+            assert now.len() == props.len()
+            for j in 0..now.len() { if j != i { assert said(now[j]) == said(props[j]) && now[j].kind == props[j].kind } }
+            assert !(now[i].kind is .Raw) && now[i].name == props[i].name
+            if props[i].kind is .List { assert now[i].kind is .List }
+            let fresh = said(now[i]).1
+            if props[i].kind is .List {
+                let n = std.num.min(texts.len(), fresh.len())
+                assert std.num.max(texts.len(), fresh.len()) - n <= 1
+            } else {
+                // `tags: a` without its value is an empty list.
+                assert fresh.len() == 1 || (now[i].kind is .List && fresh.is_empty())
+            }
+            // Undo gives back every byte.
+            let done = b.text()
+            let _ = b.undo()
+            assert b.text() == was
+            let _ = b.redo()
+            assert b.text() == done
+        }
+    }
+}
+
+test "any text at all can be a value and comes back" (seed: u64, mut t: std.Tape) {
+    for _ in 0..60 {
+        let want = clean(noise(mut t, 6))
+        if want.is_empty() { want = "- : #" }
+        for line in ["v: '-'", "v: \"-\"", "v:", "v: [-1, y]", "v:\n  - -1\n  - y", "v: -1"] {
+            let b = core.buffer.Buffer.from_text("---\n$line\n---\n")
+            let props = read(b, end_of(b))
+            if set(b, props[0], 0, want) is .Some(e) { let _ = b.splice(e.from, e.to, e.text) }
+            let now = read(b, end_of(b))
+            assert now.len() == 1 && now[0].items.len() == props[0].items.len() && now[0].items[0].text == want
+        }
+        let typed = read_text("---\n${line_for("v: $want") ?? ""}\n---\n")
+        assert typed.len() == 1 && !(typed[0].kind is .Raw)
+    }
+}

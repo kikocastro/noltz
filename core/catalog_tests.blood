@@ -1,0 +1,19 @@
+namespace core.catalog
+
+test "catalog retains the exact folder boundary and both overview candidates" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let v = core.vault.Vault.open(t.path())?
+        for path in ["A/B/README.md", "AB/x.md", "A/Index.md", "A/README.md", "One.md"] { let _ = v.create(path)? }
+        let c = build(v)
+        assert c.folders == ["A", "A/B", "AB"]
+        assert c.note_count == 5 && c.names.len() == 8 && c.paths.len() == 8
+        assert c.names[6] == "b" && c.paths[6] == "/a/b/"
+        assert c.children.get_cloned("") == .Some(["A/", "AB/"])
+        assert c.overviews("A/") == [1, 2] && c.overviews("AB/").is_empty()
+        assert c.overviews("A/B/") == [0] && c.files.get_cloned("") == .Some([4])
+        let _ = v.create("Zero.md")?
+        assert v.generation > c.generation
+    }
+}

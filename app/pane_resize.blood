@@ -1,0 +1,179 @@
+/// Adjacent panes share the space left after separators and minimum sizes.
+/// None addresses columns. Some(c) addresses just the rows in column c.
+namespace app
+
+@derive(Copy, Eq)
+pub struct PaneEdge { pub col: Option<u64>, pub at: u64, pub first: u64, pub second: u64 }
+
+@derive(Copy)
+pub struct PaneSizer {
+    pub edge: PaneEdge
+    pub start: f32
+    pub original: f32
+    pub total: f32
+    pub unit: f32
+    pub first: f32
+}
+
+@derive(Copy)
+pub enum PaneResizeMsg { Down(PaneEdge, f32), Move(f32), Up, Cancel, Balance(PaneEdge) }
+
+priv fn State.pane_weight(s: State, col: Option<u64>, i: u64) -> f32 {
+    if s.sizing_panes is .Some(d) && d.edge.col == col {
+        if i == d.edge.at { return d.first }
+        if i == d.edge.at + 1 { return d.total - d.first }
+    }
+    if col is .Some(c) { s.cols[c].panes[i].weight } else { s.cols[i].weight }
+}
+
+priv fn State.axis(s: State, col: Option<u64>) -> (u64, f32, f32) {
+    if col is .Some(c) { (s.cols[c].panes.len(), s.win_h - STATUS_H, MIN_PANE_H) }
+    else { (s.cols.len(), s.win_w - s.side_w() - s.links_w(), MIN_PANE_W) }
+}
+
+priv fn State.unit(s: State, col: Option<u64>) -> f32 {
+    let (n, room, minimum) = s.axis(col)
+    let free = room - (minimum + 1.0) * n.to_f32() + 1.0
+    if free <= 0.0 { return 0.0 }
+    let sum = 0.0f32
+    for i in 0..n { sum += s.pane_weight(col, i) }
+    if sum > 0.0 { free / sum } else { 0.0 }
+}
+
+/// Compute origin and size together. A temporary lack of room gives equal
+/// shares without changing saved weights. No allocations on the layout path.
+fn State.pane_extent(s: State, col: Option<u64>, i: u64) -> (f32, f32) {
+    let (n, room, minimum) = s.axis(col)
+    if n == 1 { return (0.0, room) }
+    let unit = s.unit(col)
+    if unit <= 0.0 {
+        let span = (room + 1.0) / n.to_f32()
+        return (i.to_f32() * span, span - 1.0)
+    }
+    let start = 0.0f32
+    for k in 0..i { start += minimum + unit * s.pane_weight(col, k) + 1.0 }
+    (start, minimum + unit * s.pane_weight(col, i))
+}
+
+fn State.can_size_panes(s: State) -> bool {
+    !s.home && !s.drawer && s.panel is .None && s.context.is_none() && s.sizing_files.is_none() &&
+        (s.cols.len() > 1 || (s.cols.len() == 1 && s.cols[0].panes.len() > 1))
+}
+
+priv fn State.edge(s: State, col: Option<u64>, i: u64) -> PaneEdge {
+    if col is .Some(c) {
+        PaneEdge { col, at: i, first: s.cols[c].panes[i].id, second: s.cols[c].panes[i + 1].id }
+    } else { PaneEdge { col, at: i, first: s.cols[i].id, second: s.cols[i + 1].id } }
+}
+
+/// A close, a split or a workspace switch can retire a captured divider.
+fn State.valid_edge(s: State, edge: PaneEdge) -> bool {
+    if edge.col is .Some(c) && c >= s.cols.len() { return false }
+    let (n, _, _) = s.axis(edge.col)
+    n > 1 && edge.at < n - 1 && s.edge(edge.col, edge.at) == edge
+}
+
+priv fn State.keep_weights(mut s: State, e: PaneEdge, first: f32, second: f32) {
+    if !s.valid_edge(e) { return }
+    if first == s.pane_weight(e.col, e.at) && second == s.pane_weight(e.col, e.at + 1) { return }
+    if e.col is .Some(c) {
+        s.cols[c].panes[e.at].weight = first
+        s.cols[c].panes[e.at + 1].weight = second
+    } else {
+        s.cols[e.at].weight = first
+        s.cols[e.at + 1].weight = second
+    }
+    s.spaces.changes += 1
+}
+
+fn State.size_panes(mut s: State, m: PaneResizeMsg) {
+    s.drop_tip()
+    if !s.can_size_panes() { s.sizing_panes = .None; return }
+    match m {
+        .Down(e, start) => {
+            if !s.valid_edge(e) { return }
+            let unit = s.unit(e.col)
+            if unit <= 0.0 { return }
+            let first = s.pane_weight(e.col, e.at)
+            let total = first + s.pane_weight(e.col, e.at + 1)
+            s.sizing_panes = .Some(PaneSizer { edge: e, start, original: first, total, unit, first })
+        }
+        .Move(at) => if s.sizing_panes is .Some(d) {
+            // Keep a positive share on both sides, even if the other pane later closes.
+            let low = std.num.min(std.num.max(0.00001, d.total * 0.000001), d.total * 0.5)
+            let first = std.num.clamp(d.original + (at - d.start) / d.unit, low, d.total - low)
+            s.sizing_panes = .Some(PaneSizer { first, ..d })
+        }
+        .Up => if std.mem.replace(mut s.sizing_panes, .None) is .Some(d) && d.first != d.original {
+            s.keep_weights(d.edge, d.first, d.total - d.first)
+        }
+        .Cancel => s.sizing_panes = .None
+        .Balance(e) => {
+            s.sizing_panes = .None
+            if !s.valid_edge(e) { return }
+            let half = (s.pane_weight(e.col, e.at) + s.pane_weight(e.col, e.at + 1)) * 0.5
+            s.keep_weights(e, half, half)
+        }
+    }
+}
+
+fn State.resize_cursor(s: State) -> ui.PointerCursor {
+    if s.sidebar_cursor() || s.sizing_cols.is_some() { return .ResizeEW }
+    if s.can_size_panes() {
+        if s.sizing_panes is .Some(d) { return if d.edge.col.is_some() { .ResizeNS } else { .ResizeEW } }
+    }
+    // A pane divider or a table's column.
+    if s.panel is .None && s.context.is_none() && s.tip is .Some(t) { return t.cursor }
+    .Default
+}
+
+fn draw_pane_edges(s: State, p: Palette, side: f32, mut v: ui.View<Msg>) {
+    for c in 0..s.cols.len() {
+        if s.cols[c].panes.len() > 1 && s.unit(.Some(c)) > 0.0 {
+            for r in 1..s.cols[c].panes.len() {
+                let b = s.pane_box(s.cols[c].panes[r].id)
+                let rect = ui.Rect { x: side + b.x + 5.0, y: b.y - 5.0, w: std.num.max(1.0, b.w - 10.0), h: 10.0 }
+                draw_pane_edge(s, p, s.edge(.Some(c), r - 1), rect, mut v)
+            }
+        }
+    }
+    if s.cols.len() > 1 && s.unit(.None) > 0.0 {
+        for c in 1..s.cols.len() {
+            let b = s.pane_box(s.cols[c].panes[0].id)
+            let rect = ui.Rect { x: side + b.x - 5.0, y: 0.0, w: 10.0, h: s.win_h - STATUS_H }
+            draw_pane_edge(s, p, s.edge(.None, c - 1), rect, mut v)
+        }
+    }
+}
+
+priv fn draw_pane_edge(s: State, p: Palette, e: PaneEdge, rect: ui.Rect, mut v: ui.View<Msg>) {
+    let rows = e.col.is_some()
+    let name = if e.col is .Some(c) { "Resize rows ${e.at + 1} and ${e.at + 2} in column ${c + 1}" }
+               else { "Resize columns ${e.at + 1} and ${e.at + 2}" }
+    let hint = "Double-click to balance"
+    let cursor: ui.PointerCursor = if rows { .ResizeNS } else { .ResizeEW }
+    let active = s.sizing_panes is .Some(d) && d.edge == e
+    let hot = s.has_tip(name, hint)
+    let place = v.style(ui.Style { pad: ui.Insets { left: rect.x, top: rect.y, right: 0.0, bottom: 0.0, specified: true } })
+    v.col_at(if rows { "rowSplitter" } else { "columnSplitter" }, e.second, ui.Box { w: .Hug, h: .Hug, style: place }) { mut v =>
+        v.stack("edge", ui.Box { w: .Fixed { pt: rect.w }, h: .Fixed { pt: rect.h } }) { mut v =>
+            if active || hot {
+                let ink = if active { p.accent } else { p.accent.with_alpha(0.65) }
+                if rows { mark(mut v, 0.0, 4.0, rect.w, 2.0, ink, 0.0) }
+                else { mark(mut v, 4.0, 0.0, 2.0, rect.h, ink, 0.0) }
+            }
+        }
+        v.describe_label("$name. $hint.")
+        v.on_input_masked(tip_mask().with(.Down).with(.Up).with(.Cancel)) { move event =>
+            let at = if rows { event.rect.y + event.y } else { event.rect.x + event.x }
+            match event.kind {
+                .Down { button: .Left, clicks } => if clicks == 2 { .Send(.ResizePanes(.Balance(e))) } else { .Send(.ResizePanes(.Down(e, at))) }
+                .Move => if active { .Send(.ResizePanes(.Move(at))) } else { tip_input(hot, name, hint, event, cursor) }
+                .Up { button: .Left, .. } => .Send(.ResizePanes(.Up))
+                .Cancel => .Send(.ResizePanes(.Cancel))
+                .Leave => tip_input(hot, name, hint, event, cursor)
+                _ => .Pass
+            }
+        }
+    }
+}

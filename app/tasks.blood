@@ -1,0 +1,98 @@
+/// Tasks on the page: what the character in a box means, and how each kind of status looks.
+namespace app
+
+/// What Noltz knows about the tasks of the vault.
+pub struct TaskShelf {
+    pub settings: core.tasks.Settings = core.tasks.Settings.defaults()
+    /// Why the plugin's settings can't be used; empty if they can.
+    pub trouble: str = ""
+    /// The vault these are from, and whether to read them again.
+    pub root: str = ""
+    pub recheck: bool = false
+    /// The tasks of every note, read when the first list is asked for.
+    pub index: core.tasks.Index = core.tasks.Index {}
+    /// `State.news` and the day when the index was last looked at.
+    pub news: u64 = 0
+    pub today: Option<i64> = .None
+    /// The tasks in `Panel.TaskList`.
+    pub picks: Vec<TaskSpot> = []
+    /// Goes up when a list may have another answer. 0: nothing was read yet.
+    pub no: u64 = 0
+}
+
+/// Reads the plugin's settings when the vault is new here or something in it changed.
+pub fn State.settle_tasks(mut s: State) needs { std.sys.Fs } {
+    let root = s.vault.folder()
+    if s.tasks.root == root && !s.tasks.recheck { return }
+    if s.tasks.root != root { s.tasks = TaskShelf {} }
+    s.tasks.root = root
+    s.tasks.recheck = false
+    match try core.tasks.Settings.read(s.vault) {
+        .Ok(got) => s.tasks.take_settings(got, "")
+        // The page still needs statuses. Whatever else needs the settings shows the trouble.
+        .Err(core.tasks.BadSettings { why }) => s.tasks.take_settings(core.tasks.Settings.defaults(), why)
+    }
+}
+
+/// Other settings can make tasks of other lines, so the index starts again.
+priv fn TaskShelf.take_settings(mut t: TaskShelf, move got: core.tasks.Settings, trouble: str) {
+    if t.settings == got && t.trouble == trouble { return }
+    t.settings = got
+    t.trouble = trouble.clone()
+    t.index = core.tasks.Index {}
+    t.news = 0
+}
+
+/// Moves the task on line `n` of the note in use on to its next status, also in read mode. Another line becomes
+/// a task.
+pub fn State.toggle_task(mut s: State, n: u64) needs { ui.WindowHost } {
+    let i = s.cur
+    s.unlock(i)
+    let c = if s.docs[i].layout.lines[n].kind.block is .Task(symbol) { s.docs[i].buf.set_status(n, s.tasks.settings.status(symbol).next) }
+        else { s.docs[i].buf.toggle_task(n) }
+    if s.docs[i].reading { s.changed(c) } else { s.edited(c) }
+    s.note_tick(n)
+}
+
+/// The colour of the words of a task: quiet once there is nothing left to do.
+priv fn task_ink(s: State, kind: core.md.Line, ink: Ink) -> Ink {
+    if ink is .Text && kind.block is .Task(c) && c != ' ' && s.tasks.settings.status(c).kind is .Done | .Cancelled { .Muted } else { ink }
+}
+
+/// The box of a task. Each kind has a shape of its own, so that none depends on colour alone, and a
+/// character that stands for no kind in particular shows as it was typed.
+priv fn paint_status(s: State, p: Palette, symbol: u32, x: f32, y: f32, side: f32, mut v: ui.View<Msg>) {
+    let status = s.tasks.settings.status(symbol)
+    let at = ui.Rect { x, y, w: side, h: side }
+    let round = side * 0.27
+    match status.kind {
+        .Done => return paint_tick(p, x, y, side, true, mut v)
+        .Todo => {
+            paint_tick(p, x, y, side, false, mut v)
+            if symbol != ' ' { paint_symbol(p, symbol, x, y, side, mut v) }
+        }
+        .InProgress => {
+            let _ = v.paint_rect(ui.PaintRect { at, fill: p.bg, radius: round, border_w: 1.5, border_color: p.accent })
+            mark(mut v, x + side * 0.24, y + side * 0.24, side * 0.26, side * 0.52, p.accent, 1.0)
+        }
+        .OnHold => {
+            let _ = v.paint_rect(ui.PaintRect { at, fill: p.bg, radius: round, border_w: 1.5, border_color: p.accent })
+            for k in [0.3f32, 0.56] { mark(mut v, x + side * k, y + side * 0.27, side * 0.14, side * 0.46, p.accent, 0.5) }
+        }
+        .Cancelled => {
+            let _ = v.paint_rect(ui.PaintRect { at, fill: p.faint, radius: round, border_w: 1.5, border_color: p.faint })
+            mark(mut v, x + side * 0.24, y + side * 0.44, side * 0.52, std.num.max(1.5, side * 0.12), p.bg, 0.5)
+        }
+        .NonTask => {
+            let _ = v.paint_rect(ui.PaintRect { at, fill: p.bg, radius: side / 2.0, border_w: 1.0, border_color: p.line })
+            paint_symbol(p, symbol, x, y, side, mut v)
+        }
+    }
+}
+
+priv fn paint_symbol(p: Palette, symbol: u32, x: f32, y: f32, side: f32, mut v: ui.View<Msg>) {
+    let size = side * 0.76
+    // Every letter of the mono face is this wide; emoji and Chinese are about as wide as they are high.
+    let w = if symbol < 0x1100 { size * 0.6 } else { size * 1.1 }
+    words(mut v, std.text.from_scalar(symbol), x + (side - w) / 2.0, y + (side - size * 1.2) / 2.0, side * 2.0, size * 1.3, size, ui.FACE_MONO, p.muted)
+}

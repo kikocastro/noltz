@@ -1,0 +1,58 @@
+namespace app
+
+test "review navigation heading target" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        std.sys.write_text("${t.path()}/Guide.md", "# A\n## Notes\n# B\n## Notes\n")?
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.a.s.follow("Guide#B#Notes")
+        assert r.a.s.docs[r.a.s.cur].path == "Guide.md"
+        std.test.assert_eq("expected line 3 (zero-based), reached ${r.head().line}", r.head().line, 3)
+        r.sh.close()
+    }
+}
+
+test "review navigation duplicate titles" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        std.sys.Fs.make_dir_all("${t.path()}/A")?
+        std.sys.Fs.make_dir_all("${t.path()}/B")?
+        std.sys.write_text("${t.path()}/A/Log.md", "")?
+        std.sys.write_text("${t.path()}/A/Plan.md", "first")?
+        std.sys.write_text("${t.path()}/B/Plan.md", "second")?
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("A/Log.md", .None)
+        r.send_tick()
+        r.type("[")
+        r.type("[")
+        r.type("B/Plan")
+        assert r.a.s.complete is .Some(c) && c.items[c.pick].to is .Note(id) && r.a.s.vault.notes[id.to_u64()].path == "B/Plan.md"
+        r.key(.Enter, ui.Mods {})
+        let link = r.text()
+        r.a.s.follow(link[2..link.len() - 2].clone())
+        std.test.assert_eq("selected B/Plan became $link and opened ${r.a.s.docs[r.a.s.cur].path}", r.a.s.docs[r.a.s.cur].path, "B/Plan.md")
+        r.sh.close()
+    }
+}
+
+test "navigation resolves local and escaped headings and asks before creating a missing note" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.type("# First\n## More here\n")
+        r.a.s.follow("#More%20here|Jump")
+        assert r.head().line == 1
+        r.a.s.run(.GoBack)
+        assert r.head().line == 2
+        r.a.s.follow("Missing#topic|label")
+        assert r.a.s.panel == .NewNote && r.a.s.query == "Missing"
+        assert !std.sys.Fs.exists("${r.dir}/Missing.md")?
+        r.sh.close()
+    }
+}

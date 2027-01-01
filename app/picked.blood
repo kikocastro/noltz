@@ -1,0 +1,371 @@
+/// Selecting whole blocks, and what the keyboard does to them. Escape selects the block of the caret; ↑ ↓
+/// go on from there, ⇧ takes more along, ⌥↑ ⌥↓ move, ⇥ ⇧⇥ change the level, ⌫ deletes, and Enter or typing
+/// goes back to the text, where the caret still is.
+///
+/// What a block is, where it can go and what that does to the text is all in `core.blocks`. A folded
+/// heading is selected along with its section, so whatever happens to it happens to all of that.
+namespace app
+
+/// Blocks of the note `doc`, for as long as its text stays `rev`. The caret is in one of them.
+@derive(Copy)
+pub struct Picked {
+    pub doc: u64, pub rev: u64
+    pub run: core.blocks.Run
+    /// Where the selection started and the block it was last taken to, for ⇧↑ and ⇧↓.
+    priv from: core.blocks.Run
+    priv tip: core.blocks.Run
+}
+
+pub fn State.blocks_of(s: State, i: u64) -> core.blocks.Blocks { core.blocks.read(s.docs[i].buf) }
+
+/// The blocks that are selected.
+pub fn State.picked_run(s: State) -> Option<core.blocks.Run> { if s.picked is .Some(p) { .Some(p.run) } else { .None } }
+
+/// `r` with the section of its last heading, if that is folded.
+pub fn State.with_folded(s: State, o: core.blocks.Blocks, r: core.blocks.Run) -> core.blocks.Run {
+    let out = r
+    loop {
+        let tops = o.tops(out)
+        if tops.is_empty() { return out }
+        let to = s.docs[s.cur].layout.lines[o.all[tops[tops.len() - 1]].first].fold_to
+        if to <= out.end { return out }
+        let .Some(more) = o.cover(out.first, to - 1) else { return out }
+        if more.end <= out.end { return out }
+        out = more
+    }
+}
+
+/// Selects `r`. The caret stays if it is in there, for when the person goes back to the text.
+pub fn State.pick(mut s: State, o: core.blocks.Blocks, r: core.blocks.Run) { s.pick_from(o, r, r, r) }
+
+priv fn State.pick_from(mut s: State, o: core.blocks.Blocks, r: core.blocks.Run, from: core.blocks.Run, tip: core.blocks.Run) {
+    let i = s.cur
+    let run = s.with_folded(o, r)
+    let head = s.docs[i].buf.sel.head
+    if head.line < run.first || head.line >= run.end || s.docs[i].layout.lines[head.line].away {
+        head = core.buffer.Pos { line: run.first, col: s.docs[i].buf.line(run.first).len() }
+    }
+    s.docs[i].buf.set_caret(head, false)
+    s.docs[i].held = .None
+    s.complete = .None
+    s.slash = .None
+    s.goal_x = .None
+    s.picked = .Some(Picked { doc: s.docs[i].id, rev: s.docs[i].buf.rev, run, from, tip })
+}
+
+/// As far as the block on line `line`, from where the selection started.
+pub fn State.pick_to(mut s: State, line: u64) {
+    let .Some(p) = s.picked else { return }
+    let o = s.blocks_of(s.cur)
+    let k = o.at(line)
+    if k == core.blocks.NONE { return }
+    let tip = o.run_of(k)
+    let all = o.cover(std.num.min(p.from.first, tip.first), std.num.max(p.from.end, tip.end) - 1) ?? p.run
+    s.pick_from(o, all, p.from, tip)
+}
+
+/// Escape: selects the blocks that the caret or the selected text is in. Properties are no block.
+pub fn State.pick_here(mut s: State) {
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    let (lo, hi) = if sel.anchor < sel.head { (sel.anchor, sel.head) } else { (sel.head, sel.anchor) }
+    let last = if hi.line > lo.line && hi.col == 0 { hi.line - 1 } else { hi.line }
+    let o = s.blocks_of(i)
+    if last < o.body { return }
+    if o.cover(std.num.max(lo.line, o.body), last) is .Some(r) { s.pick(o, r) }
+}
+
+/// Ends the selection when the text, the tab or the caret changed in some other way.
+pub fn State.settle_picked(mut s: State) {
+    let .Some(p) = s.picked else { return }
+    let good = s.has_doc() && s.docs[s.cur].id == p.doc && s.docs[s.cur].buf.rev == p.rev
+    if good {
+        let sel = s.docs[s.cur].buf.sel
+        good = sel.anchor == sel.head && sel.head.line >= p.run.first && sel.head.line < p.run.end && !s.docs[s.cur].layout.lines[p.run.first].away
+    }
+    if !good { s.picked = .None }
+}
+
+// ---- Keys
+
+/// What a key does while blocks are selected. False if it is for the text after all.
+pub fn State.blocks_msg(mut s: State, m: Msg) -> bool needs { ui.WindowHost } {
+    if s.picked is .None { return false }
+    match m {
+        .Enter => { s.picked = .None; s.reveal(false) }
+        .Erase(_) => s.delete_blocks()
+        .TabKey(out) => s.nest_blocks(out)
+        .Copy => { let _ = s.copy_blocks(false) }
+        .Cut => if s.may_change() && s.copy_blocks(true) { s.delete_blocks() }
+        .Go { to, extend } => {
+            if to is .Up | .Down { s.pick_next(to is .Down, extend) }
+            else if to is .DocStart | .DocEnd { s.pick_end(to is .DocEnd) }
+            else { s.picked = .None; return false }
+        }
+        .Insert(_) | .Compose(_) | .SelectAll | .Page { .. } => { s.picked = .None; return false }
+        _ => return false
+    }
+    true
+}
+
+/// The same for commands, most of which have a shortcut.
+pub fn State.blocks_cmd(mut s: State, c: Cmd) -> bool needs { ui.WindowHost } {
+    if s.picked is .None { return false }
+    match c {
+        .LineUp => s.step_blocks(false)
+        .LineDown => s.step_blocks(true)
+        .Indent => s.nest_blocks(false)
+        .Outdent => s.nest_blocks(true)
+        .DuplicateLine => s.double_blocks()
+        .DeleteLine => s.delete_blocks()
+        .Heading(n) => if n == 0 { s.turn_blocks(.Text, false) } else { s.turn_blocks(.Heading(n), true) }
+        .ToggleBullet => s.turn_blocks(.Bullet, true)
+        .ToggleOrdered => s.turn_blocks(.Ordered, true)
+        .ToggleTask => s.turn_blocks(.Task, true)
+        .ToggleQuote => s.turn_blocks(.Quote, true)
+        .CodeBlock => s.turn_blocks(.Code, true)
+        .Undo | .Redo => {
+            let i = s.cur
+            let change = if c is .Undo { s.docs[i].buf.undo() } else { s.docs[i].buf.redo() }
+            if change is .None { return true }
+            s.edited(change)
+            s.pick_here()
+        }
+        _ => { if c.is_typing() && !(c is .FollowLink) { s.picked = .None }; return false }
+    }
+    true
+}
+
+/// The block in sight above or below `r`. What is folded is skipped.
+priv fn State.next_run(s: State, o: core.blocks.Blocks, r: core.blocks.Run, down: bool) -> Option<core.blocks.Run> {
+    let to = o.next(r, down)
+    if !s.docs[s.cur].layout.any_fold { return to }
+    if !down { return if to is .Some(q) { .Some(s.seen_run(o, q)) } else { .None } }
+    let line = r.first
+    for k in o.tops(r) { line = o.all[k].first }
+    line += 1
+    let n = s.docs[s.cur].layout.lines.len()
+    while line < n && s.docs[s.cur].layout.lines[line].away { line += 1 }
+    let k = o.from_line(line)
+    if k < o.all.len() { .Some(o.run_of(k)) } else { .None }
+}
+
+/// To the block above or below, or with `extend` as far as there.
+priv fn State.pick_next(mut s: State, down: bool, extend: bool) needs { ui.WindowHost } {
+    let .Some(p) = s.picked else { return }
+    let o = s.blocks_of(s.cur)
+    if !extend {
+        if s.next_run(o, p.run, down) is .Some(r) { s.pick(o, r) }
+        return s.show_picked(down)
+    }
+    let from = s.with_folded(o, p.from)
+    let tip = p.tip
+    while s.next_run(o, tip, down) is .Some(r) {
+        tip = r
+        let end = s.with_folded(o, tip).end
+        let all = o.cover(std.num.min(from.first, tip.first), std.num.max(from.end, end) - 1) ?? from
+        // One in the blocks that are selected already makes no difference.
+        if s.with_folded(o, all) == p.run { continue }
+        s.pick_from(o, all, p.from, tip)
+        return s.show_picked(tip.first >= from.first)
+    }
+}
+
+/// `r`, or the folded block that hides it.
+priv fn State.seen_run(s: State, o: core.blocks.Blocks, r: core.blocks.Run) -> core.blocks.Run {
+    let line = s.docs[s.cur].layout.in_sight(r.first)
+    if line == r.first { return r }
+    let k = o.at(line)
+    if k == core.blocks.NONE { r } else { o.run_of(k) }
+}
+
+priv fn State.pick_end(mut s: State, last: bool) needs { ui.WindowHost } {
+    let o = s.blocks_of(s.cur)
+    if o.all.is_empty() { return }
+    s.pick(o, s.seen_run(o, o.run_of(if last { o.all.len() - 1 } else { 0 })))
+    s.show_picked(last)
+}
+
+/// Scrolls just enough to show the selected blocks: all if they fit, else the end that `down` says.
+priv fn State.show_picked(mut s: State, down: bool) needs { ui.WindowHost } {
+    let .Some(p) = s.picked else { return }
+    let i = s.cur
+    s.reveal(false)
+    let y = s.docs[i].layout.tops[p.run.first]
+    let h = s.docs[i].layout.tops[p.run.end] - y
+    let page = s.page_h(s.docs[i].pane)
+    let room = page - 80.0
+    if h > room && down { y += h - room }
+    s.docs[i].scroll = aimed(s.docs[i].scroll, y, std.num.min(h, room), page, s.docs[i].layout.height(), false)
+    s.docs[i].aim = .None
+}
+
+// ---- What can be done to them
+
+/// Whether the note can change. Says why if it can't.
+priv fn State.may_change(mut s: State) -> bool {
+    if s.docs[s.cur].buf.locked { s.docs[s.cur].buf.refused = true }
+    !s.docs[s.cur].buf.locked
+}
+
+/// Puts `p` in the note as one undo step and selects the blocks it is about. What was folded stays so.
+pub fn State.put_plan(mut s: State, p: core.blocks.Plan) -> bool { let shown = s.shown_now(); s.put_plan_from(p, move shown) }
+
+/// The same, with what to move the lines from.
+pub fn State.put_plan_from(mut s: State, p: core.blocks.Plan, move shown: Option<Shown>) -> bool {
+    let i = s.cur
+    let change = core.blocks.put(mut s.docs[i].buf, p)
+    let .Some(c) = change else { return false }
+    let lay = std.mem.replace(mut s.docs[i].layout, Layout {})
+    lay.rearrange(s.docs[i].buf, c, p.from)
+    s.docs[i].layout = move lay
+    s.shown = if move shown is .Some(q) { .Some(q.after(p.from, s.docs[i].buf.rev)) } else { .None }
+    s.docs[i].edited_ns = s.now_ns
+    s.stir()
+    if s.panel is .Find { s.find_all() }
+    s.picked = .None
+    s.over = .None
+    if p.run.end > p.run.first { let o = s.blocks_of(i); s.pick(o, p.run) }
+    true
+}
+
+/// `apply` for lines that moved: each keeps its box, and so its height and what is drawn on it, and what
+/// was folded stays folded if it hides nothing else than before. `from[i]` is the line that `i` was.
+pub fn Layout.rearrange(mut l: Layout, b: core.buffer.Buffer, c: core.buffer.Change, from: Vec<u64>) {
+    let old = std.mem.replace(mut l.lines, [])
+    let hid: Vec<bool> = []
+    let shut: Vec<u64> = []
+    for i in 0..from.len() {
+        if from[i] == core.blocks.NONE { l.lines.push(LineBox { h: l.size * BLANK, kind: blank_line() }); hid.push(false); continue }
+        let x = std.mem.replace(mut old[from[i]], LineBox { h: 0.0, kind: blank_line() })
+        hid.push(x.away)
+        if x.fold_to > 0 { shut.push(i) }
+        x.fold_to = 0
+        if x.away {
+            x.away = false
+            x.ready = false
+            x.h = if x.role is .Hidden { 0.0 } else { guess_height(b.line(i).len(), x.kind, l.width, l.size) }
+        }
+        l.lines.push(move x)
+    }
+    l.any_fold = false
+    l.listed = false
+    l.apply(b, core.buffer.Change { first: c.first, old: c.new, new: c.new })
+    let again = [i for i in shut if l.hides_only(i, hid)]
+    if !again.is_empty() { l.fold_lines(b, again) }
+}
+
+/// Whether folding line `i` hides nothing that was in sight, blank lines aside.
+priv fn Layout.hides_only(l: Layout, i: u64, hid: Vec<bool>) -> bool {
+    for k in i + 1..l.section_end(i) { if !hid[k] && !(l.lines[k].kind.block is .Blank) { return false } }
+    true
+}
+
+/// ⌥↑ and ⌥↓.
+priv fn State.step_blocks(mut s: State, down: bool) needs { ui.WindowHost } {
+    let .Some(p) = s.picked else { return }
+    if !s.may_change() { return }
+    let i = s.cur
+    let o = s.blocks_of(i)
+    let .Some((at, cols)) = o.step(p.run, down) else { return }
+    // What is folded counts as one block.
+    if at < o.lines && s.docs[i].layout.lines[at].away {
+        if down {
+            while at < o.lines && s.docs[i].layout.lines[at].away { at += 1 }
+            let k = o.from_line(at)
+            at = if k < o.all.len() { o.all[k].first } else { o.lines }
+        } else { at = s.docs[i].layout.in_sight(at) }
+    }
+    let level = core.blocks.nearest(o.levels(s.docs[i].buf, p.run, at), cols)
+    if s.move_blocks(o, p.run, at, level) { s.show_picked(down) }
+}
+
+/// Moves `r` before line `at`, and says so if that can't be done.
+pub fn State.move_blocks(mut s: State, o: core.blocks.Blocks, r: core.blocks.Run, at: u64, level: core.blocks.Level) -> bool {
+    if !s.may_change() { return false }
+    let .Some(plan) = o.move_to(s.docs[s.cur].buf, r, at, level) else {
+        s.say("It can't go there without changing what is around it", false)
+        return false
+    }
+    s.put_plan(plan)
+}
+
+/// ⇥ puts items in the one above them, and ⇧⇥ takes them out, below the item they were in.
+priv fn State.nest_blocks(mut s: State, out: bool) needs { ui.WindowHost } {
+    let .Some(p) = s.picked else { return }
+    if !s.may_change() { return }
+    let i = s.cur
+    let o = s.blocks_of(i)
+    let tops = o.tops(p.run)
+    let own = o.all[tops[0]].indent
+    let at = for q in o.places(p.run) { if q >= p.run.end { break q } } else { o.lines }
+    let levels = o.levels(s.docs[i].buf, p.run, at)
+    let to: Option<core.blocks.Level> = .None
+    for l in levels {
+        if out && l.cols < own { to = .Some(l.clone()) }
+        if !out && l.cols > own && to is .None { to = .Some(l.clone()) }
+    }
+    let up = o.all[tops[0]].up
+    if out && to is .None && up != core.blocks.NONE {
+        // Others follow it there, and would end up in it.
+        let k = o.from_line(o.all[up].end)
+        at = if k < o.all.len() { o.all[k].first } else { o.lines }
+        to = .Some(core.blocks.nearest(o.levels(s.docs[i].buf, p.run, at), o.all[up].indent))
+    }
+    if to is .Some(l) && s.move_blocks(o, p.run, at, l) { s.show_picked(true) }
+}
+
+pub fn State.double_blocks(mut s: State) needs { ui.WindowHost } {
+    let .Some(p) = s.picked else { return }
+    if !s.may_change() { return }
+    let i = s.cur
+    if s.blocks_of(i).twice(s.docs[i].buf, p.run) is .Some(plan) && s.put_plan(plan) { s.show_picked(true) }
+}
+
+pub fn State.delete_blocks(mut s: State) needs { ui.WindowHost } {
+    let .Some(p) = s.picked else { return }
+    if !s.may_change() { return }
+    let i = s.cur
+    if s.fold_stops(p.run.first, p.run.end - 1, true) { return }
+    if s.blocks_of(i).without(s.docs[i].buf, p.run) is .Some(plan) { if s.put_plan(plan) { if s.picked is .Some(_) { s.show_picked(false) } else { s.reveal(false) } } }
+    else { s.say("Deleting this would change what is around it", false) }
+}
+
+/// Turns the selected blocks into `to`, or with `back` into text if they are that already.
+pub fn State.turn_blocks(mut s: State, to: core.blocks.To, back: bool) needs { ui.WindowHost } {
+    let .Some(p) = s.picked else { return }
+    if !s.may_change() { return }
+    let i = s.cur
+    let o = s.blocks_of(i)
+    if s.fold_stops(p.run.first, p.run.end - 1, true) { return }
+    let plan = o.turn(s.docs[i].buf, p.run, to)
+    if plan is .None && back { plan = o.turn(s.docs[i].buf, p.run, .Text) }
+    if move plan is .Some(q) { if s.put_plan(q) { s.show_picked(false) } } else if !o.can_turn(p.run, to) { s.say("This block can't be turned into that", false) }
+}
+
+/// False if they are not on the clipboard now, so that Cut leaves them where they are.
+priv fn State.copy_blocks(mut s: State, cut: bool) -> bool needs { ui.WindowHost } {
+    let .Some(p) = s.picked else { return false }
+    let out = ""
+    for n in p.run.first..p.run.end {
+        if n > p.run.first { out.push("\n") }
+        out.push(s.docs[s.cur].buf.line(n))
+    }
+    s.keep_text(out, cut)
+}
+
+// ---- On the page
+
+/// Behind the words of the selected blocks.
+pub fn paint_picked(s: State, p: Palette, d: u64, strips: Vec<Strip>, at: f32, x0: f32, y0: f32, mut v: ui.View<Msg>) {
+    let .Some(q) = s.picked else { return }
+    if s.carry is .Some(c) && c.moved { return }
+    if q.doc != s.docs[d].id || q.run.end > s.docs[d].layout.lines.len() { return }
+    let lay = s.docs[d].layout
+    let y = lay.tops[q.run.first]
+    let h = lay.tops[q.run.end] - y
+    let wide = lay.width
+    if lay.framed_at(q.run.first) is .Some(_) && lay.drawing_box(q.run.first) is .Some(b) { wide = std.num.max(wide, b.x + b.w) }
+    let x = x0 + aside(lay, strips, y, at)
+    mark(mut v, x - 6.0, y0 + drift(lay, strips, y, at) + y - 1.0, wide + 12.0, h + 2.0, p.select, 6.0)
+}

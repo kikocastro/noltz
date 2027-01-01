@@ -1,0 +1,388 @@
+namespace core.vault
+
+// ---- disk ----
+
+/// Every note under `dir`, sorted by path. What can't be shown goes to `skipped`, and image files to
+/// `pictures`, also sorted.
+priv fn walk(dir: str, mut skipped: Vec<Skipped>, mut pictures: Vec<str>) -> Vec<Found> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Found> = []
+    let todo: Vec<str> = [""]
+    while (try todo.pop()).ok() is .Some(at) {
+        let listing = std.sys.Fs.list_lossless("$dir/$at") catch {
+            e => {
+                if at.is_empty() { fail e }
+                skipped.push(Skipped { path: at.clone(), why: .Unreadable })
+                continue
+            }
+        }
+        for raw in listing.invalid {
+            let name = std.text.from_utf8_lossy(raw)
+            if !is_hidden(name) && is_md(name) { skipped.push(Skipped { path: "$at$name", why: .BadName }) }
+        }
+        for e in listing.entries {
+            if is_temp(e.name) { skipped.push(Skipped { path: "$at${e.name}", why: .Unfinished }) }
+            if is_hidden(e.name) { continue }
+            let path = "$at${e.name}"
+            if e.kind is .Dir {
+                todo.push("$path/")
+                continue
+            }
+            if e.kind is .Symlink && !is_md(e.name) {
+                if links_to_folder("$dir/$path") { skipped.push(Skipped { path, why: .FolderLink }) }
+                continue
+            }
+            if e.kind is .File && is_picture(e.name) { pictures.push(path.clone()) }
+            if !is_md(e.name) { continue }
+            let st = std.sys.Fs.lstat("$dir/$path") catch {
+                std.sys.IoError { kind, .. } => {
+                    // Gone since the listing: simply not a note any more.
+                    if !(kind is .NotFound) { skipped.push(Skipped { path, why: .Unreadable }) }
+                    continue
+                }
+            }
+            if !(st.kind is .File) || st.len > MAX_NOTE {
+                skipped.push(Skipped { path, why: if st.kind is .Symlink { .Link } else if st.kind is .File { .TooBig } else { .NotFile } })
+                continue
+            }
+            out.push(Found { path, st })
+        }
+    }
+    pictures.sort()
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+/// The text of `f`. Its time was taken before this read, so a write in between shows up as a change
+/// at the next refresh.
+priv fn load(dir: str, f: Found) -> str needs { std.sys.Fs } fails { Reason } {
+    std.sys.Fs.read_text("$dir/${f.path}") catch {
+        std.Malformed { .. } => fail Reason.NotText
+        std.sys.IoError { .. } => fail Reason.Unreadable
+    }
+}
+
+priv fn links_to_folder(path: str) -> bool needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+    if st is .Some(s) { s.kind is .Dir } else { false }
+}
+
+priv fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let .Some(x) = (try std.sys.Fs.lstat(a)).ok() else { return false }
+    let .Some(y) = (try std.sys.Fs.lstat(b)).ok() else { return false }
+    x.file_id() == y.file_id()
+}
+
+/// Fails if any step of `rel` is a symbolic link, which could lead out of the vault.
+priv fn refuse_links(dir: str, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b: [u8] = rel
+    let at: u64 = 0
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), '/')
+        let st = std.sys.Fs.lstat("$dir/${rel[..end]}") catch {
+            std.sys.IoError { kind: .NotFound, .. } => return
+            _ => ?
+        }
+        if st.kind is .Symlink { fail std.sys.IoError { kind: .NotPermitted, path: rel.clone() } }
+        at = end + 1
+    }
+}
+
+/// Writes `text` at `rel` under the rules of `save`; returns the new file's metadata.
+priv fn write_note(pen: Pen, rel: str, text: str, seen: Option<Stamp>) -> std.sys.Stat
+    needs { std.sys.Fs } fails { SaveError, std.sys.IoError } {
+    let dir = pen.dir.clone()
+    refuse_links(dir, rel)?
+    let full = "$dir/$rel"
+    let parent: str = "$dir/${folder(rel)}"
+    if seen is .Some(want) {
+        // Checked before anything is written, so the common conflict leaves no trace.
+        check_unchanged(full, want)?
+        let tmp = temp_name(parent, rel)?
+        let st = try {
+            // The copy carries the note's permissions, and refuses the write if it's read-only.
+            let st = fill(copy_to_fill(full, tmp)?, std.bytes.of_str(text))?
+            check_unchanged(full, want)?
+            st
+        } catch {
+            e => {
+                remove_quiet(tmp)
+                fail e
+            }
+        }
+        // From here on `tmp` may hold what another program wrote, so it is removed only if known.
+        return swap_in(tmp, full, text, want, st)?
+    }
+    if std.sys.Fs.exists(full)? { fail SaveError.Conflict }
+    std.sys.Fs.make_dir_all(parent)?
+    let tmp = temp_name(parent, rel)?
+    try {
+        let st = fill(std.sys.Fs.open(tmp, .CreateNew)?, std.bytes.of_str(text))?
+        let st = publish_new(tmp, full, std.bytes.of_str(text), st)?
+        remove_quiet(tmp)
+        sync_folder(parent)
+        st
+    } catch {
+        e => {
+            remove_quiet(tmp)
+            fail e
+        }
+    }
+}
+
+/// Writes `bytes` to the first free name out of `name`, `name 2`.. in the `ATTACHMENTS` folder; returns
+/// its path in the vault.
+priv fn write_picture(pen: Pen, name: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { SaveError, std.sys.IoError } {
+    let dir = pen.dir.clone()
+    let at = folder_on_disk(dir, "$ATTACHMENTS/")?
+    refuse_linked_folder(dir, at)?
+    let parent: str = "$dir/$at"
+    std.sys.Fs.make_dir_all(parent)?
+    // Again, now that it is surely there.
+    refuse_linked_folder(dir, at)?
+    // Not named like the temporary file of a note: after a crash it must not be offered as one.
+    let tmp = "${temp_name(parent, name)?}.part"
+    let fd = std.sys.Fs.open(tmp, .CreateNew)?
+    let got = try {
+        let st = fill(move fd, bytes)?
+        let dot = std.bytes.rfind_byte(std.bytes.of_str(name), '.') ?? name.len()
+        let free: Option<str> = .None
+        for n in 1..10_000u64 {
+            let to = if n == 1 { name.clone() } else { "${name[..dot]} $n${name[dot..]}" }
+            let taken = try { let _ = publish_new(tmp, "$parent$to", bytes, st)?; false } catch {
+                SaveError.Conflict => true
+                e => fail e
+            }
+            if !taken { free = .Some(to); break }
+        }
+        let .Some(to) = free else { fail SaveError.Io("too many images are called $name") }
+        to
+    } catch {
+        e => {
+            remove_quiet(tmp)
+            fail e
+        }
+    }
+    remove_quiet(tmp)
+    sync_folder(parent)
+    "$at$got"
+}
+
+priv fn refuse_linked_folder(dir: str, at: str) needs { std.sys.Fs } fails { SaveError, std.sys.IoError } {
+    refuse_links(dir, at[..at.len() - 1].clone()) catch {
+        std.sys.IoError { kind: .NotPermitted, .. } => fail SaveError.Io("the $ATTACHMENTS folder is a symbolic link")
+        _ => ?
+    }
+}
+
+/// `name` as a file name that a link can hold and the vault shows, short enough to get a number.
+priv fn picture_name(name: str) -> str {
+    let last = last_segment(name).to_owned()
+    let dot = std.bytes.rfind_byte(std.bytes.of_str(last), '.') ?? last.len()
+    let stem = ""
+    for c in last[..dot].chars() {
+        let u: u32 = c
+        match u {
+            '|' | '#' | '[' | ']' | '^' | '`' | '\\' | ':' => stem.push("-")
+            _ => if u < 32 || u == 127 { stem.push("-") } else { stem.push_char(c) }
+        }
+    }
+    let short = stem[..std.text.floor_char_boundary(stem, 200)].clone()
+    let b: [u8] = short
+    let from: u64 = 0
+    while from < b.len() && (b[from] == '.' || b[from] == ' ') { from += 1 }
+    let kept = short[from..].trim()
+    "${if kept.is_empty() { "image" } else { kept }}${last[dot..]}"
+}
+
+/// Opens `tmp`, a new copy of the note at `full`, to be written over. Fails if the note is read-only.
+priv fn copy_to_fill(full: str, tmp: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let failed = (try std.sys.Fs.copy_file_with(full, tmp, .{ overwrite: .FailIfExists })).err()
+    let .Some(e) = failed else { return std.sys.Fs.open(tmp, .Truncate)? }
+    if !cannot(e) { fail e }
+    // macOS can't copy on exFAT, which has no permissions to carry over. Opening the note to append shows
+    // whether it may be written.
+    std.sys.Fs.close(std.sys.Fs.open(full, .Append)?)?
+    remove_quiet(tmp)
+    std.sys.Fs.open(tmp, .CreateNew)?
+}
+
+/// Puts the finished file `tmp` in the place of the note at `full`, if that still holds `want`.
+/// However it ends, a file is removed only once its bytes were found to be `text` or `want`.
+priv fn swap_in(tmp: str, full: str, text: str, want: Stamp, st: std.sys.Stat) -> std.sys.Stat
+    needs { std.sys.Fs } fails { SaveError, std.sys.IoError } {
+    let mine = stamp_of(text)
+    // A network drive can report a failure and still have swapped, so what counts is what `tmp` holds.
+    if (try std.sys.Fs.exchange(tmp, full)).err() is .Some(e) && holds(tmp, mine) {
+        if cannot(e) { return replace_in_steps(tmp, full, text, want, st)? }
+        remove_quiet(tmp)
+        if e.kind is .NotFound { fail SaveError.Conflict }
+        fail e
+    }
+    if holds(tmp, want) {
+        remove_quiet(tmp)
+        sync_folder(folder(full).to_owned())
+        return st
+    }
+    // Someone wrote after the last check. Theirs goes back.
+    let back = (try std.sys.Fs.exchange(tmp, full)).is_ok()
+    sync_folder(folder(full).to_owned())
+    if back && holds(tmp, mine) { remove_quiet(tmp) } else { keep_aside(tmp, full) }
+    fail SaveError.Conflict
+}
+
+/// Whether the disk does not know how to do this at all.
+priv fn cannot(e: std.sys.IoError) -> bool {
+    for code in [std.os.ENOTSUP, std.os.ENOSYS, std.os.EINVAL] { if e.kind == std.sys.io_of(code, "").kind { return true } }
+    false
+}
+
+/// `swap_in` for disks that can't swap: takes the note away, looks at it, and publishes `tmp` if the
+/// name is still free.
+priv fn replace_in_steps(tmp: str, full: str, text: str, want: Stamp, st: std.sys.Stat) -> std.sys.Stat
+    needs { std.sys.Fs } fails { SaveError, std.sys.IoError } {
+    let old = try {
+        let old = temp_name(folder(full).to_owned(), full)?
+        std.sys.Fs.rename(full, old)?
+        old
+    } catch {
+        std.sys.IoError { kind, path } => {
+            remove_quiet(tmp)
+            if kind is .NotFound { fail SaveError.Conflict }
+            fail std.sys.IoError { kind, path: path.clone() }
+        }
+    }
+    if !holds(old, want) {
+        put_back(old, full)
+        remove_quiet(tmp)
+        fail SaveError.Conflict
+    }
+    let now = publish_new(tmp, full, std.bytes.of_str(text), st) catch {
+        e => {
+            // Unless another program has already made a new note there.
+            put_back(old, full)
+            remove_quiet(tmp)
+            fail e
+        }
+    }
+    sync_folder(folder(full).to_owned())
+    remove_quiet(tmp)
+    if holds(old, want) { remove_quiet(old) } else { keep_aside(old, full) }
+    now
+}
+
+/// Gives the note that was taken away to `old` its name back, or another if that one is taken.
+priv fn put_back(old: str, full: str) needs { std.sys.Fs } {
+    let done: Option<()> = try publish_all(old, full)
+    if done is .None { keep_aside(old, full) }
+}
+
+/// Keeps `tmp`, which holds what another program wrote, as a note beside the one at `full`. If even that
+/// fails it stays where it is, and is listed in `skipped`.
+priv fn keep_aside(tmp: str, full: str) needs { std.sys.Fs } {
+    if (try make_visible(tmp, "${strip_md(full)} (kept copy)")).is_ok() { return }
+    // The longer name may not fit.
+    let _ = (try make_visible(tmp, "${folder(full)}Recovered note")).ok()
+}
+
+/// Moves the file `tmp` to the first free name out of `stem.md`, `stem 2.md`.. and returns it.
+priv fn make_visible(tmp: str, stem: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for n in 1..1000u64 {
+        let to = if n == 1 { "$stem.md" } else { "$stem $n.md" }
+        try {
+            publish_all(tmp, to)?
+            return to
+        } catch {
+            SaveError.Conflict => continue
+            SaveError.Io(_) => fail std.sys.IoError { kind: .Invalid, path: to }
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path: path.clone() }
+        }
+    }
+    fail std.sys.IoError { kind: .Exists, path: stem.clone() }
+}
+
+/// Moves the file `from` to `to`, only if that name is free. `from` goes last, and not at all if it
+/// changed meanwhile.
+priv fn publish_all(from: str, to: str) needs { std.sys.Fs } fails { SaveError, std.sys.IoError } {
+    let st = std.sys.Fs.lstat(from)?
+    if !(st.kind is .File) { fail std.sys.IoError { kind: .Invalid, path: from.clone() } }
+    let bytes = std.sys.Fs.read(from)?
+    let _ = publish_new(from, to, bytes, st)?
+    sync_folder(folder(to).to_owned())
+    if holds(from, stamp_of(bytes)) { remove_quiet(from) }
+}
+
+/// Whether the file at `path` can be read and holds the bytes `want` was made from.
+priv fn holds(path: str, want: Stamp) -> bool needs { std.sys.Fs } {
+    let is_file = if (try std.sys.Fs.lstat(path)).ok() is .Some(st) { st.kind is .File } else { false }
+    if !is_file { return false }
+    let same: Option<()> = try check_unchanged(path, want)
+    same is .Some(_)
+}
+
+/// Fails `Conflict` unless the file at `full` holds the bytes `want` was made from.
+priv fn check_unchanged(full: str, want: Stamp) needs { std.sys.Fs } fails { SaveError, std.sys.IoError } {
+    let now = std.sys.Fs.read(full) catch {
+        std.sys.IoError { kind: .NotFound | .NotDir | .IsDir, .. } => fail SaveError.Conflict
+        _ => ?
+    }
+    if stamp_of(now) != want { fail SaveError.Conflict }
+}
+
+/// Gives the finished file `tmp` the name `full`, only if that name is free.
+priv fn publish_new(tmp: str, full: str, bytes: [u8], st: std.sys.Stat) -> std.sys.Stat
+    needs { std.sys.Fs } fails { SaveError, std.sys.IoError } {
+    let linked = (try std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(full))).err()
+    let .Some(e) = linked else { return st }
+    if e.kind is .Exists { fail SaveError.Conflict }
+    // No hard links here (exFAT, some network drives).
+    let fd = std.sys.Fs.open(full, .CreateNew) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail SaveError.Conflict
+        _ => ?
+    }
+    // For the few such disks that know permissions.
+    let _ = (try std.sys.set_file_mode(fd, (st.mode & 511).to_u32())).ok()
+    fill(move fd, bytes) catch {
+        e => {
+            // Ours: it was just created here.
+            remove_quiet(full)
+            fail e
+        }
+    }
+}
+
+/// Writes `bytes` to `fd` and flushes it, so a crash after the rename can't leave an empty note.
+priv fn fill(move fd: std.os.Fd, bytes: [u8]) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Ordered)?
+    std.sys.Fs.stat_fd(fd)?
+}
+
+/// A free name for a temporary file in folder `parent` (which ends in `/`). It is short whatever
+/// the note is called, so a long title can still be saved.
+priv fn temp_name(parent: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(rel)
+    for i in 0..64 {
+        let name = "$parent.noltz-$pid-${seed.wrapping_add(i)}.tmp"
+        if !std.sys.Fs.exists(name)? { return name }
+    }
+    fail std.sys.IoError { kind: .Exists, path: parent.clone() }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.remove(path)).ok()
+}
+
+/// The note is already in place, so a failure here must not be reported as a failed save.
+priv fn sync_folder(path: str) needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))).ok()
+}
+
+priv fn stamp_of(bytes: [u8]) -> Stamp {
+    Stamp { size: bytes.len(), hash: std.hash.blake3(bytes) }
+}
+
+priv fn mtime_of(st: std.sys.Stat) -> u64 {
+    let ns: i64 = st.modified.ns
+    if ns < 0 { 0 } else { ns.to_u64() }
+}

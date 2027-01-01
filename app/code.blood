@@ -1,0 +1,152 @@
+/// Colours for fenced code, for the lines on screen only. They are painted over rows that layout has
+/// already measured and never feed back into them, so the text, caret and selection cannot move.
+///
+/// `syntax` reads one line at a time and carries a small state from each line to the next, for
+/// comments and strings that span lines. Every line keeps the state it starts in (`lexer`):
+/// - `known`: `lexer` is right for the text above it. An edit clears it down to the end of its block.
+/// - `linked`: this line's text and `lexer` still lead to the next line's `lexer`, so finding that
+///   one again reads nothing. An edit clears it on the lines it touched.
+namespace app
+
+/// From `start` to `end` in one colour, drawn at `x` in place of that part of segment `seg`.
+@derive(Copy)
+pub struct Tint { pub seg: u32, pub x: f32, pub start: u32, pub end: u32, pub ink: Ink }
+
+/// How much code above the screen one pass reads. What is left waits for the next pass, and the
+/// lines after it stay in one colour until then.
+priv const READ_BYTES: u64 = 262_144
+/// Longer lines (minified files) stay in one colour.
+priv const TINT_BYTES: u64 = 20_000
+
+/// The language after an opening fence: the first word of `rust,ignore`, `js {1,3}` or `{.python}`.
+pub fn fence_language(line: str) -> str {
+    let b: [u8] = line
+    let from: u64 = 0
+    while from < b.len() && (b[from] == ' ' || b[from] == '\t' || b[from] == '`' || b[from] == '~' || b[from] == '{' || b[from] == '.') { from += 1 }
+    let to = from
+    while to < b.len() && !(b[to] <= ' ' || b[to] == ',' || b[to] == ';' || b[to] == ':' || b[to] == '{' || b[to] == '}') { to += 1 }
+    let name = line[from..to].lower()
+    // Names that `syntax` does not know for languages that it does.
+    match name {
+        "node" | "javascriptreact" => "jsx"
+        "typescriptreact" => "tsx"
+        "jsonl" | "ndjson" => "json"
+        "ini" => "toml"
+        "pgsql" | "psql" => "sql"
+        "shellsession" | "shell-session" => "console"
+        _ => name
+    }
+}
+
+priv fn tone_ink(t: syntax.Tone) -> Ink {
+    match t {
+        .Keyword => .Keyword
+        .StringLit | .Addition => .Str
+        .Function | .Property => .Func
+        .Type => .Tag
+        .Number | .Constant => .Code
+        .Comment | .Info => .Muted
+        .Deletion => .Bad
+        .Plain | .Space | .Parameter | .Variable | .Operator | .Punctuation => .Text
+    }
+}
+
+/// Colours the code among lines `from..to`, which are laid out.
+pub fn Layout.tint(mut l: Layout, b: core.buffer.Buffer, mut r: Ruler, from: u64, to: u64) needs { ui.WindowHost } {
+    let left = READ_BYTES
+    for i in from..to {
+        if l.lines[i].away || !(l.lines[i].kind.block is .Code) { continue }
+        if !l.learn(b, i, mut left) { return }
+        if !l.lines[i].tinted { l.tint_line(i, b.line(i), mut r) }
+    }
+}
+
+/// Makes line `i` `known`, reading down from the nearest line above that is. False if `left` ran out.
+priv fn Layout.learn(mut l: Layout, b: core.buffer.Buffer, i: u64, mut left: u64) -> bool {
+    let k = i
+    while !l.lines[k].known && l.lines[k - 1].kind.block is .Code { k -= 1 }
+    if !l.lines[k].known { l.start_line(k, syntax.start(fence_language(b.line(k - 1)))) }
+    while k < i {
+        if l.lines[k].linked {
+            l.lines[k + 1].known = true
+        } else {
+            if left == 0 { return false }
+            let .Some(lexer) = l.lines[k].lexer else { return false }
+            let line = b.line(k)
+            syntax.lex_line(mut lexer, line, mut l.tokens)
+            l.start_line(k + 1, lexer)
+            l.lines[k].linked = true
+            left -= std.num.min(left, line.len() + 16)
+        }
+        k += 1
+    }
+    true
+}
+
+priv fn Layout.start_line(mut l: Layout, i: u64, lexer: syntax.Lexer) {
+    l.lines[i].known = true
+    if l.lines[i].lexer == .Some(lexer) { return }
+    l.lines[i].lexer = .Some(lexer)
+    l.lines[i].linked = false
+    l.lines[i].tinted = false
+}
+
+priv fn Layout.tint_line(mut l: Layout, i: u64, line: str, mut r: Ruler) needs { ui.WindowHost } {
+    l.lines[i].tinted = true
+    l.lines[i].tints.clear()
+    let .Some(lexer) = l.lines[i].lexer else { return }
+    if lexer.language is .Plain || line.len() > TINT_BYTES { return }
+    syntax.lex_line(mut lexer, line, mut l.tokens)
+    let bytes: [u8] = line
+    let t: u64 = 0
+    for g in 0..l.lines[i].segs.len() {
+        let s = l.lines[i].segs[g]
+        let at = s.start.to_u64()
+        let end = s.end.to_u64()
+        while at < end {
+            while t < l.tokens.len() && l.tokens[t].end <= at { t += 1 }
+            if t == l.tokens.len() { break }
+            if bytes[at] == '\t' { at += 1; continue }
+            if l.tokens[t].tone is .Space { at = l.tokens[t].end; continue }
+            let ink = tone_ink(l.tokens[t].tone)
+            // One piece takes in the tokens after it that look the same, and the spaces between them.
+            let stop = l.tokens[t].end
+            let k = t + 1
+            while k < l.tokens.len() && stop < end && (l.tokens[k].tone is .Space || tone_ink(l.tokens[k].tone) == ink) {
+                if !(l.tokens[k].tone is .Space) { stop = l.tokens[k].end }
+                k += 1
+            }
+            stop = std.num.min(stop, end)
+            while stop < end && (bytes[stop] & 0xC0) == 0x80 { stop += 1 }
+            // Tabs stop at places counted from where the text starts, so no piece may hold one.
+            for n in at..stop { if bytes[n] == '\t' { stop = n; break } }
+            // Measured from the start of the segment, as the caret is. Text that ends in a tab
+            // measures short of where the next character goes, so that takes one more.
+            let x = s.x + if at > 0 && bytes[at - 1] == '\t' {
+                let next = next_char(line, at)
+                r.width(line[s.start.to_u64()..next], s.face, s.size) - r.width(line[at..next], s.face, s.size)
+            } else {
+                r.width(line[s.start.to_u64()..at], s.face, s.size)
+            }
+            l.lines[i].tints.push(Tint { seg: g.to_u32(), x, start: at.to_u32(), end: stop.to_u32(), ink })
+            at = stop
+        }
+    }
+}
+
+test "a fence names its language first, whatever follows" {
+    let got = [fence_language(s) for s in ["```js", "~~~~ Rust,ignore", "  ``` ts {1,3}", "```{.python .numbers}", "```js:app.js", "```c++", "```", "```psql"]]
+    assert got == ["js", "rust", "ts", "python", "js", "c++", "", "sql"]
+}
+
+priv fn luminance(c: ui.Color) -> f32 { c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722 }
+
+test "code is readable in both themes" {
+    for p in [Palette.dark(), Palette.light()] {
+        for k in [Ink.Text, .Muted, .Keyword, .Str, .Func, .Bad, .Tag, .Code] {
+            let a = luminance(ink_color(p, k)) + 0.05
+            let b = luminance(p.code_bg) + 0.05
+            assert std.num.max(a, b) / std.num.min(a, b) >= 4.5
+        }
+    }
+}

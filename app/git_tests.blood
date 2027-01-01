@@ -1,0 +1,208 @@
+/// Repositories in the file list and the status line, and when Git is asked.
+namespace app
+
+priv const SEC: u64 = 1_000_000_000
+
+priv fn repo(status: str, folder: str, tree_of: str) -> core.git.Repo {
+    core.git.Repo.of(core.git.parse(status), core.git.Place { top: "", store: "", tree_of: tree_of.clone() }, "", (.Nothing, ""), folder, "")
+}
+
+/// The questions there are now, all handed over.
+priv fn asked(mut s: State, front: bool) -> str {
+    s.want_git(front)
+    let out: Vec<str> = []
+    while s.git.next_job(s.now_ns) is .Some(j) { out.push("<${j.folder}>") }
+    std.text.join(out, " ")
+}
+
+/// Git answers about `folder`.
+priv fn answer(mut s: State, folder: str, move got: Option<core.git.Repo>) -> bool {
+    s.git.finish(GitSeen { dir: s.vault.folder(), folder: folder.clone(), repo: move got })
+}
+
+priv const CHANGED: str = "# branch.head feat/x\0? Ação.md\0"
+
+test "what is on screen is asked about once, the note in use first, and again after a while" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        assert asked(mut r.a.s, true) == "<Pasta/> <>" && asked(mut r.a.s, true) == ""
+        assert answer(mut r.a.s, "Pasta/", .Some(repo(CHANGED, "Pasta/", ""))) && !answer(mut r.a.s, "", .None)
+        assert r.a.s.git.busy == 0 && asked(mut r.a.s, true) == ""
+        // No event tells of a commit, so the repository in use is looked at again by itself.
+        r.a.s.now_ns += 5 * SEC
+        assert asked(mut r.a.s, true) == "<Pasta/>"
+        assert !answer(mut r.a.s, "Pasta/", .Some(repo(CHANGED, "Pasta/", "")))
+        // Behind other windows nothing is looked at again. Back in front, everything is.
+        r.a.s.now_ns += 5 * SEC
+        assert asked(mut r.a.s, false) == "" && asked(mut r.a.s, true) == "<Pasta/> <>"
+        let _ = answer(mut r.a.s, "Pasta/", .Some(repo(CHANGED, "Pasta/", "")))
+        let _ = answer(mut r.a.s, "", .None)
+        r.a.s.now_ns += 60 * SEC
+        assert asked(mut r.a.s, true) == "<Pasta/> <>"
+        r.sh.close()
+    }
+}
+
+test "a save or a change on disk asks again soon, but not at once" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        let _ = asked(mut r.a.s, true)
+        let _ = answer(mut r.a.s, "Pasta/", .Some(repo(CHANGED, "Pasta/", "")))
+        let _ = answer(mut r.a.s, "", .None)
+        r.a.s.edited(r.a.s.docs[r.a.s.cur].buf.insert("x"))
+        r.a.s.save_doc(r.a.s.cur, false)
+        assert asked(mut r.a.s, true) == ""
+        r.a.s.now_ns += SEC
+        assert asked(mut r.a.s, true) == "<Pasta/>"
+        // Something changes while Git is looking: that answer may be old already.
+        r.a.s.git.recheck()
+        let _ = answer(mut r.a.s, "Pasta/", .Some(repo(CHANGED, "Pasta/", "")))
+        r.a.s.now_ns += SEC
+        assert asked(mut r.a.s, true) == "<Pasta/>"
+        r.sh.close()
+    }
+}
+
+test "a repository that is slow is asked less often" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        let _ = asked(mut r.a.s, true)
+        let _ = r.a.s.git.finish(GitSeen { dir: r.a.s.vault.folder(), folder: "Pasta/", repo: .Some(repo(CHANGED, "Pasta/", "")), took_ns: SEC })
+        r.a.s.now_ns += 19 * SEC
+        assert asked(mut r.a.s, true) == ""
+        r.a.s.now_ns += SEC
+        assert asked(mut r.a.s, true) == "<Pasta/>"
+        r.sh.close()
+    }
+}
+
+test "answers for another folder are dropped, and those on their way still count" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let two = two_folders(t.path())?
+        let old = two.r.a.s.vault.folder()
+        let n = std.text.split(asked(mut two.r.a.s, true), " ").len()
+        assert n > 0 && two.r.a.s.git.busy == n
+        two.r.go_space("home")
+        assert two.r.a.s.git.busy == n
+        let _ = asked(mut two.r.a.s, true)
+        let all = two.r.a.s.git.busy
+        assert !two.r.a.s.git.finish(GitSeen { dir: old, folder: "", repo: .Some(repo(CHANGED, "", "")) })
+        assert two.r.a.s.git.busy == all - 1 && two.r.a.s.git.around("Two.md").is_none()
+        two.r.sh.close()
+    }
+}
+
+test "rows and the status line say what is out of the ordinary, and stay clickable" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        let _ = asked(mut r.a.s, true)
+        r.w.invalidate()
+        r.frames(2)
+        let line = ui.key("root").child("main").child("status").child("git")
+        let row = row_id("Pasta/")
+        assert r.w.rect_of(line).is_none() && r.w.rect_of(row.child("branch")).is_none()
+        let _ = answer(mut r.a.s, "Pasta/", .Some(repo(CHANGED, "Pasta/", "main-copy")))
+        r.w.invalidate()
+        r.frames(2)
+        assert r.w.rect_of(line).is_some() && r.w.rect_of(row.child("branch")).is_some() && r.w.rect_of(row.child("wt")).is_some()
+        assert r.w.rect_of(row.child("git")).is_some() && r.w.rect_of(row_id("Pasta/Ação.md").child("git")).is_some()
+        assert r.a.s.git_words("Pasta/") == "feat/x · 1 changed · worktree of main-copy" && r.a.s.git_words("Pasta/Ação.md") == "New, not in Git yet"
+        assert r.a.s.git_mark("One.md").is_none() && r.a.s.git_words("One.md").is_empty()
+        // The whole name of the branch shows under the mouse, and clicks do what they did.
+        let (x, y) = middle(r.w.rect_of(row))
+        r.send(.Move { x, y })
+        assert r.a.s.tip is .Some(tip) && tip.name.starts_with("feat/x")
+        r.click(x, y)
+        assert !r.a.s.open_folders.contains("Pasta/")
+        r.right_row("Pasta/")
+        assert r.a.s.context is .Some(_)
+        r.key(.Escape, ui.Mods {})
+        // Back on the main branch with nothing changed, the row is as plain as any.
+        let _ = answer(mut r.a.s, "Pasta/", .Some(repo("# branch.head main\0", "Pasta/", "")))
+        r.w.invalidate()
+        r.frames(2)
+        assert r.w.rect_of(line).is_some() && r.w.rect_of(row.child("branch")).is_none() && r.w.rect_of(row.child("git")).is_none()
+        r.sh.close()
+    }
+}
+
+/// Runs Git in `dir`, away from the settings of this Mac.
+priv fn git(program: str, dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    for a in ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, dir)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "Git itself is asked about a repository, a worktree and a plain folder" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let program = find_git()
+        let assert .Some(at) = program
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = t.path().clone()
+        std.sys.Fs.make_dir_all("$dir/a b/sub")?
+        std.sys.Fs.make_dir_all("$dir/plain")?
+        std.sys.write_text("$dir/a b/One.md", "one\n")?
+        git(at, "$dir/a b", ["init", "-q", "-b", "main"])?
+        git(at, "$dir/a b", ["add", "-A"])?
+        git(at, "$dir/a b", ["commit", "-q", "-m", "one"])?
+        git(at, "$dir/a b", ["worktree", "add", "-q", "-b", "feat/x", "../wt"])?
+        std.sys.write_text("$dir/a b/One.md", "two\n")?
+        std.sys.write_text("$dir/a b/sub/Ação.md", "new\n")?
+        let main = ask(program, GitJob { dir: dir.clone(), folder: "a b/" })
+        assert main.repo is .Some(r) && r.head == "main" && r.on_trunk && r.changed == 2
+        assert main.repo is .Some(r) && r.mark("a b/One.md") == .Some(.Modified) && r.mark("a b/sub/Ação.md") == .Some(.Untracked) && r.mark("a b/sub/") == .Some(.Untracked)
+        let wt = ask(program, GitJob { dir: dir.clone(), folder: "wt/" })
+        assert wt.repo is .Some(r) && r.head == "feat/x" && r.tree_of == "a b" && r.changed == 0
+        assert ask(program, GitJob { dir: dir.clone(), folder: "plain/" }).repo.is_none()
+        // A vault that is a folder of a repository.
+        let inner = ask(program, GitJob { dir: "$dir/a b/sub", folder: "" })
+        assert inner.repo is .Some(r) && r.changed == 2 && r.mark("Ação.md") == .Some(.Untracked)
+        assert ask(.None, GitJob { dir: dir.clone(), folder: "a b/" }).repo.is_none()
+    }
+}
+
+test "the thread that asks Git answers what is on screen, and ends with the window" {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, ui.desktop.Host.Memory, std.tasks.PoolTasks } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        git(at, "${t.path()}/Pasta", ["init", "-q", "-b", "draft"])?
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        let asks = std.sync.Channel.new<GitJob>(GIT_IN_FLIGHT)
+        let told = std.sync.Channel.new<GitSeen>(GIT_IN_FLIGHT)
+        scope {
+            let asker = fork { ask_all(asks, told) }
+            r.a.s.want_git(true)
+            while r.a.s.git.next_job(r.a.s.now_ns) is .Some(j) { let _ = asks.try_send(move j) }
+            while r.a.s.git.busy > 0 {
+                let .Ok(g) = told.recv_timeout(20 * SEC) else { break }
+                let _ = r.a.s.git.finish(move g)
+            }
+            std.sync.Channel.close(asks)
+            std.tasks.Task.join_ok(move asker)
+        }
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move told)
+        assert r.a.s.git.busy == 0 && r.a.s.git_words("Pasta/") == "draft · 1 changed"
+        assert r.a.s.git_mark("Pasta/Ação.md") == .Some(.Untracked)
+        r.sh.close()
+    }
+}

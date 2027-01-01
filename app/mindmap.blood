@@ -1,0 +1,826 @@
+/// Mind maps on the page: ```` ```mindmap ```` blocks. `core.mindmap` reads the block, finds the notes and says
+/// where their cards go; this file keeps what a person did to a map and moves it, and
+/// `mindmap_draw.blood` paints it.
+///
+/// `Art` holds only the settings of the block, so the size of the drawing never waits for the notes.
+/// Everything else is a `MapView` in `State.maps`: the notes found, what is closed, focused and
+/// filtered, and how far the map is moved. A `Drawing` names its view. `State.settle_maps` finds the
+/// view of each block on screen and makes its map again once a note that it shows has changed and
+/// typing has rested. Nothing here writes to the notes on the map.
+///
+/// A causal map is a `MapView` too, with its arrows and loops in `causes`; `causalmap_draw.blood` has what is its own.
+namespace app
+
+/// Where the map is in its box: a point `p` of the map is at `x + p.x * k`.
+@derive(Copy)
+pub struct Camera {
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub k: f32 = 1.0
+    pub w: f32 = 0.0, pub h: f32 = 0.0
+    /// Moved by hand, so it stays when the box changes size.
+    pub moved: bool = false
+    priv refit: bool = true
+}
+
+/// A card that comes, goes or moves. `alpha`: how clear it was at the start.
+priv struct Travel { from: core.mindmap.Spot, to: core.mindmap.Spot, alpha: f32, leaves: bool }
+
+/// Cards on their way after a branch was closed or opened. The layout is at its end from the start.
+pub struct Shuffle {
+    at_ns: u64
+    cards: Map<u64, Travel> = Map.new()
+    /// Those that go, and the lines that go with them.
+    gone: Vec<u64> = []
+    wires: Vec<core.mindmap.Wire> = []
+    rows: Vec<core.mindmap.Row> = []
+}
+
+/// The side that is dragged. `x` and `y` are where in the window it began.
+@derive(Copy)
+pub struct Sizing { pub side: Side, x: f32, y: f32, w0: f32, h0: f32, pub w: f32, pub h: f32, room: f32, text: f32 }
+
+@derive(Copy, Eq)
+pub enum Side { Left, Right, Bottom, Corner }
+
+/// What the button went down on.
+@derive(Copy)
+priv enum Grab { None, Card { at: u64, x: f32, y: f32 }, Ground { x: f32, y: f32, dragged: bool } }
+
+pub struct MapView {
+    pub id: u64
+    /// The tab, the way in through embeds, how many maps are above it there, and the text of the block.
+    priv doc: u64, priv place: str, priv nth: u64, priv text: str
+    pub config: core.mindmap.Config
+    /// The note that the block is in, and the folder that its `from:` starts at.
+    priv home: str = "", priv base: str = ""
+    pub graph: core.mindmap.Graph = core.mindmap.Graph { nodes: [], levels: [], places: Map.new() }
+    pub placed: core.mindmap.Placed = core.mindmap.Placed { spots: [], shown: [], heads: [], wires: [], right: 0.0, bottom: 0.0 }
+    /// The chart, if that is what shows. Its rows are in the order of `placed.shown`.
+    pub chart: Option<core.mindmap.Chart> = .None
+    /// Why there is no map.
+    pub trouble: str = ""
+    /// `State.facts_no` when the notes were last read; 0 for never.
+    priv read_no: u64 = 0
+    priv live: bool = false
+
+    pub closed: Set<str>
+    pub picks: Vec<core.mindmap.Picked> = []
+    pub options: Vec<core.mindmap.Picked> = []
+    /// Path of the note that the map is limited to, and of the one whose links are listed.
+    pub focus: str = "", pub chosen: str = ""
+    pub find: str = ""
+    pub titles: bool = false
+    /// The saved view that is on.
+    pub view: str = ""
+    pub mode: core.mindmap.Mode = .Map
+    /// Of the chart. `subs` is false once all its branches were closed at a time. `today` is a day since 1970.
+    pub scale: core.mindmap.Scale = .Month, pub large: bool = false, pub subs: bool = true
+    priv today: Option<i64> = .None
+    pub hover: Option<u64> = .None
+    /// Which nodes stand out, if not all do. Kept current by `light`.
+    pub lit: Option<Vec<bool>> = .None
+
+    /// Of a causal map: its arrows and loops, where all goes, the loop that was picked, and which arrows stand out
+    /// when `lit` says that some do.
+    pub causes: core.mindmap.Causes = core.mindmap.Causes { ids: [], kinds: [], edges: [], loops: [] }
+    priv settled: core.mindmap.Placed = no_place()
+    pub loop_on: str = ""
+    pub lit_edges: Vec<bool> = []
+
+    /// On the page, and over the whole window.
+    pub cams: [Camera; 2] = [Camera {}, Camera {}]
+    priv grab: Grab = .None
+    /// The box that the mouse is in, and where: a pinch says neither.
+    priv mouse: Option<(u64, f32, f32)> = .None
+    pub edge: Option<Side> = .None
+    pub sizing: Option<Sizing> = .None
+    pub shuffle: Option<Shuffle> = .None
+    pub shuffle_no: u64 = 0
+    /// How far the list of links is scrolled.
+    pub list_y: f32 = 0.0
+
+    /// Whether the panel at the left is open; `.None` leaves it to the width.
+    priv rail: [Option<bool>; 2] = [.None, .None]
+    pub rail_y: f32 = 0.0
+    pub naming: Option<Naming> = .None
+    /// "Delete" was pressed once.
+    pub asking: bool = false
+    /// The keyboard in the whole window; see `mindmap_keys.blood`.
+    pub keys: MapKeys = MapKeys {}
+}
+
+/// What a note said when it was last looked at.
+pub struct Fact { priv tab: u64, priv rev: u64, priv mtime_ns: u64, priv size: u64, priv fields: core.mindmap.Value }
+
+/// `x` and `y` are in the box of the map. `left` and `top` are where that is in the window.
+@derive(Eq)
+pub enum MapMsg {
+    Down { x: f32, y: f32, left: f32, top: f32 }, Hover { x: f32, y: f32, left: f32, top: f32 }, Up, Leave
+    /// Mouse wheel with ⌘, or two fingers apart.
+    Zoom { x: f32, y: f32, by: f32 }, Pan { dx: f32, dy: f32 }
+    Fit, Enlarge, Source
+    Choose(str), OpenNote(str), Focus(str), ScrollList(f32)
+    /// In the panel. `See("")` lets go of the view that is on.
+    Rail, Find(str), Pick { prop: str, value: str }, See(str), Titles, Reset, ScrollRail(f32)
+    /// `NameStart(true)` renames the view that is on, and gives it what shows.
+    NameStart(bool), Name(str), NameDone, NameStop, DropView
+    Loop(str), Mode(core.mindmap.Mode), Scale(core.mindmap.Scale), Large(bool), Subs
+    /// Closes or opens the branch of a note.
+    Fold(str)
+    /// Only in the whole window.
+    Key(MapKey)
+}
+
+/// Longer than the spring takes to arrive.
+priv const SHUFFLE_NS: u64 = 400_000_000
+pub const SIDE: f32 = 6.0
+priv const LEAST_W: f32 = 240.0
+priv const LEAST_H: f32 = 160.0
+
+// ---- As a drawing
+
+priv fn read_either(causal: bool, text: str) -> core.mindmap.Config fails { core.mindmap.Bad } { if causal { core.mindmap.read_causal(text)? } else { core.mindmap.read(text)? } }
+
+priv fn read_map_block(d: Drawer, text: str) -> core.mindmap.Config fails { Undrawn } {
+    read_either(d is .Causal, text) catch {
+        core.mindmap.Bad { why, line } => fail Undrawn { why: if line == 0 { clip(why, 90) } else { "Line $line: ${clip(why, 90)}" } }
+    }
+}
+
+fn map_name(c: core.mindmap.Config) -> str { if c.causal is .Some(_) { "Causal map" } else { "Mind map" } }
+
+/// Its size on the page: a share of the text's width `width`, up to `room`.
+priv fn map_size(c: core.mindmap.Config, width: f32, room: f32) -> ui.Size {
+    ui.Size { w: std.num.clamp((width * c.width.to_f32()).round(), std.num.min(LEAST_W, width), std.num.max(width, room)), h: std.num.clamp(c.height.to_f32(), 80.0, 6000.0) }
+}
+
+// ---- Finding views
+
+priv struct Claimed { views: Vec<MapView>, last: u64, taken: Set<u64> }
+
+/// Gives every map in `lay`, the page of the note `home`, and in what it embeds, its view.
+priv fn Claimed.claim(mut c: Claimed, mut lay: Layout, doc: u64, place: str, home: str) {
+    let nth: u64 = 0
+    for k in 0..lay.framed.len() {
+        if !lay.framed[k].drawer.is_map() { continue }
+        nth += 1
+        let i = lay.framed[k].from
+        if lay.lines[i].drawing.is_empty() { continue }
+        let .Some(.Mindmap(config)) = lay.lines[i].drawing[0].art else { continue }
+        let d = lay.lines[i].drawing[0].map
+        // What can't be drawn keeps the last that could.
+        let text = lay.lines[i].drawing[0].made.clone()
+        let at = c.find(doc, place, d, text, nth)
+        if at == c.views.len() {
+            c.last += 1
+            let v = MapView { id: c.last, doc, place: place.clone(), nth, text: "", config: config.clone(), closed: Set.new() }
+            v.start()
+            c.views.push(move v)
+        }
+        let _ = c.taken.insert(c.views[at].id)
+        lay.lines[i].drawing[0].map = c.views[at].id
+        c.views[at].live = true
+        c.views[at].nth = nth
+        if c.views[at].home != home { c.views[at].home = home.clone(); c.views[at].read_no = 0 }
+        if c.views[at].text != text {
+            c.views[at].follow(config)
+            c.views[at].text = text
+            c.views[at].config = config.clone()
+            c.views[at].read_no = 0
+            c.views[at].check_views()
+        }
+        if c.views[at].sizing is .None { c.views[at].fit_box(0, lay.lines[i].drawing[0].w, lay.lines[i].drawing[0].h) }
+    }
+    for i in 0..lay.lines.len() {
+        for k in 0..lay.lines[i].embeds.len() {
+            if lay.lines[i].embeds[k].layout.framed.is_empty() && lay.lines[i].embeds[k].layout.lines.len() == 0 { continue }
+            let inner = "$place/${lay.lines[i].embeds[k].target}"
+            let from = lay.lines[i].embeds[k].path.clone()
+            c.claim(mut lay.lines[i].embeds[k].layout, doc, inner, from)
+        }
+    }
+}
+
+/// The view with this id, else the one of the same text, else the one at the same place.
+priv fn Claimed.find(c: Claimed, doc: u64, place: str, id: u64, text: str, nth: u64) -> u64 {
+    if id != 0 { for i in 0..c.views.len() { if c.views[i].id == id && !c.taken.contains(id) { return i } } }
+    for by_text in [true, false] {
+        for i in 0..c.views.len() {
+            if c.views[i].doc != doc || c.views[i].place != place || c.taken.contains(c.views[i].id) { continue }
+            if if by_text { c.views[i].text == text } else { c.views[i].nth == nth } { return i }
+        }
+    }
+    c.views.len()
+}
+
+/// Takes over what the new text says about the picture, where it says otherwise than the old one.
+priv fn MapView.follow(mut v: MapView, new: core.mindmap.Config) {
+    if v.config.mode != new.mode { v.mode = new.mode; v.refit() }
+    if v.config.causal.is_some() != new.causal.is_some() { v.loop_on = ""; v.closed = Set.new(); v.picks = []; v.focus = ""; v.titles = false }
+    if new.gantt is .Some(g) {
+        let was = v.config.gantt.clone()
+        if !(was is .Some(o) && o.scale == g.scale) { v.scale = g.scale }
+        if !(was is .Some(o) && o.large == g.large) { v.large = g.large }
+    }
+}
+
+/// The view a block starts with.
+priv fn MapView.start(mut v: MapView) {
+    v.mode = v.config.mode
+    if v.config.gantt is .Some(g) { v.scale = g.scale; v.large = g.large }
+    if v.config.first_view() is .Some(w) { v.take(w) }
+}
+
+/// Puts a saved view on.
+pub fn MapView.take(mut v: MapView, w: core.mindmap.View) {
+    v.picks = w.filters.clone()
+    v.closed = Set.new()
+    for p in w.closed { let _ = v.closed.insert(p.clone()) }
+    v.mode = w.mode ?? v.config.mode
+    v.view = w.name.clone()
+}
+
+/// Finds the view of every map on screen, and brings up to date those whose notes changed.
+pub fn State.settle_maps(mut s: State) {
+    let c = Claimed { views: std.mem.replace(mut s.maps, []), last: s.last_map, taken: Set.new() }
+    for i in 0..c.views.len() { c.views[i].live = false }
+    for pane in s.pane_ids() {
+        if s.front(pane) is .Some(i) {
+            let lay = std.mem.replace(mut s.docs[i].layout, Layout {})
+            if lay.draws() { c.claim(mut lay, s.docs[i].id, "", s.docs[i].path) }
+            s.docs[i].layout = move lay
+        }
+    }
+    s.last_map = c.last
+    let views = move c.views
+    let held = if s.viewer is .Some(w) { w.map } else { 0 }
+    let open: Vec<u64> = [d.id for d in s.docs]
+    views.retain { v => v.id == held || open.contains(v.doc) }
+    let new = false
+    let any = false
+    for v in views { if v.live || v.id == held { any = true; if v.read_no == 0 { new = true } } }
+    if any {
+        if new || (s.facts_news != s.news && s.now_ns >= s.quiet_at) { s.look_at_notes(mut views) }
+        let today: Option<i64> = if s.clock is .Some(t) { .Some(core.mindmap.day_of(t.date.year.to_i64(), t.date.month.to_i64(), t.date.day.to_i64())) } else { .None }
+        for i in 0..views.len() {
+            // The line of today moves on at midnight.
+            if views[i].today != today { views[i].today = today; if views[i].chart is .Some(_) { views[i].arrange() } }
+            if (views[i].live || views[i].id == held) && views[i].read_no != s.facts_no { s.read_map(mut views[i]) }
+            if views[i].shuffle is .Some(m) && s.now_ns >= m.at_ns + SHUFFLE_NS { views[i].shuffle = .None }
+        }
+        if held != 0 { for i in 0..views.len() { if views[i].id == held { views[i].fit_box(1, s.win_w, s.win_h) } } }
+    } else if !s.facts.is_empty() && views.is_empty() {
+        s.facts.clear()
+        s.facts_news = 0
+    }
+    for i in 0..views.len() {
+        if views[i].id != held { views[i].keys = MapKeys {} }
+        views[i].fit()
+    }
+    s.maps = move views
+}
+
+/// Reads the properties of the notes in the folders of `views`, those that changed, and notes if any did.
+priv fn State.look_at_notes(mut s: State, mut views: Vec<MapView>) {
+    s.facts_news = s.news
+    let paths = [n.path.clone() for n in s.vault.notes]
+    let wide: Vec<core.mindmap.Config> = []
+    for i in 0..views.len() {
+        let base = views[i].config.base(paths, views[i].home)
+        if views[i].base != base { views[i].base = base; views[i].read_no = 0 }
+        wide.push(views[i].config.under(views[i].base))
+    }
+    let open: Map<str, u64> = Map.new()
+    for i in 0..s.docs.len() { open.insert(s.docs[i].path.clone(), i) }
+    let was = std.mem.replace(mut s.facts, Map.new())
+    let changed = false
+    for n in 0..s.vault.notes.len() {
+        let path = s.vault.notes[n].path.clone()
+        let near = for c in wide { if c.reaches(path) { break true } } else { false }
+        if !near { continue }
+        let now = Fact { tab: 0, rev: 0, mtime_ns: s.vault.notes[n].mtime_ns, size: s.vault.notes[n].size, fields: .Null }
+        // What is typed in a tab counts before it is saved.
+        let tab = open.lookup(path)
+        if tab is .Some(i) { now.tab = s.docs[i].id; now.rev = s.docs[i].buf.rev }
+        let had = was.lookup(path)
+        let same = had is .Some(f) && f.tab == now.tab && f.rev == now.rev && f.mtime_ns == now.mtime_ns && f.size == now.size
+        if same && had is .Some(f) { s.facts.insert(path, f.clone()); continue }
+        now.fields = core.mindmap.fields_of(if tab is .Some(i) { s.docs[i].buf.text() } else { s.vault.text(n.to_u32()) })
+        if !(had is .Some(f) && f.fields == now.fields) { changed = true }
+        s.facts.insert(path, move now)
+    }
+    if changed || s.facts.len() != was.len() || s.facts_no == 0 { s.facts_no += 1 }
+}
+
+/// Finds the notes of a map and lays them out.
+priv fn State.read_map(s: State, mut v: MapView) {
+    let first = v.read_no == 0
+    v.read_no = s.facts_no
+    v.shuffle = .None
+    v.hover = .None
+    v.trouble = ""
+    let paths = [n.path.clone() for n in s.vault.notes]
+    let config = v.config.under(v.base)
+    if v.config.causal is .Some(o) {
+        let made = try core.mindmap.collect_causes(config, paths, { i => if s.facts.lookup(paths[i]) is .Some(f) { f.fields } else { .Null } }, { name, from => s.note_led_to(name, from) })
+        match move made {
+            .Ok(all) => { v.settled = all.0.settle(o, all.1.edges); v.graph = all.0.clone(); v.causes = all.1.clone() }
+            .Err(e) => v.fail_with(e.why)
+        }
+        if v.causes.loop_named(v.loop_on) is .None { v.loop_on = "" }
+    } else {
+        let made = try core.mindmap.collect(config, paths, { i => if s.facts.lookup(paths[i]) is .Some(f) { f.fields } else { .Null } })
+        match move made {
+            .Ok(g) => { g.connect(v.config) { name, from => s.note_led_to(name, from) }; v.graph = move g }
+            .Err(e) => v.fail_with(e.why)
+        }
+    }
+    v.options = v.graph.options(v.config)
+    if v.graph.find(v.focus) is .None { v.focus = "" }
+    if v.graph.find(v.chosen) is .None { v.chosen = "" }
+    v.arrange()
+    if first { v.refit() }
+}
+
+/// The note that a link leads to.
+priv fn State.note_led_to(s: State, name: str, from: str) -> Option<str> { if s.vault.resolve(name, from) is .Some(id) { .Some(s.vault.notes[id.to_u64()].path.clone()) } else { .None } }
+
+priv fn MapView.fail_with(mut v: MapView, why: str) {
+    v.trouble = why.clone()
+    v.graph = core.mindmap.Graph { nodes: [], levels: [], places: Map.new() }
+    v.causes = core.mindmap.Causes { ids: [], kinds: [], edges: [], loops: [] }
+    v.settled = no_place()
+}
+
+// ---- The map
+
+priv fn no_place() -> core.mindmap.Placed { core.mindmap.Placed { spots: [], shown: [], heads: [], wires: [], right: 0.0, bottom: 0.0 } }
+
+/// Lays out what filters, focus and closed branches leave.
+pub fn MapView.arrange(mut v: MapView) {
+    v.placed = no_place()
+    v.chart = .None
+    if v.graph.levels.is_empty() { v.light(); return }
+    v.trouble = ""
+    let seen = v.graph.visible(v.config, v.closed, v.picks)
+    if v.graph.find(v.focus) is .Some(i) {
+        let line = v.graph.lineage(i)
+        for k in 0..seen.len() { seen[k] = seen[k] && line[k] }
+    }
+    match v.mode {
+        .Map => v.placed = v.graph.place(v.config, seen)
+        .Causal => v.placed = v.settled.clone()
+        .Kanban => match try v.graph.board(v.config, seen) {
+            .Ok(b) => v.placed = b.clone()
+            .Err(e) => v.trouble = e.why.clone()
+        }
+        .Gantt => match try v.graph.chart(v.config, seen, v.scale, v.large, v.today) {
+            .Ok(c) => {
+                let spots: Vec<core.mindmap.Spot> = Vec.filled(v.graph.nodes.len(), core.mindmap.Spot { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+                for r in c.rows { spots[r.node] = core.mindmap.Spot { x: 0.0, y: r.y, w: c.right, h: c.row_h } }
+                v.placed = core.mindmap.Placed { spots: move spots, shown: [r.node for r in c.rows], heads: [], wires: [], right: c.right, bottom: c.bottom }
+                v.chart = .Some(c.clone())
+            }
+            .Err(e) => v.trouble = e.why.clone()
+        }
+    }
+    v.light()
+}
+
+/// Works out what stands out: what is searched for, else all that is linked to the card under the mouse
+/// or the chosen one, however far.
+pub fn MapView.light(mut v: MapView) {
+    v.lit = .None
+    let n = v.graph.nodes.len()
+    if !v.find.trim().is_empty() {
+        let term = std.text.lower(v.find.trim())
+        if v.config.causal is .Some(_) {
+            v.lit = .Some([v.causes.has(v.graph, i, term) for i in 0..n])
+            v.lit_edges = Vec.filled(v.causes.edges.len(), false)
+        } else { v.lit = .Some([x.has(term) for x in v.graph.nodes]) }
+        return
+    }
+    if v.config.causal is .Some(_) { return v.light_causes() }
+    let of = v.hover
+    if of is .None { of = v.graph.find(v.chosen) }
+    let .Some(i) = of else { return }
+    if !v.placed.shown.contains(i) { return }
+    let up: Vec<Vec<u64>> = [[] for _ in 0..n]
+    let down: Vec<Vec<u64>> = [[] for _ in 0..n]
+    if v.mode is .Map { for w in v.placed.wires { up[w.to].push(w.from); down[w.from].push(w.to) } } else {
+        // Without lines, by what each note belongs to.
+        for k in 0..n { if v.graph.nodes[k].parent is .Some(p) { up[k].push(p); down[p].push(k) } }
+    }
+    let on: Vec<bool> = Vec.filled(n, false)
+    on[i] = true
+    for step in [up, down] {
+        let todo: Vec<u64> = [i]
+        while todo.try_pop() is .Some(k) { for m in step[k] { if !on[m] { on[m] = true; todo.push(m) } } }
+    }
+    v.lit = .Some(move on)
+}
+
+/// How far along `shuffle` is. As `motion.SWIFT`, which draws it.
+fn Shuffle.progress(m: Shuffle, now_ns: u64) -> f32 {
+    let t = (now_ns - std.num.min(now_ns, m.at_ns)).to_f32() / 1.0e9 * 6.2832 / motion.SWIFT.enter.duration
+    1.0 - (1.0 + t) * (0.0 - t).exp()
+}
+
+priv fn mix64(a: f64, b: f64, p: f32) -> f64 { a + (b - a) * p.to_f64() }
+priv fn mix_spot(a: core.mindmap.Spot, b: core.mindmap.Spot, p: f32) -> core.mindmap.Spot {
+    core.mindmap.Spot { x: mix64(a.x, b.x, p), y: mix64(a.y, b.y, p), w: mix64(a.w, b.w, p), h: mix64(a.h, b.h, p) }
+}
+
+/// Where the card of node `i` shows and how clearly, `p` of the way through `shuffle`.
+pub fn MapView.card(v: MapView, i: u64, p: f32) -> (core.mindmap.Spot, f32) {
+    if p < 1.0 && v.shuffle is .Some(m) && m.cards.lookup(i) is .Some(t) { return (mix_spot(t.from, t.to, p), mix(t.alpha, if t.leaves { 0.0 } else { 1.0 }, p)) }
+    (v.placed.spots[i], 1.0)
+}
+
+/// Opens or closes the branch under node `i`. Unless `still`, its cards slide out of the card or into it.
+pub fn MapView.toggle(mut v: MapView, i: u64, still: bool, now_ns: u64) {
+    let path = v.graph.nodes[i].path.clone()
+    let p = if v.shuffle is .Some(m) { m.progress(now_ns) } else { 1.0 }
+    let was: Map<u64, (core.mindmap.Spot, f32)> = Map.new()
+    for k in v.placed.shown { was.insert(k, v.card(k, p)) }
+    let old_wires = v.placed.wires.clone()
+    let old_rows = if v.chart is .Some(c) { c.rows.clone() } else { [] }
+    if v.shuffle is .Some(m) {
+        for k in m.gone { was.insert(k, v.card(k, p)) }
+        for w in m.wires { old_wires.push(w) }
+        for r in m.rows { old_rows.push(r.clone()) }
+    }
+    if v.closed.contains(path) { let _ = v.closed.remove(path) } else { let _ = v.closed.insert(path) }
+    v.arrange()
+    v.shuffle = .None
+    if still || i >= v.placed.spots.len() { return }
+    let now: Set<u64> = Set.new()
+    for k in v.placed.shown { let _ = now.insert(k) }
+    // Beside the card, where the branch comes from and goes to.
+    let root = v.placed.spots[i]
+    let gap = if v.mode is .Map { v.config.sizes.col_gap / 2.0 } else { 0.0 }
+    let m = Shuffle { at_ns: now_ns }
+    for k in v.placed.shown {
+        let to = v.placed.spots[k]
+        let (from, alpha) = was.lookup(k) ?? (core.mindmap.Spot { x: to.x - gap, y: (if was.lookup(i) is .Some(r) { r.0.y + r.0.h / 2.0 } else { root.y + root.h / 2.0 }) - to.h / 2.0, w: to.w, h: to.h }, 0.0)
+        if from != to || alpha < 1.0 { m.cards.insert(k, Travel { from, to, alpha, leaves: false }) }
+    }
+    for (k, c) in was.entries() {
+        if now.contains(k) { continue }
+        m.cards.insert(k, Travel { from: c.0, to: core.mindmap.Spot { x: c.0.x - gap, y: root.y + root.h / 2.0 - c.0.h / 2.0, w: c.0.w, h: c.0.h }, alpha: c.1, leaves: true })
+        m.gone.push(k)
+    }
+    let seen: Set<u64> = Set.new()
+    for w in old_wires {
+        if now.contains(w.from) && now.contains(w.to) { continue }
+        if seen.insert(w.from * core.mindmap.MOST_CARDS + w.to) { m.wires.push(w) }
+    }
+    let kept: Set<u64> = Set.new()
+    for r in old_rows { if m.gone.contains(r.node) && kept.insert(r.node) { m.rows.push(r.clone()) } }
+    if m.cards.is_empty() { return }
+    v.shuffle = .Some(move m)
+    v.shuffle_no += 1
+}
+
+// ---- Moving it
+
+/// Before the map fills the window: it starts out whole.
+pub fn MapView.open_wide(mut v: MapView) { v.cams[1] = Camera {}; v.keys = MapKeys { last: v.chosen.clone() }; v.chosen = ""; v.light() }
+
+priv fn MapView.fit_box(mut v: MapView, cam: u64, w: f32, h: f32) {
+    if v.cams[cam].w == w && v.cams[cam].h == h { return }
+    v.cams[cam].w = w
+    v.cams[cam].h = h
+    if !v.cams[cam].moved { v.cams[cam].refit = true }
+}
+
+pub fn MapView.refit(mut v: MapView) { for c in 0..2u64 { v.cams[c].refit = true; v.cams[c].moved = false } }
+
+/// Shows the whole map, as the plugin does, for the boxes that ask for it.
+priv fn MapView.fit(mut v: MapView) {
+    for c in 0..2u64 {
+        if !v.cams[c].refit || v.cams[c].w <= 0.0 { continue }
+        v.cams[c].refit = false
+        let left = v.rail_w(c)
+        // The plugin leaves the margins out below half size, and cuts the last cards.
+        let k = std.num.min((v.cams[c].w - left) / (v.placed.right.to_f32() + 40.0), v.cams[c].h / (v.placed.bottom.to_f32() + 40.0))
+        // The name of the last month of a chart reaches past its line.
+        let past = if v.chart is .Some(_) { map_margin(v) } else { 0.0 }
+        k = std.num.min(k, (v.cams[c].w - left - 28.0) / std.num.max(1.0, v.placed.right.to_f32() + past))
+        v.cams[c].k = std.num.clamp(k, 0.02, 1.4)
+        v.cams[c].x = left + 20.0
+        v.cams[c].y = 8.0
+        if c == 1 && v.keys.on { v.bring_card() }
+    }
+}
+
+/// Whether the button is down on it.
+pub fn MapView.dragging(v: MapView) -> bool { !(v.grab is .None) || v.sizing is .Some(_) }
+
+/// Keeps the point under the mouse where it is.
+fn MapView.zoom_at(mut v: MapView, cam: u64, x: f32, y: f32, by: f32) {
+    let was = v.cams[cam].k
+    let k = std.num.clamp(was * by, std.num.min(was, 0.2), 3.0)
+    v.cams[cam].x = x - (x - v.cams[cam].x) * k / was
+    v.cams[cam].y = y - (y - v.cams[cam].y) * k / was
+    v.cams[cam].k = k
+    v.cams[cam].moved = true
+}
+
+/// Never so far that nothing is left in sight.
+fn MapView.pan(mut v: MapView, cam: u64, dx: f32, dy: f32) {
+    let c = v.cams[cam]
+    let keep: f32 = 60.0
+    v.cams[cam].x = std.num.clamp(c.x + dx, keep - v.placed.right.to_f32() * c.k, std.num.max(c.w - keep, keep))
+    v.cams[cam].y = std.num.clamp(c.y + dy, keep - v.placed.bottom.to_f32() * c.k, std.num.max(c.h - keep, keep))
+    v.cams[cam].moved = true
+}
+
+/// The card at a point of the box, and whether that is on its `+` or `−`.
+pub fn MapView.card_at(v: MapView, cam: u64, x: f32, y: f32) -> Option<(u64, bool)> {
+    let c = v.cams[cam]
+    let mx = ((x - c.x) / c.k).to_f64()
+    let my = ((y - c.y) / c.k).to_f64()
+    for n in 0..v.placed.shown.len() {
+        let i = v.placed.shown[n]
+        let q = v.placed.spots[i]
+        if mx < q.x || mx >= q.x + q.w || my < q.y || my >= q.y + q.h { continue }
+        // Easy to hit, however small the map.
+        let reach = std.num.max(14.0, 9.0 / c.k).to_f64()
+        let has = !v.graph.nodes[i].kids.is_empty()
+        let sx = q.x + q.w - 16.0
+        let sy = q.y + 15.0
+        if v.chart is .Some(t) { has = t.rows[n].has_kids; sx = t.sign_x(n); sy = q.y + q.h / 2.0 }
+        let dx = mx - sx
+        let dy = my - sy
+        return .Some((i, has && dx * dx + dy * dy <= reach * reach))
+    }
+    .None
+}
+
+/// The side of the box at a point.
+priv fn MapView.side_at(v: MapView, x: f32, y: f32) -> Option<Side> {
+    let c = v.cams[0]
+    let below = y >= c.h - SIDE
+    if below && x >= c.w - SIDE * 3.0 { return .Some(.Corner) }
+    if below { return .Some(.Bottom) }
+    if x < SIDE { return .Some(.Left) }
+    if x >= c.w - SIDE { return .Some(.Right) }
+    .None
+}
+
+// ---- Messages
+
+pub fn Msg.moves_map(m: Msg) -> bool { m is .Map { act, .. } && (act is .Hover { .. } | .Leave | .Up) }
+
+pub fn State.map_at(s: State, id: u64) -> Option<u64> {
+    if id == 0 { return .None }
+    for i in 0..s.maps.len() { if s.maps[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn State.map_msg(mut s: State, id: u64, cam: u64, move act: MapMsg) needs { ui.WindowHost, std.sys.Fs } {
+    let .Some(m) = s.map_at(id) else { return }
+    if act is .Key(k) { return s.map_key(m, k.clone()) }
+    s.maps[m].by_mouse(cam, act)
+    if act is .Loop(_) | .Mode(_) | .Scale(_) | .Large(_) | .Subs | .Rail | .Find(_) | .Pick { .. } | .See(_) | .Titles | .Reset | .ScrollRail(_) | .NameStart(_) | .Name(_) | .NameDone | .NameStop | .DropView {
+        // Their block is the one that is written to.
+        if cam == 0 { s.use_tab(s.maps[m].doc) }
+        let _ = s.rail_msg(m, cam, act)
+        return
+    }
+    match move act {
+        .Down { x, y, left, top } => {
+            // The page keeps the keyboard, and the note of the map becomes the one in use.
+            if cam == 0 { s.use_tab(s.maps[m].doc); s.want_page = true }
+            if s.map_at(id) is .None { return }
+            let side: Option<Side> = if cam == 0 && s.can_size(m) { s.maps[m].side_at(x, y) } else { .None }
+            if side is .Some(e) {
+                let c = s.maps[m].cams[0]
+                let .Some(i) = s.tab_of(s.maps[m].doc) else { return }
+                s.maps[m].sizing = .Some(Sizing { side: e, x: left + x, y: top + y, w0: c.w, h0: c.h, w: c.w, h: c.h, room: s.docs[i].layout.room, text: s.docs[i].layout.width })
+            } else {
+                s.maps[m].grab = match s.maps[m].card_at(cam, x, y) {
+                    .Some(hit) => if hit.1 { Grab.None } else { .Card { at: hit.0, x, y } }
+                    .None => .Ground { x, y, dragged: false }
+                }
+                if s.maps[m].card_at(cam, x, y) is .Some(hit) && hit.1 { s.maps[m].toggle(hit.0, s.still, s.now_ns) }
+            }
+        }
+        .Hover { x, y, left, top } => {
+            s.maps[m].mouse = .Some((cam, x, y))
+            // It left the lines of the page, and what shows beside them.
+            s.pointer = .None
+            if s.maps[m].sizing is .Some(_) { return s.drag_side(m, left + x, top + y) }
+            match s.maps[m].grab {
+                // A card is as good as the ground to drag the map by.
+                .Card { x: x0, y: y0, .. } => if std.num.max((x - x0).abs(), (y - y0).abs()) > 4.0 { s.maps[m].pan(cam, x - x0, y - y0); s.maps[m].grab = .Ground { x, y, dragged: true } }
+                .Ground { x: x0, y: y0, dragged } => if dragged || std.num.max((x - x0).abs(), (y - y0).abs()) > 2.0 { s.maps[m].pan(cam, x - x0, y - y0); s.maps[m].grab = .Ground { x, y, dragged: true } }
+                .None => {
+                    s.maps[m].edge = if cam == 0 && s.can_size(m) { s.maps[m].side_at(x, y) } else { .None }
+                    let on: Option<u64> = if s.maps[m].card_at(cam, x, y) is .Some(hit) { .Some(hit.0) } else { .None }
+                    if on != s.maps[m].hover { s.maps[m].hover = on; s.maps[m].light() }
+                }
+            }
+        }
+        .Up => {
+            if s.maps[m].sizing is .Some(_) { return s.drop_side(m) }
+            match std.mem.replace(mut s.maps[m].grab, .None) {
+                .Card { at, .. } => if at < s.maps[m].graph.nodes.len() { s.choose_card(m, s.maps[m].graph.nodes[at].path.clone()) }
+                .Ground { dragged, .. } => if !dragged { s.choose_card(m, "") }
+                .None => {}
+            }
+        }
+        .Leave => {
+            s.maps[m].mouse = .None
+            s.maps[m].edge = .None
+            if s.maps[m].hover is .Some(_) { s.maps[m].hover = .None; s.maps[m].light() }
+        }
+        .Zoom { x, y, by } => s.maps[m].zoom_at(cam, x, y, by)
+        .Pan { dx, dy } => s.maps[m].pan(cam, dx, dy)
+        .Fit => { s.maps[m].cams[cam].refit = true; s.maps[m].cams[cam].moved = false }
+        .Enlarge => { s.use_tab(s.maps[m].doc); if s.shown_on(id) is .Some(line) { let _ = s.enlarge(line) } }
+        .Source => { if cam == 1 { s.panel = .None }; s.use_tab(s.maps[m].doc); if s.line_of_map(id) is .Some(line) { s.edit_drawing(line); s.want_page = true } }
+        .Choose(path) => s.choose_card(m, path)
+        .OpenNote(path) => { if cam == 0 { s.use_tab(s.maps[m].doc) } else { s.panel = .None }; s.visit(path, .None) }
+        .Fold(path) => if s.maps[m].graph.find(path) is .Some(i) { s.maps[m].toggle(i, s.still, s.now_ns) }
+        .Focus(path) => {
+            s.maps[m].focus = move path
+            s.maps[m].chosen = ""
+            s.maps[m].shuffle = .None
+            s.maps[m].arrange()
+            s.maps[m].refit()
+        }
+        .ScrollList(by) => s.maps[m].list_y = std.num.max(0.0, s.maps[m].list_y + by)
+        _ => {}
+    }
+}
+
+// ---- The right button
+
+/// What a right press at a point of a map is on. The tab of the map becomes the one in use.
+pub fn State.map_press(mut s: State, id: u64, cam: u64, x: f32, y: f32) -> Option<MapSpot> {
+    let .Some(m) = s.map_at(id) else { return .None }
+    s.maps[m].grab = .None
+    if cam == 0 { s.use_tab(s.maps[m].doc) }
+    let path = if s.maps[m].card_at(cam, x, y) is .Some(hit) { s.maps[m].graph.nodes[hit.0].path.clone() } else { "" }
+    .Some(MapSpot { id, cam, path })
+}
+
+/// A causal map has no branches to see one of.
+fn MapView.can_focus(v: MapView) -> bool { v.config.causal is .None }
+
+/// Whether `a` can be done to a map, or to a card of it.
+pub fn State.can_on_map(s: State, t: Thing, a: Action) -> bool {
+    let c = match t { .Card(c) | .MindMap(c) => c.clone(), _ => return false }
+    let .Some(m) = s.map_at(c.id) else { return false }
+    match a {
+        .Focus => s.maps[m].can_focus() && s.maps[m].graph.find(c.path) is .Some(_) && s.maps[m].focus != c.path
+        .Shut | .Unshut => s.maps[m].graph.find(c.path) is .Some(i) && !s.maps[m].graph.nodes[i].kids.is_empty() && s.maps[m].closed.contains(c.path) == (a is .Unshut)
+        .CopyImage => !s.maps[m].placed.shown.is_empty()
+        .EditSource => s.line_of_map(c.id) is .Some(_)
+        .Fit | .Reset => true
+        _ => false
+    }
+}
+
+/// Does what `State.can` allowed.
+pub fn State.act_on_map(mut s: State, t: Thing, c: MapSpot, a: Action) needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    match a {
+        .Open => s.map_msg(c.id, c.cam, .OpenNote(c.path.clone()))
+        .OpenBeside => { if c.cam == 1 { s.panel = .None; s.want_page = true }; s.open_beside(c.path, .None) }
+        .CopyLink => s.copy_out(s.link_for(t, c.path), "link")
+        .Focus => s.map_msg(c.id, c.cam, .Focus(c.path.clone()))
+        .Shut | .Unshut => s.map_msg(c.id, c.cam, .Fold(c.path.clone()))
+        .Fit => s.map_msg(c.id, c.cam, .Fit)
+        .Reset => s.map_msg(c.id, c.cam, .Reset)
+        .EditSource => s.map_msg(c.id, c.cam, .Source)
+        .CopyImage => if s.map_at(c.id) is .Some(m) {
+            let png = map_png(s.maps[m], s.is_dark())
+            let done = png is .Some(bytes) && (try ui.desktop.clipboard_write_png(bytes)).is_ok()
+            s.say(if done { "Copied as an image" } else { "Could not copy as an image: the map may be too large" }, !done)
+        }
+        _ => {}
+    }
+}
+
+/// Two fingers on the trackpad made the map under the mouse `by` times as large. False if there is none.
+pub fn State.pinch(mut s: State, by: f32) -> bool {
+    if s.panel is .Graph { return s.pinch_graph(by) }
+    for m in 0..s.maps.len() {
+        let .Some((cam, x, y)) = s.maps[m].mouse else { continue }
+        let wide = s.viewer is .Some(w) && w.map == s.maps[m].id
+        if if cam == 1 { !wide } else { s.panel != .None || !s.maps[m].live } { continue }
+        s.maps[m].zoom_at(cam, x, y, std.num.max(by, 0.1))
+        return true
+    }
+    false
+}
+
+/// Lists the links of a card, or closes the list if `path` is empty.
+fn State.choose_card(mut s: State, m: u64, path: str) {
+    s.maps[m].chosen = path.clone()
+    if !path.is_empty() { s.maps[m].keys.last = path.clone() }
+    s.maps[m].keys.link = 0
+    s.maps[m].list_y = 0.0
+    s.maps[m].light()
+}
+
+/// Closes the list of links that is open, for Escape. False if there is none.
+pub fn State.close_card(mut s: State) -> bool {
+    let id = if s.viewer is .Some(w) { w.map } else { 0 }
+    if s.map_at(id) is .Some(m) { return s.map_back(m) }
+    for m in 0..s.maps.len() {
+        if s.maps[m].chosen.is_empty() || !s.maps[m].live { continue }
+        s.choose_card(m, "")
+        return true
+    }
+    false
+}
+
+priv fn State.tab_of(s: State, doc: u64) -> Option<u64> {
+    for i in 0..s.docs.len() { if s.docs[i].id == doc { return .Some(i) } }
+    .None
+}
+
+priv fn State.use_tab(mut s: State, doc: u64) {
+    if s.tab_of(doc) is .Some(i) && i != s.cur { let pane = s.docs[i].pane; s.focus_pane(pane) }
+}
+
+/// The opening fence of a map in the note in use.
+pub fn State.line_of_map(s: State, id: u64) -> Option<u64> {
+    if !s.has_doc() { return .None }
+    for f in s.docs[s.cur].layout.framed {
+        if !s.docs[s.cur].layout.lines[f.from].drawing.is_empty() && s.docs[s.cur].layout.lines[f.from].drawing[0].map == id { return .Some(f.from) }
+    }
+    .None
+}
+
+/// The line it is painted on: below its source, that is the closing fence.
+pub fn State.shown_on(s: State, id: u64) -> Option<u64> {
+    let .Some(from) = s.line_of_map(id) else { return .None }
+    let lay = s.docs[s.cur].layout
+    if lay.drawing_on(from) is .None && lay.framed_at(from) is .Some(k) { .Some(lay.framed[k].to - 1) } else { .Some(from) }
+}
+
+// ---- Another size
+
+/// Whether nothing may be written in the note of map `m`.
+pub fn State.map_shut(s: State, m: u64) -> bool { s.is_shut(s.tab_of(s.maps[m].doc) ?? s.docs.len()) }
+
+/// Not inside an embed, and not when nothing may be written.
+priv fn State.can_size(s: State, m: u64) -> bool { !s.map_shut(m) && s.maps[m].place.is_empty() }
+
+priv fn State.drag_side(mut s: State, m: u64, x: f32, y: f32) {
+    let .Some(z) = s.maps[m].sizing else { return }
+    // The map stays in the middle, so its sides move together.
+    let dx = match z.side { .Left => (z.x - x) * 2.0, .Right | .Corner => (x - z.x) * 2.0, .Bottom => 0.0 }
+    let dy = if z.side is .Bottom | .Corner { y - z.y } else { 0.0 }
+    z.w = std.num.clamp(z.w0 + dx, std.num.min(LEAST_W, z.text), std.num.max(z.room, z.text))
+    if (z.w - z.text).abs() < 12.0 && !(z.side is .Bottom) { z.w = z.text }
+    z.h = std.num.clamp((z.h0 + dy).round(), LEAST_H, 6000.0)
+    s.maps[m].sizing = .Some(z)
+    s.maps[m].fit_box(0, z.w, z.h)
+    s.show_size(m, z.w, z.h)
+}
+
+/// Gives the block on the page another size until its text says so.
+priv fn State.show_size(mut s: State, m: u64, w: f32, h: f32) {
+    let .Some(i) = s.tab_of(s.maps[m].doc) else { return }
+    s.docs[i].layout.size_drawing(s.maps[m].id, w, h)
+}
+
+/// Writes the new size in the block, as one step to undo.
+priv fn State.drop_side(mut s: State, m: u64) needs { ui.WindowHost } {
+    let .Some(z) = std.mem.replace(mut s.maps[m].sizing, .None) else { return }
+    let keys: Vec<(str, str)> = []
+    if z.w != z.w0 { keys.push(("width", " ${(z.w * 100.0 / std.num.max(1.0, z.text)).round().to_u64()}%")) }
+    if z.h != z.h0 { keys.push(("height", " ${z.h.to_u64()}")) }
+    if keys.is_empty() { return }
+    // Back again if that is not to be.
+    if !s.write_map(s.maps[m].id, keys) { s.show_size(m, z.w0, z.h0) }
+}
+
+/// Sets keys of a block to values that are YAML already, or takes them out where the value is empty.
+/// Everything else in the note keeps its bytes. False if nothing was written.
+pub fn State.write_map(mut s: State, id: u64, keys: Vec<(str, str)>) -> bool needs { ui.WindowHost } {
+    if s.shut() { s.say(s.why_shut(), true); return false }
+    let .Some(line) = s.line_of_map(id) else { return false }
+    let i = s.cur
+    let .Some(k) = s.docs[i].layout.framed_at(line) else { return false }
+    let f = s.docs[i].layout.framed[k]
+    if s.fold_stops(f.from, f.to - 1, false) { return false }
+    let lines = [s.docs[i].buf.line(n).to_owned() for n in f.from + 1..f.to - 1]
+    let .Some(new) = core.mindmap.set_keys(lines, keys) else { s.say("Could not change this block: edit its source instead", true); return false }
+    let from: u64 = 0
+    while from < lines.len() && from < new.len() && lines[from] == new[from] { from += 1 }
+    let keep: u64 = 0
+    while keep < lines.len() - from && keep < new.len() - from && lines[lines.len() - 1 - keep] == new[new.len() - 1 - keep] { keep += 1 }
+    if from == lines.len() && from == new.len() { return true }
+    // Whole lines, each with its break.
+    let eol = s.docs[i].buf.eol_after(f.from)
+    let text = std.text.join(["${new[n]}$eol" for n in from..new.len() - keep], "")
+    let at = core.buffer.Pos { line: f.from + 1 + from, col: 0 }
+    let to = core.buffer.Pos { line: f.from + 1 + lines.len() - keep, col: 0 }
+    s.changed(s.docs[i].buf.splice(at, to, text))
+    true
+}

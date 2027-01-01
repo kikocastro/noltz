@@ -1,0 +1,196 @@
+namespace core.tasks
+
+priv const TODAY: i64 = 20818
+
+priv fn mem_vault(files: Vec<(str, str)>) -> core.vault.Vault needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/v")?
+    for f in files { put("/v/${f.0}", f.1)? }
+    core.vault.Vault.open("/v")?
+}
+
+priv fn index_of(v: core.vault.Vault, s: Settings) -> Index {
+    let x = Index {}
+    let _ = x.refresh(v, s, [], { _ => "" })
+    x
+}
+
+/// The answer to `query`, asked in `Work/Q.md`: group names in `<>` with their level, first words of tasks.
+priv fn ask(x: Index, query: str, s: Settings) -> str {
+    try {
+        let q = Query.read(query, s, "Work/Q.md", TODAY)?
+        let got = q.run(x, s, TODAY)
+        let out: Vec<str> = []
+        for r in got.rows {
+            match r {
+                .Head { level, name } => out.push("<$level $name>")
+                .Task(h) => out.push(x.sheets[h.note].tasks[h.task].description.split(" ")[0].clone())
+            }
+        }
+        if got.shown != got.total { out.push("${got.shown}/${got.total}") }
+        std.text.join(out, " ")
+    } catch { BadQuery { line, why } => "[$line] $why" }
+}
+
+/// Without the reason.
+priv fn refused(query: str, s: Settings) -> str {
+    try { let _ = Query.read(query, s, "Work/Q.md", TODAY)?; "" } catch { BadQuery { line, .. } => line.clone() }
+}
+
+priv fn sample() -> core.vault.Vault needs { std.sys.Fs } fails { std.sys.IoError } {
+    mem_vault([
+        ("Home.md", "- [ ] milk #shop 📅 2026-12-31\n- [x] bread #shop #Fresh ✅ 2026-12-30\n# Ação\n- [/] roof ⏫ 🛫 2027-01-05\n- [-] pool ❌ 2026-12-01\n")
+        ("Work/Plan 10.md", "- [ ] ten 📅 2027-01-04 🔽\n")
+        ("Work/Plan 2.md", "## Week\n- [ ] two ⏳ 2026-12-28 📅 2026-02-31 #work/a\n- [!] odd 🔁 every week 📅 2026-12-20\n")
+    ])?
+}
+
+test "filters" {
+    provide { std.sys.MemFs } {
+        let s = Settings.defaults()
+        let x = index_of(sample()?, s)
+        for (query, want) in [
+            ("done", "bread pool"), ("status.type is not todo\nstatus.name includes PROG", "roof"), ("status.name includes unknown", "odd"), ("status.type is cancelled", "pool")
+            ("tags include shop", "milk bread"), ("tag includes #shop", "milk bread"), ("tags do not include shop\nnot done", "roof odd ten two"), ("tags include fresh", "bread"), ("no tags\ndone", "pool"), ("has tags\nnot done", "milk two")
+            ("path includes work/plan", "odd ten two"), ("folder includes work/\nfilename includes 10", "ten"), ("folder does not include work\nnot done", "roof milk"), ("root includes work", "odd ten two"), ("path does not include plan\ndone", "bread pool")
+            ("heading includes AÇÃO", "roof pool"), ("heading does not include week\nnot done", "roof milk ten"), ("description includes MIL", "milk"), ("description does not include o", "ten")
+            ("has due date", "odd milk ten two"), ("no due date", "roof bread pool"), ("due date is invalid", "two"), ("has happens date\nno due date", "roof"), ("no start date\ndone", "bread pool")
+            ("due today", "milk"), ("due on 2026-12-31", "milk"), ("due 2026-12-31", "milk"), ("due before today", "odd"), ("due after today", "ten"), ("due on or before today", "odd milk"), ("due in or after tomorrow", "ten")
+            ("scheduled before today", "two"), ("done yesterday", "bread"), ("cancelled in december", "[cancelled in december] Noltz does not know this date. It knows 2026-12-31, today, in 3 days, next week and the like")
+            // No start date counts as started.
+            ("starts before tomorrow\nnot done", "odd milk ten two"), ("starts after today\nnot done", "roof odd milk ten two"), ("happens before today\nnot done", "odd two")
+            ("priority is high", "roof"), ("priority above none", "roof"), ("priority is below none", "ten"), ("priority is not none", "roof ten"), ("priority none\ndone", "bread pool"), ("priority above highest", "")
+            ("is recurring", "odd"), ("is not recurring\nnot done", "roof milk ten two"), ("# a comment\n\n  NOT DONE  \r\nhas Tags", "milk two")
+            ("not done\ndescription includes \\\n   tw", "two"), ("", "roof odd milk ten two bread pool")
+        ] { assert ask(x, query, s) == want }
+    }
+}
+
+test "dates in words and spans" {
+    // 2026-12-31 is a Thursday.
+    for (text, want) in [
+        ("today", "2026-12-31 2026-12-31"), ("tomorrow", "2027-01-01 2027-01-01"), ("yesterday", "2026-12-30 2026-12-30"), ("in two weeks", "2027-01-14 2027-01-14"), ("3 days ago", "2026-12-28 2026-12-28")
+        ("a month from now", "2027-01-31 2027-01-31"), ("in 2 months", "2027-02-28 2027-02-28"), ("1 year ago", "2025-12-31 2025-12-31"), ("this week", "2026-12-28 2027-01-03"), ("last week", "2026-12-21 2026-12-27"), ("next month", "2027-01-01 2027-01-31")
+        ("this month", "2026-12-01 2026-12-31"), ("last month", "2026-11-01 2026-11-30"), ("this quarter", "2026-10-01 2026-12-31"), ("next quarter", "2027-01-01 2027-03-31"), ("last quarter", "2026-07-01 2026-09-30"), ("next year", "2027-01-01 2027-12-31")
+        ("2026", "2026-01-01 2026-12-31"), ("2024-02", "2024-02-01 2024-02-29"), ("2026-q3", "2026-07-01 2026-09-30"), ("2026-w01", "2025-12-29 2026-01-04"), ("2026-w53", "2026-12-28 2027-01-03")
+        ("2026-12-31 2026-12-01", "2026-12-01 2026-12-31")
+    ] {
+        let .Some((a, z)) = days_of(text, TODAY) else { assert text == "" ; continue }
+        assert "${day(.On(a))} ${day(.On(z))}" == want
+    }
+    for text in ["", "monday", "2026-02-30", "2026-13", "2026-w54", "2025-w53", "2026-q5", "today x", "in days", "3 days", "in 3 dayz", "2026-12-31 x", "20261231", "next", "2026-12-31 to 2027-01-01"] { assert days_of(text, TODAY) is .None }
+}
+
+test "AND, OR, NOT and brackets" {
+    provide { std.sys.MemFs } {
+        let s = Settings.defaults()
+        let x = index_of(sample()?, s)
+        for (query, want) in [
+            ("(tags include shop) AND (not done)", "milk"), ("NOT (not done)", "bread pool"), ("(done) OR (is recurring)", "odd bread pool"), ("(done) AND NOT (has tags)", "pool")
+            ("(done) OR NOT (no due date)", "odd milk ten two bread pool"), ("(done) XOR (has tags)", "milk two pool"), ("NOT ((done) OR (has tags))", "roof odd ten")
+            // AND binds closer than OR.
+            ("(is recurring) OR (done) AND (has tags)", "odd bread"), ("((is recurring) OR (done)) AND (has tags)", "bread"), ("[done] AND [no tags]", "pool"), ("{done}AND{no tags}", "pool"), ("\"done\" AND \"no tags\"", "pool"), ("(done)", "bread pool")
+            ("( (done) AND (no tags) ) OR ( (priority is high) )", "roof pool")
+        ] { assert ask(x, "$query\nsort by status.type", s) == want || ask(x, query, s) == want }
+        // A bracket in the text that a filter looks for.
+        let y = index_of(mem_vault([("B.md", "- [ ] a (b) c\n- [ ] d\n")])?, s)
+        assert ask(y, "(description includes (b) c) AND (not done)", s) == "a"
+        assert ask(y, "description includes (b)", s) == "a"
+        assert ask(y, "description includes a) OR (d", s) == ""
+    }
+}
+
+test "a line that is not understood is named, and there is no list" {
+    let s = Settings.defaults()
+    for line in [
+        "nonsense", "due whenever", "due", "path", "path is x", "status.type is odd", "status.type", "priority is great", "priority", "limit", "limit x", "limit 5 notes", "sort by", "sort by odd", "sort by due backwards", "sort due", "group by urgency", "group by"
+        "group by due 2", "path regex matches /a/", "filter by function true", "is blocked", "id includes a", "sort by random", "hide everything", "preset nothing", "preset", "view grid", "short list", "explain it", "ignore this", "path includes {{query.what}}"
+        "(done", "done)", "(done) AND", "AND (done)", "(done) (has tags)", "(done) and (has tags)", "()", "(done] AND [has tags)", "(done) AND [has tags]", "(nonsense) OR (done)", "((done) AND (has tags)", "(done) NOT (has tags)", "tomorrow", "done done", "heading include x"
+    ] { assert refused("not done\n$line\nhas tags", s) == line }
+    assert refused("not done\nshow tree\nexplain\nshort mode\nfull\nhide backlink\nhide edit button\nshow due date\nhide task count\nview list", s) == ""
+    let q = Query.read("show tree\nhide tags\nexplain", s, "a.md", TODAY)?
+    assert q.unshown == ["show tree", "explain"]
+    let long = std.text.join(["(done)" for _ in 0..61], " OR ")
+    assert refused(long, s) == long
+}
+
+test "sorting" {
+    provide { std.sys.MemFs } {
+        let s = Settings.defaults()
+        let x = index_of(sample()?, s)
+        for (by, want) in [
+            ("status", "roof odd milk ten two bread pool"), ("status reverse", "bread pool roof odd milk ten two"), ("status.type", "roof odd milk ten two bread pool"), ("status.name", "pool bread roof milk ten two odd")
+            // An invalid date goes first, none last.
+            ("due", "two odd milk ten roof bread pool"), ("due reverse", "roof bread pool ten milk odd two"), ("priority", "roof odd milk two bread pool ten"), ("description", "bread milk odd pool roof ten two")
+            ("path", "roof milk bread pool odd two ten"), ("path reverse", "ten odd two roof milk bread pool"), ("filename", "roof milk bread pool odd two ten"), ("tag", "milk bread two roof odd ten pool"), ("tag 2", "bread milk two roof odd ten pool")
+            ("recurring", "odd roof milk ten two bread pool"), ("urgency", "odd milk ten two roof bread pool"), ("heading", "milk ten bread roof pool odd two"), ("happens", "odd two milk ten roof bread pool"), ("done", "bread roof odd milk ten two pool")
+        ] { assert ask(x, "sort by $by", s) == want }
+        assert ask(x, "sort by status\nsort by description reverse\nlimit to 3 tasks", s) == "two ten roof 3/7"
+    }
+}
+
+test "grouping and limits" {
+    provide { std.sys.MemFs } {
+        let s = Settings.defaults()
+        let x = index_of(sample()?, s)
+        for (query, want) in [
+            ("done\ngroup by path", "<0 Home> bread pool"), ("not done\ngroup by filename", "<0 Home> roof milk <0 Plan 2> odd two <0 Plan 10> ten"), ("done\ngroup by folder", "<0 /> bread pool")
+            ("not done\ngroup by root reverse", "<0 Work/> odd ten two <0 /> roof milk"), ("group by status\nlimit groups 1", "<0 Done> bread <0 Todo> roof 2/7"), ("not done\ngroup by status.type", "<0 IN_PROGRESS> roof <0 TODO> odd milk ten two")
+            ("group by status.name\ndone", "<0 Cancelled> pool <0 Done> bread"), ("has tags\ngroup by tags", "<0 #Fresh> bread <0 #shop> milk bread <0 #work/a> two"), ("done\ngroup by tags\nno tags", "<0 (No tags)> pool")
+            ("not done\ngroup by due", "<0 Invalid due date> two <0 2026-12-20 Sunday> odd <0 2026-12-31 Thursday> milk <0 2027-01-04 Monday> ten <0 No due date> roof")
+            ("not done\ngroup by priority reverse", "<0 Low priority> ten <0 Normal priority> odd milk two <0 High priority> roof"), ("done\ngroup by heading", "<0 (No heading)> bread <0 Ação> pool"), ("done\ngroup by backlink", "<0 Home> bread <0 Home > Ação> pool")
+            ("folder includes Work\ngroup by recurring\ngroup by filename", "<0 Not Recurring> <1 Plan 2> two <1 Plan 10> ten <0 Recurring> <1 Plan 2> odd"), ("done\nview columns by status.name", "<0 Cancelled> pool <0 Done> bread")
+            // One task in two groups counts once.
+            ("tags include fresh\ngroup by tags", "<0 #Fresh> bread <0 #shop> bread"), ("limit 1\nlimit 2", "roof odd 2/7"), ("limit 0", "0/7")
+        ] { assert ask(x, query, s) == want }
+    }
+}
+
+test "placeholders, presets and the global query" {
+    provide { std.sys.MemFs } {
+        let s = Settings.defaults()
+        let x = index_of(sample()?, s)
+        assert ask(x, "folder includes {{query.file.folder}}", s) == "odd ten two"
+        assert ask(x, "preset this_folder {{! mine }}\nhas due date", s) == "odd ten two"
+        assert ask(x, "path includes {{ query.file.path }}", s) == ""
+        assert ask(x, "preset hide_everything\ndone", s) == "bread pool"
+        s.presets = [("a", "done\nlimit 1"), ("b", "preset b")]
+        assert ask(x, "preset a", s) == "bread 1/2"
+        assert refused("done\npreset b", s) == "preset b"
+        s.global_query = "not done\nsort by path"
+        assert ask(x, "limit 2", s) == "roof milk 2/5"
+        assert ask(x, "done", s) == "" && ask(x, "done\nignore global query", s) == "bread pool"
+        s.global_query = "oops"
+        assert refused("done", s) == "oops"
+        s.global_query = ""
+        s.dataview = true
+        assert ask(x, "done", s).contains("Dataview")
+        s.dataview = false
+        s.date_from_name = true
+        assert ask(x, "done", s).contains("file names")
+    }
+}
+
+test "only notes that changed are read again" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        for name in ["a", "b", "c"] { std.sys.write_text("${t.path()}/$name.md", "- [ ] $name\n")? }
+        let v = core.vault.Vault.open(t.path())?
+        let s = Settings.defaults()
+        let x = Index {}
+        assert x.refresh(v, s, [], { _ => "" }) == 3 && x.refresh(v, s, [], { _ => "" }) == 0
+        std.sys.write_text("${t.path()}/b.md", "- [ ] b\n- [ ] more\n")?
+        std.sys.write_text("${t.path()}/aa.md", "- [ ] new\n")?
+        let _ = v.refresh()?
+        assert x.refresh(v, s, [], { _ => "" }) == 2
+        assert ask(x, "sort by path", s) == "a new b more c"
+        // What is typed in a tab counts before it is saved, and the file again once the tab is closed.
+        assert x.refresh(v, s, [Open { path: "a.md", tab: 7, rev: 1 }], { _ => "- [x] typed" }) == 1
+        assert ask(x, "done", s) == "typed" && x.refresh(v, s, [Open { path: "a.md", tab: 7, rev: 1 }], { _ => "" }) == 0
+        assert x.refresh(v, s, [Open { path: "a.md", tab: 7, rev: 2 }], { _ => "- [ ] more typed" }) == 1
+        assert x.refresh(v, s, [], { _ => "" }) == 1 && ask(x, "done", s) == ""
+        std.sys.Fs.remove("${t.path()}/a.md")?
+        let _ = v.refresh()?
+        assert x.refresh(v, s, [], { _ => "" }) == 0 && x.sheets.len() == 3
+    }
+}

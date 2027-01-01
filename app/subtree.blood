@@ -1,0 +1,113 @@
+/// The file list with one folder as its top: `State.top`, with its `/`, or empty for the whole vault. Only the
+/// list changes, and where a new note starts; links, search and tabs are still about all notes.
+namespace app
+
+/// Room for the path over the rows, while the list shows one folder only.
+priv const CRUMBS_H: f32 = 30.0
+
+/// Where the rows of the file list start.
+pub fn State.tree_top(s: State) -> f32 { TREE_TOP + s.pinned_h() + (if s.top.is_empty() { 0.0 } else { CRUMBS_H }) }
+
+/// Shows only what is in `folder`, which ends in `/`, or everything if it is empty. Folds stay as they are. On the
+/// way out the folder that was left is picked, if its row shows.
+pub fn State.set_top(mut s: State, folder: str) {
+    if folder == s.top { return }
+    let was = s.top.clone()
+    s.top = folder.clone()
+    s.plant()
+    s.tree_scroll = 0.0
+    let out = was.starts_with(s.top)
+    if !out { s.tree_pick = s.top.clone(); return }
+    // The row below the new top that led to it: the folder itself, or the nearest one around it that shows.
+    for i in 0..s.tree.len() {
+        if s.tree[i].note is .Some(_) || !was.starts_with(s.tree[i].path) { continue }
+        s.tree_pick = s.tree[i].path.clone()
+        let y = i.to_f32() * TREE_ROW_H
+        let room = s.tree_room()
+        if y + TREE_ROW_H > room { s.tree_scroll = y - room / 2.0 }
+    }
+    s.scroll_tree(0.0)
+}
+
+/// Goes up while the folder has no notes, as after the last one was moved or deleted.
+pub fn State.keep_top(mut s: State) {
+    while !s.top.is_empty() {
+        for n in s.vault.notes { if n.path.starts_with(s.top) { return } }
+        s.top = above(s.top)
+    }
+}
+
+/// The folder around `folder`, both with their `/`; empty at the top.
+pub fn above(folder: str) -> str {
+    let b: [u8] = folder
+    let end = b.len()
+    if end > 0 { end -= 1 }
+    while end > 0 && b[end - 1] != '/' { end -= 1 }
+    folder[..end].clone()
+}
+
+/// ⌃⌘E: into the folder picked at `at`, else back out, else into the folder of the note picked or in front.
+pub fn State.only_folder(mut s: State, at: Option<str>) {
+    let to = ""
+    if at is .Some(path) && path.ends_with("/") {
+        // Right after the list changed no row was picked yet, and the same keys go back.
+        if s.panel != .None || s.top.is_empty() || s.tree_pick == path { to = path.clone() }
+    } else if s.top.is_empty() {
+        to = with_slash(folder_of(if at is .Some(path) { path.clone() } else { s.here() }))
+        if to.is_empty() { return s.say("Pick a folder in the file list first. ${Cmd.GoFiles.keys()} goes there.", false) }
+    }
+    s.show_only(to)
+}
+
+/// `set_top`, with the file list in sight.
+pub fn State.show_only(mut s: State, folder: str) {
+    s.sidebar = true
+    s.focus_mode = false
+    if s.compact() { s.drawer = true }
+    s.set_top(folder)
+}
+
+/// The path over the rows. Each folder in it goes there, and what does not fit is left out at its start.
+pub fn draw_crumbs(s: State, p: Palette, quiet: f32, mut v: ui.View<Msg>) {
+    if s.top.is_empty() { return }
+    let names = [n.clone() for n in s.top.split("/") if !n.is_empty()]
+    let from = names.len() - 1
+    let used = count_letters(names[from])
+    let most = ((s.files_width() - 69.0) / 7.5).to_u64()
+    while from > 0 && used + count_letters(names[from - 1]) + 3 <= most { from -= 1; used += count_letters(names[from]) + 3 }
+    let hold = v.style(ui.Style { bg: .Some(p.side), pad: ui.Insets { left: 8.0, top: TREE_TOP + s.pinned_h() - 6.0, right: 8.0, bottom: 0.0, specified: true } })
+    v.col("top", ui.Box { w: .Fill, h: .Fixed { pt: s.tree_top() - 4.0 }, style: hold }) { mut v =>
+        let bar = v.style(ui.Style { opacity: quiet, clip_children: true })
+        v.row("crumbs", ui.Box { h: .Fixed { pt: TREE_ROW_H }, gap: 2.0, align: .Center, style: bar }) { mut v =>
+            let small = v.style(ui.Style { radius: ROW_RADIUS, hover_bg: .Some(p.hover), pad: ui.Insets.xy(6.0, 4.0) })
+            v.row("up", ui.Box { w: .Hug, align: .Center, style: small }) { mut v => v.system_symbol("i", "chevron.left", 12.0, 10.0, 2, .Color { color: p.muted }) }
+            on_press_named(mut v, s, .Run(.FolderAbove), Cmd.FolderAbove.name(), Cmd.FolderAbove.keys())
+            if from > 0 { label(mut v, "more", "… /", 12.5, ui.FACE_REGULAR, p.faint) }
+            let path = ""
+            for k in 0..names.len() {
+                path.push("${names[k]}/")
+                if k < from { continue }
+                if k + 1 == names.len() { v.spacer("gap", .Fixed { pt: 3.0 }, .Fixed { pt: 1.0 }); fitted(mut v, "here", names[k], .Fill, 12.5, ui.FACE_SEMIBOLD, p.text); break }
+                let to = path.clone()
+                let part = v.style(ui.Style { radius: ROW_RADIUS, hover_bg: .Some(p.hover), pad: ui.Insets.xy(4.0, 2.0) })
+                v.row(path, ui.Box { w: .Hug, align: .Center, style: part }) { mut v =>
+                    v.on_click(.ShowOnly(to))
+                    label(mut v, "t", names[k], 12.5, ui.FACE_REGULAR, p.muted)
+                }
+                label(mut v, "s$k", "/", 12.5, ui.FACE_REGULAR, p.faint)
+            }
+            v.row("all", ui.Box { w: .Hug, align: .Center, style: small }) { mut v => v.system_symbol("i", "xmark", 12.0, 9.0, 2, .Color { color: p.muted }) }
+            on_press_named(mut v, s, .Run(.AllFolders), Cmd.AllFolders.name(), Cmd.AllFolders.keys())
+        }
+    }
+}
+
+priv fn count_letters(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+test "the folder around a folder" {
+    assert above("A/B/C/") == "A/B/" && above("Ação/") == "" && above("") == ""
+}

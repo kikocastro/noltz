@@ -1,0 +1,188 @@
+/// Colours, sizes and type. Everything drawn takes its look from here.
+namespace app
+
+/// Faces beyond `ui.FACE_*`, registered in `fonts.blood`. The last two are the first of six each: regular,
+/// medium, semibold, bold, italic, bold italic.
+pub const FACE_ITALIC: u8 = 16
+pub const FACE_BOLD_ITALIC: u8 = 17
+pub const FACE_SERIF: u8 = 18
+pub const FACE_PAGE_MONO: u8 = 24
+
+pub const SIDEBAR_W: f32 = 264.0
+pub const SIDEBAR_MIN: f32 = 216.0
+pub const SIDEBAR_MAX: f32 = 560.0
+pub const LINKS_W: f32 = 288.0
+pub const TOPBAR_H: f32 = 66.0
+pub const STATUS_H: f32 = 28.0
+/// How much of the file list, tabs and status bar shows while someone types.
+pub const QUIET: f32 = 0.45
+pub const TREE_ROW_H: f32 = 28.0
+/// The button with three dots at the end of a row of the file list.
+pub const ROW_MORE_W: f32 = 22.0
+/// Widest text column, and narrowest one that the person's own width can give, if the pane has room.
+pub const PAGE_MAX_W: f32 = 740.0
+pub const PAGE_MIN_W: f32 = 360.0
+pub const PAGE_PAD: f32 = 48.0
+
+// The page. Text has the size of the zoom, 16 to start with; everything here but `RADIUS`,
+// `PIC_PAD` and `TABLE_RULE_H` is a multiple of it, so blocks keep their shape at every size.
+/// Height of a row of text.
+pub const LEADING: f32 = 1.62
+/// Height of a blank line, which is what sets paragraphs apart, and of one below a heading.
+pub const BLANK: f32 = 1.0
+pub const BLANK_UNDER_HEADING: f32 = 0.6
+/// The note's name, the room below it, and its line height as a multiple of its own size.
+pub const TITLE: f32 = 2.0
+pub const TITLE_GAP: f32 = 0.7
+pub const HEADING_LEADING: f32 = 1.3
+/// Text in code, tables and properties, and captions.
+pub const CODE: f32 = 0.88
+pub const CELL: f32 = 0.94
+pub const FIELD: f32 = 0.88
+pub const CAPTION: f32 = 0.78
+/// The other fonts of the page beside the sans: the serif has smaller letters, the mono wider ones.
+pub const SERIF_SIZE: f32 = 1.06
+pub const PAGE_MONO_SIZE: f32 = 0.92
+/// Rows of properties, and the lines around code.
+pub const FIELD_ROW: f32 = 1.55
+pub const FENCE_ROW: f32 = 1.35
+/// From the edge of a block (quote, callout, code, embed) to its words, and in the cells of a table.
+pub const INSET: f32 = 1.0
+pub const CELL_INSET: f32 = 0.75
+/// From the text column to the words of a list item, and for each level more.
+pub const LIST_INSET: f32 = 1.625
+pub const LIST_STEP: f32 = 1.0
+/// Between two blocks of code with no line between them.
+pub const CODE_GAP: f32 = 0.5
+/// Corners of blocks and images.
+pub const RADIUS: f32 = 8.0
+/// Of menus and boxes that float over the page, and of the rows in them and in the file list.
+pub const CARD_RADIUS: f32 = 10.0
+pub const ROW_RADIUS: f32 = 6.0
+/// Above and below images and embeds.
+pub const PIC_PAD: f32 = 6.0
+pub const TABLE_RULE_H: f32 = 1.0
+
+/// Light or dark: the system's, until the person picks one.
+@derive(Copy, Eq, Show)
+pub enum Look { System, Dark, Light }
+
+pub struct Palette {
+    pub bg: ui.Color
+    pub side: ui.Color
+    pub raised: ui.Color
+    pub line: ui.Color
+    /// Beside a quote.
+    pub bar: ui.Color
+    pub hover: ui.Color
+    pub active: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub faint: ui.Color
+    pub accent: ui.Color
+    pub select: ui.Color
+    pub link: ui.Color
+    pub code_bg: ui.Color
+    pub mark_bg: ui.Color
+    pub good: ui.Color
+    pub bad: ui.Color
+    pub shade: ui.Color
+    pub keyword: ui.Color
+    pub string: ui.Color
+    pub func: ui.Color
+    pub type_name: ui.Color
+    pub number: ui.Color
+    /// Callouts: the colours that nothing above has, and how strongly a box is tinted.
+    pub warning: ui.Color
+    pub danger: ui.Color
+    pub success: ui.Color
+    pub question: ui.Color
+    pub tint: f32
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn Palette.dark() -> Palette {
+    Palette {
+        bg: rgb(0x16171B), side: rgb(0x111215), raised: rgb(0x1F2026), line: rgb(0x2B2C34), bar: rgb(0x4A4C58)
+        hover: rgb(0x1E1F25), active: rgb(0x2A2B35)
+        text: rgb(0xDEDFE4), muted: rgb(0xA0A2AE), faint: rgb(0x757784)
+        accent: rgb(0x9D8CFF), select: ui.Color.from_rgb(0x7A68F0, 0.32)
+        link: rgb(0xAB9DFF), code_bg: rgb(0x1E1F26)
+        mark_bg: rgb(0x55491F), good: rgb(0x6FCF97), bad: rgb(0xF2777A)
+        shade: ui.Color.from_rgb(0x000000, 0.42)
+        keyword: rgb(0xCF9BF0), string: rgb(0x9CCB7E), func: rgb(0x82AAFF), type_name: rgb(0x6CC7B9), number: rgb(0xF0A987)
+        warning: rgb(0xF2A65A), danger: rgb(0xF2777A), success: rgb(0x6FCF97), question: rgb(0xE3C35A), tint: 0.13
+    }
+}
+
+pub fn Palette.light() -> Palette {
+    Palette {
+        bg: rgb(0xFFFFFF), side: rgb(0xF6F6F8), raised: rgb(0xFFFFFF), line: rgb(0xE3E3E9), bar: rgb(0xC9CAD3)
+        hover: rgb(0xEDEDF1), active: rgb(0xE4E1FA)
+        text: rgb(0x24252B), muted: rgb(0x5F616C), faint: rgb(0x858792)
+        accent: rgb(0x6750E0), select: ui.Color.from_rgb(0x7A68F0, 0.24)
+        link: rgb(0x5B44D6), code_bg: rgb(0xF4F4F7)
+        mark_bg: rgb(0xFFEDA8), good: rgb(0x1E8A50), bad: rgb(0xC9353A)
+        shade: ui.Color.from_rgb(0x1A1A22, 0.22)
+        keyword: rgb(0x8A2FB8), string: rgb(0x2B752F), func: rgb(0x2A5CC4), type_name: rgb(0x187A6C), number: rgb(0xB4491F)
+        warning: rgb(0xA84E08), danger: rgb(0xBF2D33), success: rgb(0x1B7443), question: rgb(0x80610A), tint: 0.08
+    }
+}
+
+/// The icon and title of a callout.
+pub fn Palette.callout(p: Palette, c: core.md.Callout) -> ui.Color {
+    match c {
+        .Note => p.accent, .Tip => p.type_name, .Info => p.func, .Warning => p.warning
+        .Danger => p.danger, .Success => p.success, .Question => p.question, .Quote => p.muted
+    }
+}
+
+/// Its box. Solid, so that a box inside another covers it.
+pub fn Palette.callout_bg(p: Palette, c: core.md.Callout) -> ui.Color { p.bg.over_srgb(p.callout(c), p.tint) }
+
+/// Behind inline code and tags, on a page or box of colour `back`.
+pub fn Palette.chip(_p: Palette, back: ui.Color, ink: ui.Color) -> ui.Color { back.over_srgb(ink, 0.08) }
+
+/// WCAG contrast; `ui.Color` holds linear light.
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let x = 0.2126 * a.r + 0.7152 * a.g + 0.0722 * a.b
+    let y = 0.2126 * b.r + 0.7152 * b.g + 0.0722 * b.b
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+
+test "callouts are readable in both themes" {
+    assert contrast(rgb(0xFFFFFF), rgb(0x000000)) > 20.9
+    for p in [Palette.dark(), Palette.light()] {
+        for c in [core.md.Callout.Note, .Tip, .Info, .Warning, .Danger, .Success, .Question, .Quote] {
+            let back = p.callout_bg(c)
+            assert contrast(p.callout(c), back) >= 4.5
+            for ink in [p.text, p.muted, p.link] { assert contrast(ink, back) >= 4.5 }
+            for ink in [p.text, p.link] { assert contrast(ink, p.chip(back, ink)) >= 4.5 }
+        }
+    }
+}
+
+test "the page is readable in both themes" {
+    for p in [Palette.dark(), Palette.light()] {
+        for ink in [p.text, p.muted, p.link] {
+            assert contrast(ink, p.bg) >= 4.5
+            assert contrast(ink, p.chip(p.bg, ink)) >= 4.5
+        }
+        assert contrast(p.text, p.mark_bg) >= 4.5
+        // Hints, arrows, bullets and boxes to tick.
+        assert contrast(p.faint, p.bg) >= 3.0
+    }
+}
+
+pub fn heading_scale(level: u8) -> f32 {
+    match level { 1 => 1.75, 2 => 1.4, 3 => 1.2, 4 => 1.06, 5 => 1.0, _ => 0.9 }
+}
+
+/// Room above a heading; the blank lines around it add to it.
+pub fn heading_gap(level: u8) -> f32 {
+    match level { 1 => 0.6, 2 => 0.6, 3 => 0.4, _ => 0.2 }
+}
+
+/// Big headings are bold; small ones are told apart by weight more than by size.
+pub fn heading_face(level: u8) -> u8 { if level < 3 { ui.FACE_BOLD } else { ui.FACE_SEMIBOLD } }

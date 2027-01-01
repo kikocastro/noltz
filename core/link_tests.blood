@@ -1,0 +1,82 @@
+namespace core.link
+
+/// `^` and `|` are the ends of the selection.
+priv fn at(marked: str) -> (str, Option<Link>) {
+    let b = marked.find("|") ?? 0
+    let a = marked.find("^") ?? b
+    let line = marked.replace("|", "").replace("^", "")
+    let hi = if a < b { b - 1 } else { b }
+    let l = find(line, 0, a, hi)
+    (line, l)
+}
+
+/// Text, address and all of the link at the caret.
+priv fn read(marked: str) -> str {
+    let (line, got) = at(marked)
+    let .Some(l) = got else { return "none" }
+    "${line[l.text_from..l.text_to]} > ${line[l.url_from..l.url_to]} > ${line[l.from..l.to]}"
+}
+
+priv fn edited(marked: str, text: str, url: str, wiki: bool) -> str {
+    let (line, got) = at(marked)
+    let .Some(l) = got else { return "none" }
+    let .Some(e) = change(line, l, text, url, Style { wiki }) else { return "same" }
+    "${line[..e.from]}${e.text}${line[e.to..]}"
+}
+
+test "links of every kind are found from any place in them" {
+    std.test.assert_eq("start", read(r"a |[ção](http://x) b"), "ção > http://x > [ção](http://x)")
+    std.test.assert_eq("end", read(r"a [ção](http://x)| b"), "ção > http://x > [ção](http://x)")
+    std.test.assert_eq("outside", read(r"a| [ção](http://x) b"), "none")
+    std.test.assert_eq("after", read(r"a [ção](http://x) |b"), "none")
+    std.test.assert_eq("styled", read(r"**[a *b* `c`|](<u v> 'T')**"), "a *b* `c` > u v > [a *b* `c`](<u v> 'T')")
+    std.test.assert_eq("bare", read(r"see https://a.b/|c."), "https://a.b/c > https://a.b/c > https://a.b/c")
+    std.test.assert_eq("empty", read(r"[|](http://x)"), " > http://x > [](http://x)")
+    std.test.assert_eq("second", read(r"[a](b)[c|](d)"), "c > d > [c](d)")
+    std.test.assert_eq("selection", read(r"^see [a](b) and| [c](d)"), "a > b > [a](b)")
+    std.test.assert_eq("beside", read(r"^see |[a](b)"), "none")
+    std.test.assert_eq("code", read(r"`[a|](b)`"), "none")
+    let (_, image) = at(r"![a|](b.png)")
+    assert image is .Some(l) && l.form is .Image
+}
+
+test "wiki links, with and without other text" {
+    let l = find("x [[Nota ç#h|outra]] y", 0, 5, 5) ?? Link { form: .Bare, from: 0, to: 0, text_from: 0, text_to: 0, url_from: 0, url_to: 0 }
+    assert l.form is .Wiki && l.from == 2
+    assert "x [[Nota ç#h|outra]] y"[l.text_from..l.text_to] == "outra" && "x [[Nota ç#h|outra]] y"[l.url_from..l.url_to] == "Nota ç#h"
+    let n = find("[[Two]]", 0, 3, 3) ?? l
+    assert change("[[Two]]", n, "Two", "One", Style { wiki: true }) == .Some(Edit { from: 0, to: 7, text: "[[One]]" })
+    assert change("[[Two]]", n, "dois", "Two", Style { wiki: true }) == .Some(Edit { from: 0, to: 7, text: "[[Two|dois]]" })
+    assert change("[[Two]]", n, "dois", "Two", Style { wiki: true, table: true }) == .Some(Edit { from: 0, to: 7, text: "[[Two\\|dois]]" })
+    assert change("[[Two]]", n, "Two", "https://x", Style {}) == .Some(Edit { from: 0, to: 7, text: "[Two](https://x)" })
+    assert change("[[Two]]", n, "Two", "", Style { wiki: true }) == .Some(Edit { from: 0, to: 7, text: "Two" })
+    assert change("[[Two]]", n, "Two", "Two", Style { wiki: true }) is .None
+}
+
+test "a change keeps every byte it is not about" {
+    std.test.assert_eq("same", edited(r"[a|](b)", "a", "b", false), "same")
+    std.test.assert_eq("title", edited(r"x [a|]( <b c>  'T' ) y", "ção", "b c", false), "x [ção]( <b c>  'T' ) y")
+    std.test.assert_eq("address", edited(r"x [*a*|](<b c> 'T') y", "*a*", "d", false), "x [*a*](d 'T') y")
+    std.test.assert_eq("unlink", edited(r"x [*a*|](b) y", "*a*", "", false), "x *a* y")
+    std.test.assert_eq("no text", edited(r"[a|](b)", "", "b", false), "[b](b)")
+    std.test.assert_eq("bare text", edited(r"https://a.b|", "site", "https://a.b", false), "[site](https://a.b)")
+    std.test.assert_eq("bare", edited(r"https://a.b|", "https://a.b", "https://c.d", false), "https://c.d")
+}
+
+test "whatever is typed, the link made reads back as it" {
+    let texts = ["a", "ção 日本", "a [b] c", "a ] b", "[", "[[x]]", "a](b", "end\\", "`x`", "a | b"]
+    let urls = ["https://x.y/z", "a b.md", "a(b)c", "a)b", "(", "Pasta/Ação.md", "x|y", "#top"]
+    for t in texts {
+        for u in urls {
+            for table in [false, true] {
+                let made = compose(t, u, Style { table })
+                let line = "- é $made fim"
+                let got = find(line, 2, 7, 7)
+                assert got is .Some(l) && l.form is .Inline && line[l.from..l.to] == made
+            }
+            let made = compose(t, u, Style { wiki: true })
+            assert find(made, 0, 2, 2) is .Some(l) && l.from == 0 && l.to == made.len()
+        }
+    }
+    assert compose("a", "", Style {}) == "a" && compose("", "Two", Style { wiki: true }) == "[[Two]]" && compose("Two", "Two", Style { wiki: true }) == "[[Two]]"
+}

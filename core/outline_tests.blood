@@ -1,0 +1,143 @@
+/// Headings: which lines count, and what each one reads as.
+namespace core.outline
+
+/// Each heading as `line:level text`.
+priv fn show(text: str) -> str {
+    let all = headings(core.buffer.Buffer.from_text(text))
+    std.text.join(["${h.line}:${h.level} ${h.text}" for h in all], " ; ")
+}
+
+test "headings come with their line and level" {
+    assert show("# One\ntext\n### Deep\n\n## Two") == "0:1 One ; 2:3 Deep ; 4:2 Two"
+    assert show("") == "" && show("text\n#tag\n####### seven\n") == ""
+}
+
+test "code and front matter hold no headings" {
+    assert show("---\n# comment\ntags: [a]\n---\n# Real\n") == "4:1 Real"
+    assert show("```sh\n# comment\n```\n# Real\n~~~\n## no\n```\n## no\n~~~\n## Yes") == "3:1 Real ; 9:2 Yes"
+    assert show("# Real\n```\n# never closed\n") == "0:1 Real"
+}
+
+test "headings read as finished text" {
+    assert show("## **Bold** and *soft* ==mark== ~~gone~~") == "0:2 Bold and soft mark gone"
+    assert show("# See [[Folder/Plan]] and [[Plan|the plan]]") == "0:1 See Folder/Plan and the plan"
+    assert show("# A [link](https://example.com) and `code`") == "0:1 A link and code"
+    assert show(r"# Not \*bold\*") == "0:1 Not *bold*"
+    assert show("# ") == "0:1 "
+}
+
+test "CRLF and other scripts" {
+    assert show("# Ação\r\n\r\n## **日本語** 🎉\r\n") == "0:1 Ação ; 2:2 日本語 🎉"
+}
+
+test "a line is under the last heading at or above it" {
+    let all = headings(core.buffer.Buffer.from_text("intro\n# A\ntext\n## B\nend\n"))
+    assert at(all, 0) == .None
+    assert at(all, 1) == .Some(0) && at(all, 2) == .Some(0)
+    assert at(all, 3) == .Some(1) && at(all, 99) == .Some(1)
+    assert at([], 3) == .None
+}
+
+/// Edits `b` and brings `all` up to date as the app's layout does: from what each line was and is.
+priv fn edit(mut b: core.buffer.Buffer, mut all: Vec<Heading>, mut kinds: Vec<core.md.Line>, change: Option<core.buffer.Change>) -> u64 {
+    let .Some(c) = change else { return 0 }
+    let now = kinds_of(b)
+    let turned: Vec<(u64, core.md.Line)> = []
+    for i in 0..now.len() {
+        let touched = i >= c.first && i < c.first + c.new
+        if touched || now[i] != kinds[if i < c.first { i } else { i + c.old - c.new }] { turned.push((i, now[i])) }
+    }
+    follow(mut all, b, c, turned)
+    kinds = move now
+    turned.len()
+}
+
+priv fn kinds_of(b: core.buffer.Buffer) -> Vec<core.md.Line> {
+    let carry: core.md.Carry = .Start
+    [core.md.scan_line(b.line(i), mut carry) for i in 0..b.line_count()]
+}
+
+priv fn pos(line: u64, col: u64) -> core.buffer.Pos { core.buffer.Pos { line, col } }
+
+priv fn listed(all: Vec<Heading>) -> str { std.text.join(["${h.line}:${h.level} ${h.text}${if h.shut { " +" } else { "" }}" for h in all], " ; ") }
+
+test "the list follows edits, and reads only the lines they touch" {
+    let b = core.buffer.Buffer.from_text("intro\r\n# Um\r\ntext\r\n## Dois\r\nend\r\n")
+    let all = headings(b)
+    let kinds = kinds_of(b)
+    b.set_caret(pos(2, 4), false)
+    assert edit(mut b, mut all, mut kinds, b.insert(" more")) == 1
+    assert listed(all) == "1:1 Um ; 3:2 Dois"
+    b.set_caret(pos(1, 4), false)
+    assert edit(mut b, mut all, mut kinds, b.insert(" ação")) == 1
+    assert listed(all) == "1:1 Um ação ; 3:2 Dois"
+    let _ = edit(mut b, mut all, mut kinds, b.newline())
+    let _ = edit(mut b, mut all, mut kinds, b.insert("### New"))
+    assert listed(all) == "1:1 Um ação ; 2:3 New ; 4:2 Dois"
+    // A fence makes code of all that follows, until it goes.
+    b.set_caret(pos(0, 0), false)
+    let _ = edit(mut b, mut all, mut kinds, b.insert("```\n"))
+    assert listed(all) == ""
+    let _ = edit(mut b, mut all, mut kinds, b.undo())
+    assert listed(all) == "1:1 Um ação ; 2:3 New ; 4:2 Dois"
+    b.select_all()
+    let _ = edit(mut b, mut all, mut kinds, b.insert(""))
+    assert all.is_empty()
+}
+
+test "random edits leave the same list as reading the whole note" {
+    let pieces = ["# A", "\n", "## B\n", "```", "---\n", "x", " ", "\n\n### Ção\n", "> ", "#", "~~~\n"]
+    let seed: u64 = 7
+    for _ in 0..12 {
+        let b = core.buffer.Buffer.from_text("---\n# no\n---\n# One\n\n## Two\n```\n# code\n```\ntext\n### Three\n")
+        let all = headings(b)
+        let kinds = kinds_of(b)
+        for _ in 0..80 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let r = seed >> 33
+            let line = r % b.line_count()
+            b.set_caret(pos(line, r / 7 % (b.line(line).len() + 1)), false)
+            if r % 5 == 0 { let to = r / 11 % b.line_count(); b.set_caret(pos(to, 0), true) }
+            let done = match r / 13 % 6 {
+                0 => b.undo(), 1 => b.redo(), 2 => b.delete(.Left), 3 => b.move_lines(r % 2 == 0)
+                _ => b.insert(pieces[r / 17 % pieces.len()])
+            }
+            let _ = edit(mut b, mut all, mut kinds, done)
+            assert all == headings(b)
+        }
+    }
+}
+
+test "collapsing hides what is below, and lasts while the heading does" {
+    let b = core.buffer.Buffer.from_text("# A\n## B\n### C\n## D\n# E\n")
+    let all = headings(b)
+    let kinds = kinds_of(b)
+    let out: Vec<u64> = []
+    assert has_below(all, 0) && has_below(all, 1) && !has_below(all, 2) && !has_below(all, 3) && !has_below(all, 4)
+    all[1].shut = true
+    shown(all, mut out)
+    assert out == [0, 1, 3, 4]
+    all[0].shut = true
+    shown(all, mut out)
+    assert out == [0, 4]
+    // Renamed, moved down by a new line, and split off at its end.
+    b.set_caret(pos(1, 4), false)
+    let _ = edit(mut b, mut all, mut kinds, b.insert("!"))
+    let _ = edit(mut b, mut all, mut kinds, b.newline())
+    b.set_caret(pos(0, 0), false)
+    let _ = edit(mut b, mut all, mut kinds, b.insert("\n"))
+    assert listed(all) == "1:1 A + ; 2:2 B! + ; 4:3 C ; 5:2 D ; 6:1 E"
+    // With nothing left below, it opens for good.
+    b.select_line(4)
+    let _ = edit(mut b, mut all, mut kinds, b.insert(""))
+    assert listed(all) == "1:1 A + ; 2:2 B! ; 4:2 D ; 5:1 E"
+}
+
+test "what was collapsed stays so when the note is read again" {
+    let was = headings(core.buffer.Buffer.from_text("# A\n## B\n# A\n## C\n# Z\n## Y"))
+    was[2].shut = true
+    was[4].shut = true
+    let now = headings(core.buffer.Buffer.from_text("new\n# A\n## B\n# X\n# A\n## C\n# Z"))
+    keep_shut(mut now, was)
+    assert listed(now) == "1:1 A ; 2:2 B ; 3:1 X ; 4:1 A + ; 5:2 C ; 6:1 Z"
+}

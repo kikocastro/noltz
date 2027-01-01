@@ -1,0 +1,26 @@
+namespace core.vault
+
+test "snapshot binds paths to one generation and refuses ambiguous links" {
+    let s = Snapshot.new(["Root.md", "A/Here.md", "B/Plan.md", "A/Plan.md", "A/Plan.md", ".git/X.md", "../Y.md"])
+    assert !s.supply(".git/X.md", "") && !s.supply("../Y.md", "") && !s.supply("stale.md", "")
+    assert s.destination("Root.md", "Plan").is_none()
+    assert s.destination("stale.md", "A/Plan").is_none()
+    assert s.destination("A/Here.md", "Plan#Today|this") == .Some("A/Plan.md")
+    assert s.destination("A/Here.md", "../B/Plan") == .Some("B/Plan.md")
+    assert s.destination("Root.md", "#Here") == .Some("Root.md")
+    assert s.search("Plan", "", 10).len() == 2
+    let two = Snapshot.new(["Root.md", "A/Plan.md", "A/PLAN.md"])
+    assert two.destination("Root.md", "A/Plan").is_none()
+    assert two.destination("Root.md", "/A/Plan").is_none()
+}
+
+test "snapshot keeps exact filenames and replaces links and text together" {
+    let p = "A/Ação.md"
+    let s = Snapshot.new([p.clone(), "Garden.md"])
+    assert s.supply(p, "# ☀️\nVeja [[Garden]] e café")
+    let hits = s.search("cafe", "A/", 5)
+    assert hits.len() == 1 && hits[0].path == p && hits[0].line == 1 && hits[0].excerpt.contains("café")
+    assert s.search("cafe", "B/", 5).is_empty()
+    assert s.backlinks("Garden.md", 2)[0].path == p
+    assert s.supply(p, "New") && s.backlinks("Garden.md", 2).is_empty() && s.search("cafe", "", 5).is_empty()
+}

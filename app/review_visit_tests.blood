@@ -1,0 +1,85 @@
+namespace app
+
+test "branch visits keep dirty worktrees intact and materialize named branches without user filters or source metadata" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let root = "$dir/Home"
+        let support = "$dir/Support"
+        let wt = "$dir/Agent"
+        std.sys.Fs.create_dir_mode(support, 0o700)?
+        git(at, dir, ["init", "-q", "-b", "main", root.clone()])?
+        std.sys.write_text("$root/Note.md", "main")?
+        git(at, root, ["add", "."])?
+        git(at, root, ["commit", "-qm", "Start"])?
+        git(at, root, ["worktree", "add", "-qb", "agent/draft", wt.clone()])?
+        std.sys.write_text("$wt/Note.md", "committed")?
+        std.sys.write_text("$wt/.gitattributes", "*.md filter=hostile\n")?
+        git(at, wt, ["add", "."])?
+        git(at, wt, ["commit", "-qm", "New draft"])?
+        git(at, root, ["config", "filter.hostile.smudge", "touch '$dir/PROHIBITED'; cat"])?
+        git(at, root, ["config", "core.fsmonitor", "touch '$dir/PROHIBITED'"])?
+        std.sys.write_text("$root/Note.md", "dirty main")?
+        std.sys.write_text("$wt/Note.md", "dirty agent")?
+        let config = review_stamp("$root/.git/config")
+        let index = review_stamp("$root/.git/index")
+        let choices = review_choices(.Some(at.clone()), root)
+        assert choices.len() == 4
+        for c in choices {
+            if c.name != "agent/draft" { continue }
+            let (path, error) = review_visit(.Some(at.clone()), c, support)
+            assert error.is_empty()
+            if c.query.scope == "tree" { assert path == wt; continue }
+            assert core.checkouts.within(support, path).is_some()
+            assert std.sys.Fs.read_text("$path/Note.md")? == "committed"
+            assert run_git(at, path, ["symbolic-ref", "HEAD"]) == .Some("refs/heads/agent/draft\n")
+            assert run_git(at, path, ["rev-parse", "HEAD"]) == .Some("${c.revision}\n")
+            assert run_git(at, path, ["rev-list", "--count", "HEAD"]) == .Some("2\n")
+            assert run_git(at, path, ["cat-file", "blob", "HEAD^:Note.md"]) == .Some("main")
+            assert run_git(at, path, ["status", "--porcelain"]) == .Some("")
+            assert !(std.sys.Fs.exists("$path/.git/objects/info/alternates") ?? true)
+            assert !(std.sys.Fs.read_text("$path/.git/config")?).contains(root)
+            let (second, failure) = review_visit(.Some(at.clone()), c, support)
+            assert second != path && failure.is_empty()
+            assert review_visit(.Some(at.clone()), ReviewChoice { revision: "0".repeat(40), ..c.clone() }, support).0.is_empty()
+        }
+        assert !(std.sys.Fs.exists("$dir/PROHIBITED") ?? true)
+        assert std.sys.Fs.read_text("$root/Note.md")? == "dirty main" && std.sys.Fs.read_text("$wt/Note.md")? == "dirty agent"
+        assert review_stamp("$root/.git/config") == config && review_stamp("$root/.git/index") == index
+    }
+}
+
+test "branch visits stop before writes on unsafe trees, private-store escapes and stale choices" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let assert .Some(at) = find_git()
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let root = "$dir/Home"
+        let support = "$dir/Support"
+        std.sys.Fs.create_dir_mode(support, 0o700)?
+        git(at, dir, ["init", "-q", "-b", "main", root.clone()])?
+        std.sys.write_text("$root/Note.md", "first")?
+        git(at, root, ["add", "."])?
+        git(at, root, ["commit", "-qm", "Start"])?
+        let initial = review_choices(.Some(at.clone()), root)
+        assert initial.len() == 2
+        let branch = initial[1]
+        assert review_visit(.Some(at.clone()), ReviewChoice { query: ReviewQuery { guard: "other", ..branch.query.clone() }, ..branch.clone() }, support).0.is_empty()
+        std.sys.Fs.symlink(support, "$dir/Shortcut")?
+        assert review_visit(.Some(at.clone()), branch, "$dir/Shortcut").0.is_empty()
+        assert review_visit(.Some(at.clone()), branch, root).0.is_empty()
+        assert review_visit(.None, branch, support).0.is_empty()
+        std.sys.Fs.symlink(support, "$root/Escape")?
+        git(at, root, ["add", "."])?
+        git(at, root, ["commit", "-qm", "Unsafe link"])?
+        for c in initial { assert review_visit(.Some(at.clone()), c, support).0.is_empty() }
+        let choices = review_choices(.Some(at.clone()), root)
+        assert choices.len() == 2
+        let (path, error) = review_visit(.Some(at.clone()), choices[1], support)
+        assert path.is_empty() && error.contains("symlinks")
+        assert std.sys.Fs.list(support)?.is_empty()
+    }
+}

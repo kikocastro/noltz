@@ -1,0 +1,6 @@
+/// UI-free engine of Noltz. See `docs/architecture.md`.
+namespace core
+
+pub const VERSION: str = "0.1.0"
+
+test "has a version" { assert VERSION.len() > 0 }

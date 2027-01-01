@@ -1,0 +1,401 @@
+/// What a `tasks` block shows: the tasks of all notes that its query asks for.
+///
+/// The list is a `Drawing` whose lines are laid out and painted as those of a page. Layout only asks for
+/// one (`Layout.asked`); `State.look_up_tasks` makes it from the index in `State.tasks`, which reads
+/// again only the notes that changed. Making and showing a list writes nothing; `State.tick_found` is the one
+/// thing here that does, and it changes one line.
+namespace app
+
+/// Where a task of a list is, and its line when the list was made.
+@derive(Eq, Show)
+pub struct TaskSpot { pub path: str, pub line: u64, pub text: str }
+
+pub struct TaskList {
+    /// One line for each task or group, as Markdown.
+    pub buf: core.buffer.Buffer
+    pub layout: Layout
+    /// The task on each line of `buf`; none on the name of a group.
+    pub spots: Vec<Option<TaskSpot>>
+    /// How many there are, for the top.
+    pub count: str
+    /// What is left out, for the bottom. Empty if nothing is.
+    pub left_out: str = ""
+    pub w: f32
+    pub h: f32
+}
+
+/// More rows than this would make every change slow to show.
+priv const MOST_ROWS_SHOWN: u64 = 500
+
+priv fn list_head(size: f32) -> f32 { size * 2.2 }
+
+// ---- In the layout
+
+pub fn Layout.is_tasks(l: Layout, i: u64) -> bool { l.framed_at(i) is .Some(k) && l.framed[k].drawer is .Tasks }
+
+/// Asks for the list of block `k`, unless it has one for its text, width and size.
+pub fn Layout.ask_tasks(mut l: Layout, b: core.buffer.Buffer, k: u64) {
+    let f = l.framed[k]
+    let brief = Brief { drawer: .Tasks, text: source_of(b, f), width: l.width, room: 0.0, size: l.size, dark: false }
+    if l.lines[f.from].drawing.is_empty() { l.lines[f.from].drawing.push(Drawing { brief: move brief }) }
+    else {
+        let made = l.lines[f.from].drawing[0].no != 0
+        let fits = l.lines[f.from].drawing[0].brief.width == l.width && l.lines[f.from].drawing[0].brief.size == l.size
+        if l.lines[f.from].drawing[0].art is .Some(.Tasks(t)) && t.layout.font != l.font { fits = false }
+        let same = l.lines[f.from].drawing[0].brief.text == brief.text
+        if made && fits && same { l.lines[f.from].drawing[0].stale = false; return }
+        // Typing in a query does not search all notes at every key.
+        if made && fits && !l.rested { l.late = true; l.lines[f.from].drawing[0].stale = true; return }
+        l.lines[f.from].drawing[0].brief = move brief
+    }
+    l.lines[f.from].drawing[0].stale = false
+    l.asked.push(f.from)
+}
+
+/// Has the lists on this page and in its embeds made again when they are next near the screen.
+pub fn Layout.doubt_tasks(mut l: Layout) -> bool {
+    let any = false
+    for k in 0..l.framed.len() {
+        if !(l.framed[k].drawer is .Tasks) { continue }
+        any = true
+        if !l.lines[l.framed[k].from].drawing.is_empty() { l.lines[l.framed[k].from].drawing[0].no = 0 }
+        l.doubt_drawing(k)
+    }
+    for i in 0..l.lines.len() {
+        for k in 0..l.lines[i].embeds.len() {
+            if l.lines[i].embeds[k].layout.doubt_tasks() { l.lines[i].embeds[k].stale = true; l.lines[i].ready = false; any = true }
+        }
+    }
+    any
+}
+
+// ---- Making a list
+
+priv fn State.day(s: State) -> Option<i64> {
+    if s.clock is .Some(t) { .Some(core.mindmap.day_of(t.date.year.to_i64(), t.date.month.to_i64(), t.date.day.to_i64())) } else { .None }
+}
+
+/// Reads the notes that changed since the last time.
+priv fn State.index_tasks(mut s: State) {
+    let today = s.day()
+    if s.tasks.no != 0 && s.tasks.news == s.news && s.tasks.today == today { return }
+    let open: Vec<core.tasks.Open> = [core.tasks.Open { path: d.path.clone(), tab: d.id, rev: d.buf.rev } for d in s.docs]
+    let had = s.tasks.index.sheets.len()
+    let index = std.mem.replace(mut s.tasks.index, core.tasks.Index {})
+    let read = index.refresh(s.vault, s.tasks.settings, open, { i => s.docs[i].buf.text() })
+    if s.tasks.no == 0 || read > 0 || index.sheets.len() != had || s.tasks.today != today { s.tasks.no += 1 }
+    s.tasks.index = move index
+    s.tasks.news = s.news
+    s.tasks.today = today
+}
+
+/// Marks the lists of `lay` that may have another answer now: once for each change, and never while
+/// someone is typing.
+pub fn State.check_tasks(mut s: State, mut lay: Layout) {
+    if s.tasks.no == 0 || (s.now_ns < s.quiet_at && s.tasks.news != 0) { return }
+    if lay.tasks_no == s.tasks.no && s.tasks.news == s.news && s.tasks.today == s.day() { return }
+    if !lay.draws() { return }
+    s.index_tasks()
+    if lay.tasks_no == s.tasks.no { return }
+    lay.tasks_no = s.tasks.no
+    let _ = lay.doubt_tasks()
+}
+
+/// Makes the lists that `lay`, the page of the note at `path`, asked for. True if there were any; `renewed`
+/// is set if one was there before.
+pub fn State.look_up_tasks(mut s: State, path: str, mut lay: Layout, mut renewed: bool) -> bool needs { ui.WindowHost } {
+    if lay.asked.is_empty() { return false }
+    s.index_tasks()
+    for from in move std.mem.replace(mut lay.asked, []) {
+        let .Some(k) = lay.framed_at(from) else { continue }
+        if lay.framed[k].from != from || lay.lines[from].drawing.is_empty() { continue }
+        let brief = lay.lines[from].drawing[0].brief.clone()
+        // At another width the whole page moved, which is seen to elsewhere.
+        if lay.lines[from].drawing[0].art is .Some(.Tasks(t)) && t.w == brief.width && t.layout.size == brief.size { renewed = true }
+        let made = s.list_tasks(path, brief)
+        lay.lines[from].drawing[0].no = s.tasks.no
+        // An old list beside a new query would be wrong, so a query with a mistake has none.
+        match move made {
+            .Ok(t) => {
+                lay.lines[from].drawing[0].w = t.w
+                lay.lines[from].drawing[0].h = t.h
+                lay.lines[from].drawing[0].why = ""
+                lay.lines[from].drawing[0].art = .Some(.Tasks(move t))
+            }
+            .Err(e) => {
+                lay.lines[from].drawing[0].why = e.why.clone()
+                lay.lines[from].drawing[0].fault = true
+                lay.lines[from].drawing[0].art = .None
+            }
+        }
+        lay.framed[k].failed = !lay.lines[from].drawing[0].why.is_empty()
+        lay.set_roles(k)
+        lay.lines[from].ready = false
+    }
+    true
+}
+
+/// Whether the properties of the note at `path` add lines to its queries, as the plugin lets them.
+priv fn State.adds_to_queries(s: State, path: str) -> bool {
+    let props = if s.tab_with(path) is .Some(i) { core.props.read(s.docs[i].buf, core.props.end_of(s.docs[i].buf)) }
+        else if s.vault.find(path) is .Some(id) { core.props.read_text(s.vault.text(id)) } else { [] }
+    core.props.find(props, "TQ_extra_instructions") is .Some(_)
+}
+
+priv fn State.list_tasks(mut s: State, path: str, b: Brief) -> Result<TaskList, Undrawn> needs { ui.WindowHost } {
+    let why = if s.tasks.trouble.is_empty() { "" } else { "The settings of the Tasks plugin can't be read. ${s.tasks.trouble}" }
+    let today = s.day()
+    if today is .None { why = "Could not tell today's date" }
+    if s.adds_to_queries(path) { why = "The property TQ_extra_instructions of this note adds to its queries, which Noltz can't do yet" }
+    if why.is_empty() {
+        match try core.tasks.Query.read(b.text, s.tasks.settings, path, today ?? 0) {
+            .Ok(q) => return .Ok(s.build_list(q, today ?? 0, b))
+            .Err(core.tasks.BadQuery { line, why: reason }) => why = if line.is_empty() { reason } else { "“$line”\n$reason" }
+        }
+    }
+    .Err(Undrawn { why: s.wrapped(why, b.width - b.size * INSET * 2.0, b.size * CAPTION) })
+}
+
+/// `text` with line breaks where it gets wider than `w`.
+priv fn State.wrapped(mut s: State, text: str, w: f32, size: f32) -> str needs { ui.WindowHost } {
+    let out: Vec<str> = []
+    for part in text.split("\n") {
+        let line = ""
+        for word in part.split(" ") {
+            let next = if line.is_empty() { word.clone() } else { "$line $word" }
+            if !line.is_empty() && s.ruler.width(next, ui.FACE_REGULAR, size) > w { out.push(line); line = word.clone() } else { line = next }
+        }
+        out.push(line)
+    }
+    std.text.join(out, "\n")
+}
+
+/// The words of a name without what would make a link or another mark of it.
+priv fn plain_name(text: str) -> str { text.replace("[", "(").replace("]", ")").replace("|", "/") }
+
+priv fn State.build_list(mut s: State, q: core.tasks.Query, today: i64, b: Brief) -> TaskList needs { ui.WindowHost } {
+    let found = q.run(s.tasks.index, s.tasks.settings, today)
+    let text = ""
+    let spots: Vec<Option<TaskSpot>> = []
+    let tasks: u64 = 0
+    for r in found.rows {
+        if spots.len() == MOST_ROWS_SHOWN { break }
+        if !spots.is_empty() { text.push("\n") }
+        match r {
+            .Head { level, name } => {
+                text.push("#".repeat(std.num.min(4 + level, 6)))
+                text.push(" ${plain_name(name)}")
+                spots.push(.None)
+            }
+            .Task(h) => {
+                tasks += 1
+                let path = s.tasks.index.sheets[h.note].path.clone()
+                let t = s.tasks.index.sheets[h.note].tasks[h.task].clone()
+                // An image or a note is not shown inside a list, only named.
+                let words = t.typed().replace("![", "[")
+                let name = s.vault.notes[h.note].title.clone()
+                text.push("- [${std.text.from_scalar(t.symbol)}] $words [[n|${plain_name(name)}]]")
+                spots.push(.Some(TaskSpot { path, line: t.line, text: t.text.clone() }))
+            }
+        }
+    }
+    let word = if found.total == 1 { "task" } else { "tasks" }
+    let count = if found.shown == found.total { "${found.total} $word" } else { "${found.shown} of ${found.total} $word" }
+    let left: Vec<str> = []
+    if spots.len() < found.rows.len() { left.push("Only the first $tasks are listed here. A `limit` or another filter makes the list shorter.") }
+    if !q.unshown.is_empty() { left.push("Noltz does not show this yet: ${std.text.join(q.unshown, ", ")}") }
+    let buf = core.buffer.Buffer.from_text(text)
+    let lay = layout_inside(buf, std.num.max(60.0, b.width - b.size * INSET * 2.0), b.size, s.font, s.is_dark())
+    let h = list_head(b.size)
+    if !spots.is_empty() {
+        let (_, _, _) = lay.place(buf, mut s.ruler, 0.0, 1.0e9)
+        // No note to look images or links up from.
+        lay.wanted.clear()
+        lay.unknown.clear()
+        h += lay.height()
+    }
+    h += if left.is_empty() { b.size * 0.6 } else { b.size * 2.2 }
+    TaskList { buf: move buf, layout: move lay, spots: move spots, count, left_out: std.text.join(left, " "), w: b.width, h }
+}
+
+// ---- Clicks
+
+/// A press on the list of the block at `line`, `x` and `y` from its corner: a box is ticked, and the rest of
+/// a task leads to its note.
+pub fn State.press_task(mut s: State, line: u64, x: f32, y: f32) needs { ui.WindowHost, std.sys.Fs } {
+    let i = s.cur
+    let .Some(from) = s.docs[i].layout.drawing_on(line) else { return }
+    let .Some(.Tasks(t)) = s.docs[i].layout.lines[from].drawing[0].art else { return }
+    let at = y - list_head(t.layout.size)
+    if t.spots.is_empty() || at < 0.0 || at >= t.layout.height() { return }
+    let n = t.layout.line_at(at)
+    let .Some(spot) = t.spots[n] else { return }
+    if x < t.layout.size * INSET + t.layout.lines[n].inset { let _ = s.tick_found(spot.clone()); return }
+    s.visit(spot.path.clone(), .Some(spot.line))
+}
+
+// ---- Ticking
+
+/// Ticks a task of a list in its own note: that line is all that changes, and only if the note still is what
+/// the list was made from. The message offers to undo it.
+///
+/// Returns the line as it is now, or none if it did not change.
+priv fn State.tick_found(mut s: State, spot: TaskSpot) -> Option<str> needs { ui.WindowHost, std.sys.Fs } {
+    if s.vault.read_only { s.say(READ_ONLY, true); return .None }
+    if !s.tasks.trouble.is_empty() { s.say("Not ticked. ${s.tasks.trouble}", true); return .None }
+    let .Some(today) = s.day() else { s.say("Not ticked: could not tell today's date", true); return .None }
+    let line = core.tasks.ticked(spot.text, s.tasks.settings, today) catch {
+        core.tasks.CannotTick { why } => { s.say(why, true); return .None }
+    }
+    if s.put_line(spot, line) is .Some(why) { s.say("Not ticked: $why", true); return .None }
+    let name = core.tasks.Task.read(line, core.tasks.Settings.defaults())
+    let to = if name is .Some(t) { s.tasks.settings.status(t.symbol).name.clone() } else { "" }
+    s.say("${if to.is_empty() { "Changed" } else { to }} in ${spot.path}", false)
+    s.offer_undo(.Tick { was: spot.text.clone(), now: TaskSpot { text: line.clone(), ..spot.clone() } })
+    .Some(line)
+}
+
+// ---- The keyboard
+
+/// Lists the tasks of the drawing on line `from` in a panel, where each has a key: ↩ opens its note, ⌘L ticks it.
+pub fn State.open_task_list(mut s: State, from: u64) -> bool needs { ui.WindowHost } {
+    let .Some(.Tasks(t)) = s.docs[s.cur].layout.lines[from].drawing[0].art else { return false }
+    let picks: Vec<TaskSpot> = []
+    for x in t.spots { if x is .Some(spot) { picks.push(spot.clone()) } }
+    if picks.is_empty() { s.say("This list has no tasks", false); return true }
+    s.tasks.picks = move picks
+    s.show_panel(.TaskList)
+    true
+}
+
+/// The rows of that panel that have what was typed. They stay while it is open, so a ticked one can be unticked.
+pub fn State.offer_tasks(s: State, mut out: Vec<Item>) {
+    let q = core.vault.bare(s.query.trim())
+    for k in 0..s.tasks.picks.len() {
+        let spot = s.tasks.picks[k]
+        let title = if s.vault.find(spot.path) is .Some(id) { s.vault.notes[id.to_u64()].title.clone() } else { spot.path.clone() }
+        if !core.vault.bare("${spot.text} $title").contains(q) { continue }
+        let from = std.text.find(spot.text, "[") ?? 0
+        let label = spot.text[from..].clone()
+        out.push(Item { label, detail: title, to: .Task(k) })
+    }
+}
+
+/// Ticks the task picked in that panel.
+pub fn State.tick_row(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    if s.pick >= s.items.len() { return }
+    let .Task(k) = s.items[s.pick].to else { return }
+    let spot = s.tasks.picks[k].clone()
+    let .Some(line) = s.tick_found(spot) else { return }
+    s.tasks.picks[k].text = line
+    let at = s.pick
+    s.fill_items()
+    s.pick = std.num.min(at, std.num.max(s.items.len(), 1) - 1)
+}
+
+/// Takes back the last tick, if the line is still as it left it.
+pub fn State.undo_tick(mut s: State, was: str, now: TaskSpot) needs { ui.WindowHost, std.sys.Fs } {
+    if s.put_line(now, was) is .Some(why) { return s.say("Not undone: $why", true) }
+    s.undo = .None
+    s.say("The task in ${now.path} is as it was", false)
+}
+
+/// Puts `line` in place of the one at `spot`. Returns why not if it can't. In an open note the change goes
+/// through its tab, with whatever else is not saved there.
+priv fn State.put_line(mut s: State, spot: TaskSpot, line: str) -> Option<str> needs { ui.WindowHost, std.sys.Fs } {
+    let path = spot.path.clone()
+    if s.tab_with(path) is .Some(i) {
+        s.check_disk(i)
+        if s.docs[i].conflict { return .Some("$path was changed by another program. Choose a version there first.") }
+        if spot.line >= s.docs[i].buf.line_count() || s.docs[i].buf.line(spot.line) != spot.text { return .Some("$path changed just now. Try again.") }
+        let sel = s.docs[i].buf.sel
+        s.unlock(i)
+        let change = s.docs[i].buf.set_lines(spot.line, 1, [line.clone()], sel)
+        // It works on the tab in front.
+        let front = s.cur
+        s.cur = i
+        s.changed(change)
+        s.cur = front
+        if s.panel is .Find && i != front { s.find_all() }
+        s.save_doc(i, false)
+        return .None
+    }
+    let (text, seen) = s.vault.read(path) catch {
+        std.sys.IoError { kind, .. } => { s.disk_changed(); return .Some("could not read $path: ${kind.message()}") }
+    }
+    // The whole note has to be what was read last, not only the line.
+    let known = if s.vault.find(path) is .Some(id) { s.vault.text(id) == text } else { false }
+    let at = if known { line_span(text, spot.line) } else { Option<(u64, u64)>.None }
+    let .Some((from, to)) = at else { return s.found_changed(path) }
+    if text[from..to] != spot.text { return s.found_changed(path) }
+    let new = "${text[..from]}$line${text[to..]}"
+    let _ = s.vault.save(path, new, .Some(seen)) catch {
+        core.vault.SaveError.Conflict => return s.found_changed(path)
+        core.vault.SaveError.Io(why) => return .Some(why)
+    }
+    s.plant()
+    s.refresh_links()
+    // The list is what was clicked, so it does not wait for a pause.
+    s.quiet_at = s.now_ns
+    .None
+}
+
+/// Reads the folder again, and says why a change to the note at `path` was refused.
+priv fn State.found_changed(mut s: State, path: str) -> Option<str> needs { ui.WindowHost, std.sys.Fs } {
+    s.disk_changed()
+    .Some("$path changed on disk. It is read again now, so look and try once more.")
+}
+
+/// Where line `n` of `text` starts and ends, without its line break.
+priv fn line_span(text: str, n: u64) -> Option<(u64, u64)> {
+    let b: [u8] = text
+    let at: u64 = 0
+    for _ in 0..n {
+        at = std.bytes.find_byte(b, at, b.len(), '\n') + 1
+        if at > b.len() { return .None }
+    }
+    let end = std.bytes.find_byte(b, at, b.len(), '\n')
+    .Some((at, if end > at && b[end - 1] == '\r' { end - 1 } else { end }))
+}
+
+// ---- Drawing
+
+/// A list at `at`: a frame, how many there are, and the lines that show above `bottom`.
+priv fn place_tasks(s: State, p: Palette, t: TaskList, key: str, n: u64, at: ui.Rect, bottom: f32, mut v: ui.View<Msg>) {
+    if at.y > bottom || at.y + at.h < 0.0 { return }
+    let hold = held(at, 1.0, mut v)
+    v.row_at(key, n, hold) { mut v =>
+        v.stack("d", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h } }) { mut v =>
+            let size = t.layout.size
+            let pad = size * INSET
+            let small = t.layout.font.size(ui.FACE_REGULAR, size * 0.86)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.5, y: 0.0, w: at.w - 1.0, h: at.h }, fill: p.bg, radius: RADIUS, border_w: 1.0, border_color: p.line })
+            words(mut v, t.count, pad, size * 0.5, at.w - pad * 2.0, size * 1.3, small, t.layout.font.face(ui.FACE_SEMIBOLD), p.muted)
+            let top = list_head(size)
+            if !t.spots.is_empty() {
+                let first = t.layout.line_at(std.num.max(0.0, 0.0 - at.y - top))
+                let end = std.num.min(t.layout.line_at(std.num.max(0.0, bottom - at.y - top)) + 1, t.spots.len())
+                for k in first..end { paint_back(s, p, t.layout, k, pad, top, mut v) }
+                for k in first..end { paint_line(s, p, t.layout, t.buf, k, pad, top, mut v) }
+            }
+            if !t.left_out.is_empty() { words(mut v, t.left_out, pad, at.h - size * 1.8, at.w - pad * 2.0, size * 1.3, small, t.layout.font.face(ui.FACE_REGULAR), p.muted) }
+        }
+        v.describe_label(t.count)
+    }
+}
+
+/// For `--bench`: reading the tasks of all notes, bringing that up to date, and making a list.
+pub fn State.bench_tasks(mut s: State) needs { ui.WindowHost, std.sys.Stdio } {
+    if s.day() is .None { s.clock = .Some(std.time.utc(std.time.Timestamp { ns: 0 })) }
+    let b = Brief { drawer: .Tasks, text: "not done\nsort by due\ngroup by folder", width: 700.0, room: 0.0, size: s.zoom, dark: false }
+    let t0 = std.perf.now_ns()
+    s.index_tasks()
+    let t1 = std.perf.now_ns()
+    s.stir()
+    s.index_tasks()
+    let t2 = std.perf.now_ns()
+    let made = s.list_tasks("Q.md", b)
+    let t3 = std.perf.now_ns()
+    let count = if move made is .Ok(t) { t.count.clone() } else { "no list" }
+    std.sys.Stdio.eprintln("read all tasks: ${ms(t1 - t0)}, look for changes: ${ms(t2 - t1)}, list of $count: ${ms(t3 - t2)}")
+}

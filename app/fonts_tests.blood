@@ -1,0 +1,98 @@
+namespace app
+
+/// Picks a font as a person does: ⌘P, its name, Enter.
+priv fn Rig.pick_font(mut r: Rig, name: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.cmd('p')
+    r.type("Page font $name")
+    r.key(.Enter, ui.Mods {})
+}
+
+test "every font has real faces for bold and italic, and code keeps its own" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(200.0, 200.0, "test", .Dark, .Headless { scale: .Scale1x })
+        assert add_fonts(mut sh)
+        let r = Ruler {}
+        let _ = r.use_host(sh.host_handle())
+        let faces: Vec<u8> = [ui.FACE_REGULAR, ui.FACE_MEDIUM, ui.FACE_SEMIBOLD, ui.FACE_BOLD, FACE_ITALIC, FACE_BOLD_ITALIC]
+        let seen: Vec<u8> = []
+        for font in [Font.Sans, .Serif, .Mono] {
+            for face in faces {
+                let own = font.face(face)
+                assert !seen.contains(own) && font.face(own) == own
+                seen.push(own)
+                // Only in a mono are these equally wide.
+                let same = r.width("iiii", own, 16.0) == r.width("WWWW", own, 16.0)
+                assert same == (font is .Mono)
+            }
+            assert font.face(ui.FACE_MONO) == ui.FACE_MONO && font.size(ui.FACE_MONO, 16.0) == 16.0
+        }
+        assert r.width("palavra", FACE_SERIF, 16.0) != r.width("palavra", ui.FACE_REGULAR, 16.0)
+        assert r.width("palavra", FACE_SERIF + 4, 16.0) != r.width("palavra", FACE_SERIF, 16.0)
+        assert r.width("palavra", FACE_SERIF + 5, 16.0) != r.width("palavra", FACE_SERIF + 3, 16.0)
+        sh.close()
+    }
+}
+
+test "a font is picked by name, sets the whole page and is remembered" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = "ação **b** *i* `c`\r\n\r\n## Título\r\n\r\n- item\r\n\r\n> [!tip] Olá\r\n\r\n| largura | b |\r\n|---|---|\r\n| `x` | d |\r\n\r\n![[Pasta/Ação]]\r\n\r\n```\r\ncode\r\n```\r\n\r\nfim\r\n"
+        r.open_text(text)?
+        let c = r.a.s.cur
+        r.a.s.docs[c].buf.set_caret(core.buffer.Pos { line: 18, col: 0 }, false)
+        r.frames(2)
+        let wide = r.line(8).wide
+        r.a.s.show_panel(.Commands)
+        assert [i.label.clone() for i in r.a.s.items if i.detail == "In use"] == ["Page font: sans"]
+        r.key(.Escape, ui.Mods {})
+        for (font, first) in [(Font.Mono, FACE_PAGE_MONO), (.Serif, FACE_SERIF)] {
+            r.pick_font(font.name())
+            assert r.a.s.font == font && r.a.s.panel is .None && r.a.s.toast == "Page font: ${font.name()}"
+            assert [g.face for g in r.line(0).segs if g.face != first] == [first + 3, first + 4, ui.FACE_MONO]
+            assert r.line(2).segs[0].face == first + 3 && r.line(4).segs[0].face == first && r.line(6).segs[0].face == first + 3
+            // The columns are measured in it too.
+            assert r.line(8).segs[0].face == first + 2 && r.line(8).wide != wide
+            assert r.line(10).segs[0].face == ui.FACE_MONO
+            assert r.line(12).embeds[0].layout.lines[0].segs[0].face == first
+            assert r.line(15).segs[0].face == ui.FACE_MONO
+            assert Session.decode(r.a.s.session().encode()).font == font
+            r.a.s.show_panel(.Commands)
+            assert [i.label.clone() for i in r.a.s.items if i.detail == "In use"] == ["Page font: ${font.name()}"]
+            r.key(.Escape, ui.Mods {})
+        }
+        // A note opened later is in it from the start, with its name.
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        r.send_tick()
+        assert r.line(0).segs[0].face == FACE_SERIF && !r.a.s.docs[r.a.s.cur].layout.title.is_empty()
+        r.pick_font("sans")
+        assert r.line(0).segs[0].face == ui.FACE_REGULAR
+        assert !r.a.s.docs[c].dirty() && r.a.s.docs[c].buf.text() == text
+        r.sh.close()
+    }
+}
+
+test "what is on screen stays still when the font changes" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let text = ""
+        for k in 0..400u64 { text.push("Linha $k, com palavras bastantes para dar a volta quando as letras ficam mais largas, e mais algumas para a ação, até quase chegar ao fim da segunda linha da página.\n\n") }
+        r.open_text(text)?
+        let c = r.a.s.cur
+        r.a.s.open_note("Two.md", .Some(300))
+        r.frames(2)
+        let at = r.a.s.docs[c].layout.tops[300] - r.a.s.docs[c].scroll
+        let h = r.a.s.docs[c].layout.height()
+        for name in ["mono", "serif", "sans"] {
+            r.pick_font(name)
+            assert (r.a.s.docs[c].layout.tops[300] - r.a.s.docs[c].scroll - at).abs() < 1.0
+            if name == "mono" { assert r.a.s.docs[c].layout.height() != h }
+        }
+        r.key(.Up, ui.Mods { cmd: true })
+        for name in ["mono", "serif", "sans"] { r.pick_font(name); assert r.a.s.docs[c].scroll == 0.0 }
+        r.sh.close()
+    }
+}

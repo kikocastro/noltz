@@ -1,0 +1,414 @@
+/// Undoing a rename, a move and Trash, and adding lines to today's note.
+namespace app
+
+/// `trash` that does not say where the file went.
+layer QuietTrash: std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let from = cmd.args[cmd.args.len() - 1].clone()
+        std.sys.Fs.rename(from, "$from.gone")?
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    ..
+}
+
+const UNDO_KEYS: ui.Mods = ui.Mods { cmd: true, opt: true }
+const HOTKEY_IN: ui.KeyIn = ui.KeyIn.Hotkey { id: 1 }
+
+fn Rig.undo_file(mut r: Rig) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } { r.key(.Char { ch: 'z' }, UNDO_KEYS) }
+
+fn Rig.file(r: Rig, path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("${r.dir}/$path") ?? "-" }
+
+fn Rig.rename(mut r: Rig, name: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.a.s.run(.RenameNote)
+    r.a.s.query = name.clone()
+    r.a.s.fill_items()
+    r.apply(.Accept)
+    r.frames(2)
+}
+
+/// Presses the button in the message.
+fn Rig.press_undo(mut r: Rig) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let b = r.w.rect_of(ui.key("root").child("toast").child("card").child("undo")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert b.w > 0.0
+    r.click(b.x + b.w / 2.0, b.y + b.h / 2.0)
+}
+
+test "where the Trash put a file is read only if there is one way to" {
+    assert trash_place("# Moved \"/v/Ação.md\" to \"/T/.Trash/Ação 10.21.md\"\n") == .Some("/T/.Trash/Ação 10.21.md")
+    assert trash_place("# Moved \"/v/a \"x\".md\" to \"/T/a \"x\".md\"\n") == .Some("/T/a \"x\".md")
+    for bad in ["", "Moved", "# Moved \"/a\"", "# Moved \"/a\" to \"/", "# Moved \"/a\" to \"/b\" to \"/c\"", "# Moved \"/a\" to \"b\"", "# Moved \"/a\" to \"/b\"\n# Moved \"/c\" to \"/d\""] {
+        if trash_place(bad) is .Some(got) { assert "$bad: $got" == "" }
+    }
+}
+
+test "a rename is undone from its message, and again to redo it, without touching the undo of the text" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        r.send_tick()
+        r.type("x")
+        r.rename("Café")
+        // No other note links to it, so there is nothing to show first.
+        assert r.a.s.panel is .None && r.a.s.docs[0].path == "Pasta/Café.md" && r.a.s.toast_undo
+        r.press_undo()
+        assert r.a.s.docs[0].path == "Pasta/Ação.md" && r.file("Pasta/Ação.md") == "xCoração\n" && r.file("Pasta/Café.md") == "-"
+        // The keyboard is in the text, and ⌘Z is still about it.
+        r.type("y")
+        assert r.text() == "xyCoração\n"
+        r.cmd('z')
+        assert r.text() != "xyCoração\n" && r.a.s.docs[0].path == "Pasta/Ação.md"
+        // Long after the message is gone.
+        r.frames(700)
+        assert r.a.s.toast.is_empty() && !r.a.s.toast_undo
+        r.undo_file()
+        assert r.a.s.docs[0].path == "Pasta/Café.md"
+        r.sh.close()
+    }
+}
+
+test "undoing a rename first shows the other notes it writes to" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let was = r.file("One.md")
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.rename("Three")
+        assert r.a.s.panel is .Review
+        r.key(.Enter, ui.Mods {})
+        assert r.file("One.md") == was.replace("[[Two]]", "[[Three]]") && r.file("Three.md") == "Second note\n"
+        r.undo_file()
+        assert r.a.s.panel is .Review && r.a.s.items[0].label == "Move to Two.md" && r.file("Three.md") == "Second note\n"
+        // Not after all. It can still be done later.
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.panel is .None && r.file("Three.md") == "Second note\n"
+        r.undo_file()
+        r.key(.Enter, ui.Mods {})
+        assert r.file("One.md") == was && r.file("Two.md") == "Second note\n" && r.file("Three.md") == "-"
+        r.sh.close()
+    }
+}
+
+test "undoing a rename refuses when the old name is taken, the note is gone, or in read-only mode" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        r.send_tick()
+        r.undo_file()
+        assert r.a.s.toast.starts_with("There is no rename")
+        r.rename("B")
+        std.sys.write_text("${r.dir}/Pasta/Ação.md", "theirs")?
+        r.undo_file()
+        assert r.a.s.toast_bad && r.a.s.toast.contains("something else") && r.file("Pasta/Ação.md") == "theirs" && r.file("Pasta/B.md") == "Coração\n"
+        std.sys.Fs.remove("${r.dir}/Pasta/Ação.md")?
+        r.a.s.set_read_only(true)
+        r.undo_file()
+        assert r.a.s.toast == READ_ONLY && r.file("Pasta/B.md") == "Coração\n"
+        r.a.s.set_read_only(false)
+        r.undo_file()
+        assert r.file("Pasta/Ação.md") == "Coração\n"
+        r.rename("B")
+        std.sys.Fs.rename("${r.dir}/Pasta/B.md", "${r.dir}/Pasta/C.md")?
+        r.a.s.close_tab(0)
+        r.a.s.docs.clear()
+        r.undo_file()
+        assert r.a.s.toast_bad && r.file("Pasta/C.md") == "Coração\n" && r.file("Pasta/Ação.md") == "-"
+        r.sh.close()
+    }
+}
+
+test "a note comes back from the Trash as it was, into its tab" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        r.send_tick()
+        r.a.s.run(.TrashNote)
+        r.apply(.Accept)
+        r.frames(2)
+        assert r.file("Pasta/Ação.md") == "-" && r.a.s.docs.is_empty() && r.a.s.toast_undo
+        // Another note took the name meanwhile.
+        std.sys.write_text("${r.dir}/Pasta/Ação.md", "theirs")?
+        r.press_undo()
+        assert r.a.s.toast_bad && r.file("Pasta/Ação.md") == "theirs" && r.file("Pasta/.trash/gone.md") == "Coração\n"
+        std.sys.Fs.remove("${r.dir}/Pasta/Ação.md")?
+        r.undo_file()
+        if r.file("Pasta/Ação.md") != "Coração\n" { assert r.a.s.toast == "" }
+        assert r.file("Pasta/.trash/gone.md") == "-"
+        assert r.a.s.docs.len() == 1 && r.text() == "Coração\n"
+        assert r.a.s.in_text() && !r.a.s.toast_bad
+        r.undo_file()
+        assert r.a.s.toast.starts_with("There is no rename")
+        // Changed in the Trash: not the note that was moved.
+        r.a.s.run(.TrashNote)
+        r.apply(.Accept)
+        std.sys.write_text("${r.dir}/Pasta/.trash/gone.md", "other")?
+        r.undo_file()
+        assert r.a.s.toast_bad && r.file("Pasta/Ação.md") == "-" && r.file("Pasta/.trash/gone.md") == "other"
+        r.sh.close()
+    }
+}
+
+test "without knowing where the Trash put a note there is nothing to undo" {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.Process.Test, QuietTrash, ui.desktop.Host.Memory } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.a.s.run(.TrashNote)
+        r.apply(.Accept)
+        r.frames(2)
+        assert r.file("Two.md") == "-" && r.a.s.toast.contains("Finder") && !r.a.s.toast_undo && r.a.s.undo is .None
+        r.sh.close()
+    }
+}
+
+// ---- Quick capture
+
+fn Rig.capture(mut r: Rig, line: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.a.s.capture_route = .Some("")
+    r.key(HOTKEY_IN, ui.Mods {})
+    r.apply(.Capture(.Focus))
+    r.apply(.Capture(.Text(line.clone())))
+    r.apply(.Capture(.Add))
+}
+
+fn a_day() -> Option<std.time.DateTime> fails { std.Malformed } { .Some(std.time.utc(std.time.parse_rfc3339("2026-12-31T09:05:00Z")?)) }
+
+test "a captured line goes to today's note, which is made from its template and stays closed" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        std.sys.Fs.make_dir_all("${t.path()}/Templates")?
+        std.sys.write_text("${t.path()}/Templates/Daily.md", "# {{date}}\r\n")?
+        let r = Rig.open(t.path())?
+        r.a.s.clock = a_day()?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.capture("  ligar p/ a Zoë [[Two]] ")
+        assert r.a.s.capture is .None && r.file("Daily/2026-12-31.md") == "# 2026-12-31\r\n\r\nligar p/ a Zoë [[Two]]\r\n"
+        r.capture("- a")
+        r.capture("- b")
+        assert r.file("Daily/2026-12-31.md") == "# 2026-12-31\r\n\r\nligar p/ a Zoë [[Two]]\r\n\r\n- a\r\n- b\r\n"
+        // The note in front, the caret and the keyboard are where they were.
+        assert r.a.s.docs.len() == 1 && r.a.s.in_text() && r.a.s.links.len() == 2
+        r.type("z")
+        assert r.text() == "zSecond note\n"
+        // Nothing to add.
+        r.capture("   ")
+        assert r.a.s.capture is .None && r.file("Daily/2026-12-31.md").ends_with("- b\r\n")
+        r.sh.close()
+    }
+}
+
+test "nothing is made for an empty line or in read-only mode" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.clock = a_day()?
+        r.capture("")
+        assert r.a.s.capture is .None && !(std.sys.Fs.exists("${r.dir}/Daily")?)
+        r.a.s.set_read_only(true)
+        r.capture("one")
+        assert r.a.s.capture is .Some(c) && c.why == READ_ONLY && c.text == "one"
+        assert !(std.sys.Fs.exists("${r.dir}/Daily")?)
+        r.apply(.Capture(.Close))
+        r.a.s.set_read_only(false)
+        std.sys.write_text("${r.dir}/.noltz.json", "{ broken")?
+        r.capture("one")
+        assert r.a.s.capture is .Some(c) && !c.why.is_empty() && !(std.sys.Fs.exists("${r.dir}/Daily")?)
+        r.sh.close()
+    }
+}
+
+test "a line captured into the open note joins its edits as one undo step" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.clock = a_day()?
+        std.sys.Fs.make_dir_all("${r.dir}/Daily")?
+        std.sys.write_text("${r.dir}/Daily/2026-12-31.md", "# Dia\r\n\r\nfim")?
+        r.a.s.disk_changed()
+        r.a.s.open_note("Daily/2026-12-31.md", .None)
+        r.send_tick()
+        r.a.s.docs[0].buf.move_to(.DocEnd, false)
+        r.type("X")
+        assert r.a.s.docs[0].dirty()
+        let caret = r.head()
+        r.capture("nova")
+        let all = "# Dia\r\n\r\nfimX\r\n\r\nnova"
+        assert r.text() == all
+        assert r.file("Daily/2026-12-31.md") == all
+        assert r.text() == all && r.file("Daily/2026-12-31.md") == all && r.head() == caret && !r.a.s.docs[0].dirty()
+        r.cmd('z')
+        assert r.text() == "# Dia\r\n\r\nfimX"
+        r.cmd('z')
+        assert r.text() == "# Dia\r\n\r\nfim"
+        // Into a folded section, which stays folded.
+        r.a.s.fold_all(true)
+        r.frames(2)
+        assert r.a.s.docs[0].layout.lines[2].away
+        r.capture("dentro")
+        assert r.a.s.docs[0].layout.lines[2].away
+        r.frames(2)
+        if r.text() != "# Dia\r\n\r\nfim\r\n\r\ndentro" { assert "${std.json.encode(r.text())} ${r.a.s.toast}" == "" }
+        if !r.a.s.docs[0].layout.lines[4].away { let a = std.text.join(["${l.away}" for l in r.a.s.docs[0].layout.lines], ","); assert a == "" }
+        assert r.a.s.docs[0].layout.lines[4].away && !r.a.s.docs[0].layout.lines[0].away
+        r.a.s.fold_all(false)
+        r.cmd('z')
+        // Behind another tab.
+        r.a.s.open_note("Two.md", .None)
+        r.frames(2)
+        r.capture("outra")
+        assert r.a.s.docs[r.a.s.cur].path == "Two.md" && r.text() == "Second note\n"
+        assert r.file("Daily/2026-12-31.md") == "# Dia\r\n\r\nfim\r\n\r\noutra"
+        r.sh.close()
+    }
+}
+
+test "a line is not added over another program's change, and is not lost" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.clock = a_day()?
+        std.sys.Fs.make_dir_all("${r.dir}/Daily")?
+        std.sys.write_text("${r.dir}/Daily/2026-12-31.md", "one\n")?
+        r.a.s.disk_changed()
+        r.a.s.open_note("Daily/2026-12-31.md", .None)
+        r.send_tick()
+        // Without edits here, theirs is taken first.
+        std.sys.write_text("${r.dir}/Daily/2026-12-31.md", "one\ntheirs\n")?
+        r.capture("- a")
+        assert r.file("Daily/2026-12-31.md") == "one\ntheirs\n\n- a\n" && r.text() == "one\ntheirs\n\n- a\n"
+        r.type("mine ")
+        std.sys.write_text("${r.dir}/Daily/2026-12-31.md", "theirs again\n")?
+        r.capture("- b")
+        assert r.a.s.capture is .Some(c) && c.text == "- b" && c.why.contains("another program")
+        assert r.file("Daily/2026-12-31.md") == "theirs again\n" && !r.text().contains("- b")
+        r.sh.close()
+    }
+}
+
+test "the shortcut for capture is heard whatever is open in the window, and changes nothing there" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        for what in ["page", "list", "panel", "find", "sheet", "menu"] {
+            match what {
+                "list" => r.a.s.run_at(.GoFiles, .None)
+                "panel" => r.cmd('o')
+                "find" => r.cmd('f')
+                "sheet" => r.cmd('/')
+                "menu" => r.apply(.Run(.ShowMenu))
+                _ => {}
+            }
+            r.frames(2)
+            let (panel, menu, beside) = (r.a.s.panel, r.a.s.context is .Some(_), r.a.s.beside)
+            r.key(HOTKEY_IN, ui.Mods {})
+            if r.a.s.capture is .None { assert what == "" }
+            assert r.a.s.want_capture && r.a.s.panel == panel && r.a.s.context is .Some(_) == menu && r.a.s.beside == beside
+            r.apply(.Capture(.Close))
+            r.a.s.want_capture = false
+            if what != "page" { r.key(.Escape, ui.Mods {}) }
+            r.frames(2)
+        }
+        r.sh.close()
+    }
+}
+
+fn draw_small(a: Desk, mut v: ui.View<Msg>) { draw_capture(a.s, mut v) }
+
+test "the small window takes the keyboard, Enter adds and Escape closes" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.clock = a_day()?
+        r.a.s.capture_route = .Some("")
+        r.w = ui.Scene.open<Msg>(256, CAPTURE_W, CAPTURE_H)
+        r.w.prefer(.Instant)
+        let c = ui.Cmds.new<Msg>()
+        r.a.s.update(.Capture(.Open), mut c)
+        r.a.s.update(.Capture(.Focus), mut c)
+        let _ = r.w.step_host_with(r.a, mut r.sh, draw_small)
+        assert c.pop() is .Some(.Focus { key }) && key == capture_id()
+        for ev in [ui.Input.Focus { id: capture_id() }, .Commit { text: "olá" }, .Key { key: .Enter, mods: ui.Mods {} }] {
+            r.w.input_with(mut r.a, ev, draw_small, keep)
+            let got = std.mem.replace(mut r.a.inbox, [])
+            for m in move got { r.a.s.update(move m, mut c) }
+            r.w.invalidate()
+            let _ = r.w.step_host_with(r.a, mut r.sh, draw_small)
+        }
+        assert r.a.s.capture is .None && r.file("Daily/2026-12-31.md") == "olá\n"
+        r.a.s.update(.Capture(.Open), mut c)
+        r.w.input_with(mut r.a, .Focus { id: capture_id() }, draw_small, keep)
+        r.w.input_with(mut r.a, .Key { key: .Escape, mods: ui.Mods {} }, draw_small, keep)
+        assert r.a.inbox.len() == 1 && r.a.inbox[0] is .Capture(.Close)
+        r.sh.close()
+    }
+}
+
+test "undoing a move takes away the folder it made, unless something else is in it by then" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        for kept in [false, true] {
+            r.a.s.open_note("Pasta/Ação.md", .None)
+            r.a.s.go_through(r.a.s.vault.plan_move("Pasta/Ação.md", "Novo/dentro/Ação.md")?)
+            provide { core.vault.PublishMove } { r.a.s.commit_move() }
+            r.frames(2)
+            assert r.file("Novo/dentro/Ação.md") == "Coração\n"
+            if kept { std.sys.write_text("${r.dir}/Novo/.x", "x")? }
+            r.undo_file()
+            r.frames(2)
+            assert r.file("Pasta/Ação.md") == "Coração\n" && !(std.sys.Fs.exists("${r.dir}/Novo/dentro")?)
+            assert std.sys.Fs.exists("${r.dir}/Novo")? == kept
+        }
+        // Redo makes them again.
+        r.undo_file()
+        r.frames(2)
+        assert r.file("Novo/dentro/Ação.md") == "Coração\n"
+        r.sh.close()
+    }
+}
+
+test "a note back from the Trash has its folds, and Go back leads to it" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note("---\nx: 1\n---\n# A\num\n# B\ndois\n")?
+        let path = r.a.s.docs[r.a.s.cur].path.clone()
+        r.fold(3)
+        r.a.s.toggle_props()
+        r.a.s.visit("Two.md", .None)
+        r.send_tick()
+        assert r.a.s.back.len() > 0
+        let back = std.text.join([p.path.clone() for p in r.a.s.back], " ")
+        r.a.s.open_note(path, .None)
+        r.send_tick()
+        r.a.s.run(.TrashNote)
+        r.apply(.Accept)
+        r.frames(2)
+        assert r.file(path) == "-" && !std.text.join([p.path.clone() for p in r.a.s.back], " ").contains(path)
+        r.undo_file()
+        r.frames(3)
+        assert r.a.s.docs[r.a.s.cur].path == path && r.layout().any_fold && !r.seen().contains(4) && r.layout().is_folded() && r.a.s.docs[r.a.s.cur].props == .Some(false)
+        assert std.text.join([p.path.clone() for p in r.a.s.back], " ").contains(back)
+        r.sh.close()
+    }
+}

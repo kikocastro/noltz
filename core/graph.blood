@@ -1,0 +1,388 @@
+/// The graph of a vault: notes as nodes, links as edges, laid out by springs.
+///
+/// Nothing here draws. `of_vault` picks the notes, `Graph.step` moves them a little, and after some
+/// hundred steps the graph is cold and stays where it is. Notes repel each other through a quadtree
+/// (Barnes and Hut), so a step costs about n log n. The same notes and links and the same seed give
+/// the same picture.
+namespace core.graph
+
+/// A note in the graph. `links` counts the notes it hangs on to, also the ones outside the graph;
+/// `ring` is how many links it is away from the centre, 0 in a graph of the whole vault.
+pub struct Node {
+    pub note: u32
+    pub path: str
+    pub title: str
+    pub links: u32 = 0
+    pub ring: u32 = 0
+}
+
+/// Where a node is and how fast it goes.
+@derive(Copy, Eq, Show)
+pub struct Dot {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    priv vx: f32 = 0.0
+    priv vy: f32 = 0.0
+}
+
+pub struct Graph {
+    pub nodes: Vec<Node>
+    /// One for each node.
+    pub dots: Vec<Dot>
+    /// Pairs of nodes, not of note ids, each once.
+    pub edges: Vec<(u32, u32)>
+    /// How much the nodes still move: 1 at the start, 0 at rest.
+    pub heat: f32 = 1.0
+    /// The node in the hand. It stays where it is put, and the rest makes room.
+    priv held: Option<u32> = .None
+    /// The neighbours of node `i` are `near[first[i]..first[i + 1]]`.
+    priv first: Vec<u32>
+    priv near: Vec<u32>
+    /// Kept between steps, so that a step allocates nothing.
+    priv cells: Vec<Cell> = []
+}
+
+/// A square of the quadtree. `x` and `y` are sums while it is built, then the middle of its nodes.
+@derive(Copy)
+priv struct Cell {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    mass: f32 = 0.0
+    side: f32 = 0.0
+    /// The first of its four parts, which lie side by side; 0 if it has none.
+    parts: u32 = 0
+}
+
+/// How long a link wants to be.
+priv const LENGTH: f32 = 60.0
+/// How hard nodes push each other away.
+priv const PUSH: f32 = 160.0
+/// How hard the middle pulls, so that notes without links don't drift off.
+priv const PULL: f32 = 0.045
+/// What is left of the speed after a step.
+priv const GLIDE: f32 = 0.6
+priv const COOLING: f32 = 0.025
+/// Colder than this, nothing moves enough to see.
+priv const COLD: f32 = 0.004
+/// How warm the graph stays while a node is in the hand.
+priv const IN_HAND: f32 = 0.3
+/// A square seen under a smaller angle than this counts as one node: side² < NEAR_SQUARED · distance².
+priv const NEAR_SQUARED: f32 = 1.0
+/// Nodes on the same spot can't be parted by more squares.
+priv const MOST_DEPTH: u64 = 24
+
+/// The notes at most `depth` links away from `centre`, or all notes without one.
+pub fn of_vault(v: core.vault.Vault, centre: Option<u32>, depth: u32, seed: u64) -> Graph {
+    let nodes = [Node { note: i.to_u32(), path: v.notes[i].path.clone(), title: v.notes[i].title.clone() } for i in 0..v.notes.len()]
+    of_links(move nodes, v.links(), centre, depth, seed)
+}
+
+/// As `of_vault`, with links as pairs of places in `all`.
+pub fn of_links(move all: Vec<Node>, links: Vec<(u32, u32)>, centre: Option<u32>, depth: u32, seed: u64) -> Graph {
+    let (first, near) = neighbours_of(all.len(), links)
+    for i in 0..all.len() { all[i].links = first[i + 1] - first[i] }
+    let none = std.u32.MAX
+    // Where each note went, and the notes in the order they were found.
+    let place = Vec.filled(all.len(), none)
+    let order: Vec<u32> = []
+    if centre is .Some(c) {
+        if c.to_u64() < all.len() { place[c.to_u64()] = 0; order.push(c) }
+        let k: u64 = 0
+        while k < order.len() {
+            let at = order[k].to_u64()
+            k += 1
+            if all[at].ring >= depth { continue }
+            for j in first[at].to_u64()..first[at + 1].to_u64() {
+                let n = near[j].to_u64()
+                if place[n] != none { continue }
+                place[n] = order.len().to_u32()
+                all[n].ring = all[at].ring + 1
+                order.push(n.to_u32())
+            }
+        }
+    } else {
+        for i in 0..all.len() { place[i] = i.to_u32(); order.push(i.to_u32()) }
+    }
+    let edges: Vec<(u32, u32)> = []
+    for l in links {
+        let (a, b) = (place[l.0.to_u64()], place[l.1.to_u64()])
+        if a != none && b != none { edges.push((a, b)) }
+    }
+    let nodes = [Node { note: all[i.to_u64()].note, path: all[i.to_u64()].path.clone(), title: all[i.to_u64()].title.clone(), links: all[i.to_u64()].links, ring: all[i.to_u64()].ring } for i in order]
+    let (mine, others) = neighbours_of(nodes.len(), edges)
+    let dots = sunflower(nodes.len(), seed)
+    Graph { nodes: move nodes, dots: move dots, edges: move edges, first: move mine, near: move others }
+}
+
+priv fn neighbours_of(count: u64, links: Vec<(u32, u32)>) -> (Vec<u32>, Vec<u32>) {
+    let first: Vec<u32> = Vec.filled(count + 1, 0)
+    for l in links { first[l.0.to_u64() + 1] += 1; first[l.1.to_u64() + 1] += 1 }
+    for i in 0..count { first[i + 1] += first[i] }
+    let next = first.clone()
+    let near: Vec<u32> = Vec.filled(links.len() * 2, 0)
+    for l in links {
+        near[next[l.0.to_u64()].to_u64()] = l.1
+        next[l.0.to_u64()] += 1
+        near[next[l.1.to_u64()].to_u64()] = l.0
+        next[l.1.to_u64()] += 1
+    }
+    (move first, move near)
+}
+
+/// Spreads `count` nodes evenly over a disc, the first in the middle, each a little off by chance.
+priv fn sunflower(count: u64, seed: u64) -> Vec<Dot> {
+    let r = std.rand.seeded(seed)
+    let out: Vec<Dot> = Vec.with_capacity(count)
+    for i in 0..count {
+        let far = 24.0 * std.f32.sqrt(i.to_f32())
+        let turn = i.to_f32() * 2.3999632
+        let x = far * std.f32.cos(turn) + r.range_f32(-4.0, 4.0)
+        let y = far * std.f32.sin(turn) + r.range_f32(-4.0, 4.0)
+        out.push(Dot { x, y })
+    }
+    out
+}
+
+/// The nodes one link away from node `i`.
+pub fn Graph.neighbours(g: Graph, i: u64) -> [u32] from { g } {
+    let n: [u32] = g.near
+    n[g.first[i].to_u64()..g.first[i + 1].to_u64()]
+}
+
+pub fn Graph.find(g: Graph, path: str) -> Option<u32> {
+    for i in 0..g.nodes.len() { if g.nodes[i].path == path { return .Some(i.to_u32()) } }
+    .None
+}
+
+pub fn Graph.is_resting(g: Graph) -> bool { g.heat == 0.0 }
+
+/// Lets the nodes move again, `heat` at least.
+pub fn Graph.warm(mut g: Graph, heat: f32) { g.heat = std.f32.max(g.heat, heat) }
+
+/// Stops where it is.
+pub fn Graph.rest(mut g: Graph) {
+    g.heat = 0.0
+    for i in 0..g.dots.len() { g.dots[i].vx = 0.0; g.dots[i].vy = 0.0 }
+}
+
+/// Puts the notes that were in `old` where they were there, and new ones beside a note they are linked
+/// to. Nothing moves if the graph says the same as before.
+pub fn Graph.take_places(mut g: Graph, old: Graph) {
+    let was: Map<str, u32> = Map.new()
+    for i in 0..old.nodes.len() { was.insert(old.nodes[i].path.clone(), i.to_u32()) }
+    let placed = Vec.filled(g.nodes.len(), false)
+    let kept: u64 = 0
+    for i in 0..g.nodes.len() {
+        if was.get_view_str(g.nodes[i].path) is .Some(o) {
+            g.dots[i] = old.dots[o.to_u64()]
+            placed[i] = true
+            kept += 1
+            if old.held == .Some(o) { g.held = .Some(i.to_u32()) }
+        }
+    }
+    if kept == 0 { return }
+    // Again and again, as a new note may hang on another new note.
+    let more = true
+    while more {
+        more = false
+        for i in 0..g.nodes.len() {
+            if placed[i] { continue }
+            for j in g.first[i].to_u64()..g.first[i + 1].to_u64() {
+                let n = g.near[j].to_u64()
+                if !placed[n] { continue }
+                let turn = i.to_f32() * 2.3999632
+                g.dots[i] = Dot { x: g.dots[n].x + 0.5 * LENGTH * std.f32.cos(turn), y: g.dots[n].y + 0.5 * LENGTH * std.f32.sin(turn) }
+                placed[i] = true
+                more = true
+                break
+            }
+        }
+    }
+    g.heat = if g.is_like(old) { old.heat } else { std.f32.max(old.heat, IN_HAND) }
+}
+
+/// Whether both hold the same notes with the same links.
+priv fn Graph.is_like(g: Graph, old: Graph) -> bool {
+    if g.nodes.len() != old.nodes.len() || g.edges != old.edges { return false }
+    for i in 0..g.nodes.len() { if g.nodes[i].path != old.nodes[i].path { return false } }
+    true
+}
+
+/// Takes node `i` in the hand and puts it at `x`, `y`.
+pub fn Graph.hold(mut g: Graph, i: u32, x: f32, y: f32) {
+    if i.to_u64() >= g.dots.len() { return }
+    g.held = .Some(i)
+    g.dots[i.to_u64()] = Dot { x, y }
+    g.warm(IN_HAND)
+}
+
+pub fn Graph.let_go(mut g: Graph) { g.held = .None }
+
+/// Moves everything a little, and says whether there is more to come.
+pub fn Graph.step(mut g: Graph) -> bool {
+    if g.heat == 0.0 || g.dots.is_empty() { g.heat = 0.0; return false }
+    g.heat = if g.held.is_some() { std.f32.max(g.heat * (1.0 - COOLING), IN_HAND) } else { g.heat * (1.0 - COOLING) }
+    if g.heat < COLD { g.rest(); return false }
+    g.pull_links()
+    g.plant_tree()
+    g.push_apart()
+    let held = if g.held is .Some(h) { h.to_u64() } else { std.u64.MAX }
+    for i in 0..g.dots.len() {
+        let d = g.dots[i]
+        if i == held { d.vx = 0.0; d.vy = 0.0; g.dots[i] = d; continue }
+        d.vx = (d.vx - d.x * PULL * g.heat) * GLIDE
+        d.vy = (d.vy - d.y * PULL * g.heat) * GLIDE
+        d.x += d.vx
+        d.y += d.vy
+        g.dots[i] = d
+    }
+    true
+}
+
+/// Runs until it rests, at most `most` steps.
+pub fn Graph.settle(mut g: Graph, most: u64) {
+    for _ in 0..most { if !g.step() { break } }
+}
+
+/// Springs: a node with many links gives way less, and its links are softer, or it would shake.
+priv fn Graph.pull_links(mut g: Graph) {
+    for e in g.edges {
+        let (i, j) = (e.0.to_u64(), e.1.to_u64())
+        let (a, b) = (g.dots[i], g.dots[j])
+        let mine = (g.first[i + 1] - g.first[i]).to_f32()
+        let other = (g.first[j + 1] - g.first[j]).to_f32()
+        let dx = b.x + b.vx - a.x - a.vx
+        let dy = b.y + b.vy - a.y - a.vy
+        let far = std.f32.sqrt(dx * dx + dy * dy)
+        if far < 0.001 { continue }
+        let by = (far - LENGTH) / far * g.heat / std.f32.min(mine, other)
+        let share = mine / (mine + other)
+        g.dots[j].vx = b.vx - dx * by * share
+        g.dots[j].vy = b.vy - dy * by * share
+        g.dots[i].vx = a.vx + dx * by * (1.0 - share)
+        g.dots[i].vy = a.vy + dy * by * (1.0 - share)
+    }
+}
+
+fn Graph.plant_tree(mut g: Graph) {
+    let (left, top, right, bottom) = g.bounds()
+    let side = std.f32.max(std.f32.max(right - left, bottom - top), 1.0) * 1.001
+    g.cells.clear()
+    g.cells.push(Cell { side })
+    for d in g.dots {
+        let at: u64 = 0
+        let (x0, y0, half) = (left, top, side * 0.5)
+        let depth: u64 = 0
+        loop {
+            let c = g.cells[at]
+            if c.mass == 0.0 || depth == MOST_DEPTH {
+                g.cells[at] = Cell { x: c.x + d.x, y: c.y + d.y, mass: c.mass + 1.0, side: c.side }
+                break
+            }
+            if c.parts == 0 {
+                // A single node: it moves down into a part of its own.
+                c.parts = g.cells.len().to_u32()
+                for _ in 0..4 { g.cells.push(Cell { side: half }) }
+                let q = part_of(c.x, c.y, x0 + half, y0 + half)
+                g.cells[c.parts.to_u64() + q] = Cell { x: c.x, y: c.y, mass: 1.0, side: half }
+            }
+            c.x += d.x
+            c.y += d.y
+            c.mass += 1.0
+            g.cells[at] = c
+            let q = part_of(d.x, d.y, x0 + half, y0 + half)
+            if q % 2 == 1 { x0 += half }
+            if q >= 2 { y0 += half }
+            at = c.parts.to_u64() + q
+            half *= 0.5
+            depth += 1
+        }
+    }
+    for i in 0..g.cells.len() {
+        let c = g.cells[i]
+        if c.mass > 1.0 { c.x /= c.mass; c.y /= c.mass; g.cells[i] = c }
+    }
+}
+
+@inline
+priv fn part_of(x: f32, y: f32, mid_x: f32, mid_y: f32) -> u64 {
+    (if x >= mid_x { 1u64 } else { 0u64 }) + (if y >= mid_y { 2u64 } else { 0u64 })
+}
+
+fn Graph.push_apart(mut g: Graph) {
+    let cells: [Cell] = g.cells
+    let hard = PUSH * g.heat
+    // The squares still to look at: three more for each level, and the tree has 24.
+    let todo: [u32; 96] = [0; 96]
+    for i in 0..g.dots.len() {
+        let d = g.dots[i]
+        let (fx, fy): (f32, f32) = (0.0, 0.0)
+        todo[0] = 0
+        let left: u64 = 1
+        while left > 0 {
+            left -= 1
+            let c = cells[todo[left].to_u64()]
+            if c.mass == 0.0 { continue }
+            let dx = d.x - c.x
+            let dy = d.y - c.y
+            let far = dx * dx + dy * dy
+            if c.parts != 0 && c.side * c.side >= NEAR_SQUARED * far {
+                for q in 0u32..4 { todo[left] = c.parts + q; left += 1 }
+                continue
+            }
+            // Itself, or nodes on the very same spot, which part in a direction of their own.
+            if far < 0.0001 {
+                if c.mass > 1.0 { fx += hard * std.f32.cos(i.to_f32()) * 0.1; fy += hard * std.f32.sin(i.to_f32()) * 0.1 }
+                continue
+            }
+            let by = hard * c.mass / std.f32.max(far, 25.0)
+            fx += dx * by
+            fy += dy * by
+        }
+        g.dots[i].vx = d.vx + fx
+        g.dots[i].vy = d.vy + fy
+    }
+}
+
+/// Left, top, right and bottom of the middles of all nodes; zeros without any.
+pub fn Graph.bounds(g: Graph) -> (f32, f32, f32, f32) {
+    if g.dots.is_empty() { return (0.0, 0.0, 0.0, 0.0) }
+    let a = g.dots[0]
+    let (left, top, right, bottom) = (a.x, a.y, a.x, a.y)
+    for d in g.dots {
+        left = std.f32.min(left, d.x)
+        right = std.f32.max(right, d.x)
+        top = std.f32.min(top, d.y)
+        bottom = std.f32.max(bottom, d.y)
+    }
+    (left, top, right, bottom)
+}
+
+/// The node nearest to a point, at most `reach` away.
+pub fn Graph.nearest(g: Graph, x: f32, y: f32, reach: f32) -> Option<u32> {
+    let best = reach * reach
+    let found: Option<u32> = .None
+    for i in 0..g.dots.len() {
+        let (dx, dy) = (g.dots[i].x - x, g.dots[i].y - y)
+        let far = dx * dx + dy * dy
+        if far <= best { best = far; found = .Some(i.to_u32()) }
+    }
+    found
+}
+
+/// The node an arrow key goes to from node `i`: the nearest within 45 degrees of the direction `dx`,
+/// `dy` (one of them 0), where being off to the side counts double.
+pub fn Graph.toward(g: Graph, i: u32, dx: f32, dy: f32) -> Option<u32> {
+    if i.to_u64() >= g.dots.len() { return .None }
+    let from = g.dots[i.to_u64()]
+    let best = std.f32.INFINITY
+    let found: Option<u32> = .None
+    for j in 0..g.dots.len() {
+        let (ax, ay) = (g.dots[j].x - from.x, g.dots[j].y - from.y)
+        let ahead = ax * dx + ay * dy
+        let aside = (ax * dy - ay * dx).abs()
+        if ahead <= 0.0 || aside > ahead { continue }
+        if ahead + 2.0 * aside < best { best = ahead + 2.0 * aside; found = .Some(j.to_u32()) }
+    }
+    found
+}

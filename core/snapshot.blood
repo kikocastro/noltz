@@ -1,0 +1,63 @@
+/// A file provider can supply names first, then text as it becomes available.
+/// No filesystem capability, writable Vault or numeric ID crosses this boundary.
+namespace core.vault
+
+pub struct Snapshot { priv index: Vault }
+
+@derive(std.Json)
+pub struct SnapshotHit { pub path: str, pub line: u32, pub excerpt: str }
+
+pub fn Snapshot.new(move paths: Vec<str>) -> Snapshot {
+    let v = Vault { root: "", notes: [], skipped: [], dir: "", read_only: true, by_name: Map.new(), refs: Map.new() }
+    paths.sort()
+    paths.dedup()
+    for path in paths {
+        if is_note_path(path) { v.notes.push(indexed_note(path, "")) }
+    }
+    v.reindex()
+    Snapshot { index: move v }
+}
+
+pub fn Snapshot.supply(mut s: Snapshot, path: str, move text: str) -> bool {
+    if s.index.find(path).is_none() { return false }
+    s.index.put(indexed_note(path, move text))
+    true
+}
+
+/// The Markdown link that means `path`, as the Mac app copies it.
+pub fn Snapshot.link(s: Snapshot, path: str) -> Option<str> {
+    let .Some(id) = s.index.find(path) else { return .None }
+    .Some(s.index.link_to(id, ""))
+}
+
+pub fn Snapshot.destination(s: Snapshot, from: str, target: str) -> Option<str> {
+    if s.index.find(from).is_none() { return .None }
+    let name = link_name(target)
+    if name.is_empty() { return if target.contains("#") { .Some(from.clone()) } else { .None } }
+    let base = fold_str(from)
+    let id = s.index.choose_key(link_key(name), base, true)
+    if id.is_none() && name.contains("%") { id = s.index.choose_key(link_key(percent_decoded(name)), base, true) }
+    let .Some(i) = id else { return .None }
+    .Some(s.index.notes[i.to_u64()].path.clone())
+}
+
+pub fn Snapshot.search(s: Snapshot, query: str, folder: str, limit: u64) -> Vec<SnapshotHit> {
+    let found = s.index.search_in(query, limit, SearchArea { folder: folder.clone() })
+    let matches: Vec<SnapshotHit> = []
+    for h in found.hits {
+        let x = h.excerpt()
+        matches.push(SnapshotHit { path: s.index.notes[h.note.to_u64()].path.clone(), line: h.line, excerpt: "${x.before}${x.word}${x.after}" })
+    }
+    matches
+}
+
+pub fn Snapshot.backlinks(s: Snapshot, path: str, limit: u64) -> Vec<SnapshotHit> {
+    let .Some(id) = s.index.find(path) else { return [] }
+    let matches: Vec<SnapshotHit> = []
+    for b in s.index.backlinks(id) {
+        if matches.len() >= limit { break }
+        let end = b.text.floor_char_boundary(std.num.min(180, b.text.len()))
+        matches.push(SnapshotHit { path: s.index.notes[b.note.to_u64()].path.clone(), line: b.line, excerpt: b.text[..end].clone() })
+    }
+    matches
+}

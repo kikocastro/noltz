@@ -1,0 +1,79 @@
+namespace app
+
+test "capture offers a destination and keeps the thought until I confirm a safe route" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.clock = a_day()?
+        r.a.s.capture_meta = ["status: inbox"]
+        r.apply(.Capture(.Open))
+        r.apply(.Capture(.Text("a thought")))
+        r.apply(.Capture(.Add))
+        assert r.a.s.capture is .Some(c) && c.folder is .Some(_) && c.text == "a thought"
+        assert !(std.sys.Fs.exists("${t.path()}/Daily")?)
+        for bad in ["../other", "x/../y", ".git", "/absolute", "a\\b"] {
+            r.apply(.Capture(.Text(bad.clone())))
+            r.apply(.Capture(.Add))
+            assert r.a.s.capture_route is .None && r.a.s.capture is .Some(c) && !c.why.is_empty()
+        }
+        r.apply(.Capture(.Text("My inbox")))
+        r.apply(.Capture(.Add))
+        let target = "My inbox/2026-12-31 090500.md"
+        assert r.a.s.capture is .Some(c) && c.target == target && c.text == "a thought"
+        let was = Session.decode(r.a.s.session().encode())
+        assert was.capture_route == .Some("My inbox") && was.capture_meta[0] == "status: inbox"
+        std.sys.Fs.make_dir_all("${r.dir}/My inbox")?
+        std.sys.write_text("${r.dir}/$target", "taken")?
+        r.apply(.Capture(.Add))
+        assert r.file(target) == "taken" && r.a.s.capture is .Some(c) && c.text == "a thought"
+        r.apply(.Capture(.Add))
+        let text = r.file("My inbox/2026-12-31 090500 2.md")
+        assert text.contains("audience: private") && text.contains("status: inbox") && text.ends_with("a thought\n")
+        r.sh.close()
+    }
+}
+
+test "capture needs a second Return when the daily note changes" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.clock = a_day()?
+        r.a.s.capture_route = .Some("")
+        r.apply(.Capture(.Open))
+        r.apply(.Capture(.Text("a thought")))
+        r.a.s.clock = clock_at("2027-01-01T00:01:00Z", 0)?
+        r.apply(.Capture(.Add))
+        assert r.a.s.capture is .Some(c) && c.target == "Daily/2027-01-01.md"
+        assert !(std.sys.Fs.exists("${t.path()}/Daily")?)
+        r.apply(.Capture(.Add))
+        assert r.file("Daily/2027-01-01.md") == "a thought\n"
+        r.sh.close()
+    }
+}
+
+test "capture routes the first thought from the keyboard without confusing it with the folder" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.clock = a_day()?
+        r.w = ui.Scene.open<Msg>(256, CAPTURE_W, CAPTURE_H)
+        r.w.prefer(.Instant)
+        let c = ui.Cmds.new<Msg>()
+        r.a.s.update(.Capture(.Open), mut c)
+        r.a.s.update(.Capture(.Focus), mut c)
+        let _ = r.w.step_host_with(r.a, mut r.sh, draw_small)
+        for ev in [ui.Input.Focus { id: capture_id() }, .Commit { text: "remember" }, .Key { key: .Enter, mods: ui.Mods {} }, .Commit { text: "Inbox" }, .Key { key: .Enter, mods: ui.Mods {} }, .Key { key: .Enter, mods: ui.Mods {} }] {
+            r.w.input_with(mut r.a, ev, draw_small, keep)
+            let got = std.mem.replace(mut r.a.inbox, [])
+            for m in move got { r.a.s.update(move m, mut c) }
+            r.w.invalidate()
+            let _ = r.w.step_host_with(r.a, mut r.sh, draw_small)
+        }
+        assert r.a.s.capture is .None && r.a.s.capture_route == .Some("Inbox")
+        assert r.file("Inbox/2026-12-31 090500.md").ends_with("remember\n")
+        r.sh.close()
+    }
+}

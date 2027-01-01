@@ -1,0 +1,74 @@
+/// The wire format is a versioned, NUL-separated argument vector. Reparse it on
+/// receipt. A caller cannot supply saved state, a buffer, repository scans or
+/// commands. Finder's file-and-heading packet always begins with a slash.
+namespace app
+
+priv const REVIEW_PACKET: str = "noltz-review-v1\0"
+
+priv fn review_absolute(arg: str) -> bool {
+    core.checkouts.within("/", arg).is_some() && core.review_git.safe_path(arg[1..])
+}
+
+priv fn review_ref(arg: str) -> bool {
+    !arg.is_empty() && arg.len() <= 1024 && !arg.starts_with("-") && !arg.contains(":") &&
+        !arg.contains("..") && !arg.contains("@{") && !arg.contains("\n") && !arg.contains("\r") && !arg.contains(" ")
+}
+
+priv fn review_arguments(a: Vec<str>) -> Option<ReviewQuery> {
+    if a.len() < 2 || a.len() > 6 || (a[0] != "diff" && a[0] != "review") { return .None }
+    let file = a[0] == "diff"
+    let path = if file { a[1].clone() } else { std.text.strip_suffix(a[1], "/") ?? a[1].clone() }
+    if !review_absolute(path) { return .None }
+    let root = if file { std.path.parent(path) ?? "" } else { path.clone() }
+    let q = ReviewQuery { root, path: if file { path.clone() } else { "" } }
+    if a.len() == 2 { return .Some(move q) }
+    if a.len() == 3 {
+        q.scope = match a[2] {
+            "--staged" => "staged", "--unstaged" => "unstaged", "--worktrees" => "worktrees"
+            "--history" => if file { "history" } else { return .None }
+            "--today" => "today", "--yesterday" => "yesterday", "--week" => "week"
+            _ => return .None
+        }
+    } else if a.len() == 4 && file && a[2] == "--worktree" && review_absolute(a[3]) {
+        q.scope = "checkout"
+        q.base = a[3].clone()
+    } else if a.len() == 4 && a[2] == "--commit" && a[3].len() >= 4 && core.checkouts.revision_id(std.text.lower(a[3])) {
+        q.scope = "commit"
+        q.tip = std.text.lower(a[3])
+    } else if (a[2] == "--base" || a[2] == "--from") && review_ref(a[3]) {
+        q.scope = if a[2] == "--base" { "branch" } else { "tips" }
+        q.base = a[3].clone()
+        if a.len() == 6 && a[4] == "--to" && review_ref(a[5]) { q.tip = a[5].clone() }
+        else if a.len() != 4 || a[2] == "--from" { return .None }
+    } else { return .None }
+    .Some(move q)
+}
+
+/// Bind the sending process's working directory before forwarding to a running window.
+fn review_packet(args: Vec<str>, cwd: str) -> Option<str> {
+    if args.is_empty() || args.len() > 6 { return .None }
+    let parts: Vec<str> = [args[0].clone()]
+    if args[0] == "review" && (args.len() == 1 || args[1].starts_with("--")) { parts.push(cwd.clone()) }
+    for i in 1..args.len() {
+        if args[i].contains("\0") { return .None }
+        parts.push(args[i].clone())
+    }
+    let packet = "$REVIEW_PACKET${std.text.join(parts, "\0")}"
+    if packet.len() > 16_384 || review_arguments(parts).is_none() { return .None }
+    .Some(move packet)
+}
+
+fn decode_handoff(raw: str) -> Option<DraftMsg> {
+    if raw.len() > 16_384 { return .None }
+    if raw.starts_with(LAYOUT_PACKET) {
+        let q = layout_arguments(raw[LAYOUT_PACKET.len()..].clone().split("\0"))?
+        return .Some(.Layout(move q))
+    }
+    if raw.starts_with(REVIEW_PACKET) {
+        let q = review_arguments(raw[REVIEW_PACKET.len()..].clone().split("\0"))?
+        return .Some(.Review(move q))
+    }
+    let parts = raw.split("\0")
+    if parts.len() != 2 || !parts[0].starts_with("/") { return .None }
+    .Some(.Exact(parts[0].clone(), parts[1].clone()))
+}

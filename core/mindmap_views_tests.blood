@@ -1,0 +1,142 @@
+/// The chart over time and the board, held to what the tests of the Obsidian plugin say.
+namespace core.mindmap
+
+priv const TASKS: str = "levels:\n  - {id: top, from: tasks, label: TASKS, where: {parentId: null}, card: {title: title, meta: [status], progress: progress}}\n  - {id: sub, from: tasks, card: {title: title, progress: progress}}\nedges:\n  - {from: top, to: sub, via: parentId}\nfilter: [status, tags]\nkanban: {groupBy: status}\ngantt: {start: start, end: due"
+
+priv fn notes() -> Vec<(str, str)> {
+    [
+        ("tasks/broker-operator.md", "{id: p-broker, title: Broker operator, parentId: '', status: in-progress, start: 2026-06-09, due: 2026-08-16, progress: 30, tags: [product]}"),
+        ("tasks/broker-phase-1.md", "{id: p-broker-1, title: Broker operator · Phase 1, parentId: p-broker, status: in-progress, start: 2026-06-09, due: 2026-07-18, progress: 57, tags: [product]}"),
+        ("tasks/client-dns.md", "{id: t-dns, title: Client go-live DNS, parentId: '', status: done, start: 2025-12-01, due: 2026-06-26, progress: 100, tags: [devops]}"),
+        ("tasks/kickoff.md", "{id: t-kickoff, title: Kickoff, parentId: '', status: todo, start: 2026-06-15, due: 2026-06-15, tags: [product]}"),
+        ("tasks/someday.md", "{id: t-someday, title: Someday, parentId: '', status: todo, tags: [product]}"),
+    ]
+}
+
+priv fn chart(more: str, notes: Vec<(str, str)>) -> (Graph, Chart) fails { Bad } {
+    let (c, g) = build("$TASKS$more}", notes)?
+    let seen = g.visible(c, Set.new(), [])
+    let o = c.gantt.clone() ?? { fail Bad { why: "no gantt" } }
+    let t = g.chart(c, seen, o.scale, o.large, .None)?
+    (move g, move t)
+}
+
+/// The names of the rows, a `>` for each parent above.
+priv fn rows(g: Graph, t: Chart) -> str { std.text.join(["${">".repeat(r.depth)}${g.nodes[r.node].base}" for r in t.rows], " ") }
+priv fn ticks_of(t: Chart) -> str { std.text.join(["${k.label}${if k.major { "*" } else { "" }}" for k in t.ticks], ", ") }
+priv fn day(text: str) -> i64 { parse_day(text) ?? -1 }
+
+test "days are counted as in every calendar" {
+    assert day("1970-01-01") == 0 && day("1970-01-02") == 1 && day("2000-02-29") == 11_016
+    assert day("2026-06-09T10:00:00Z") == day("2026-06-09") && day("2026-06") == day("2026-06-01") && day("2026") == day("2026-01-01")
+    for bad in ["", "not a date", "2026-13-01", "2026-02-30", "20", "2026-06-09x", "é"] { assert parse_day(bad) is .None }
+    let d: i64 = -200_000
+    while d < 200_000 { let (y, m, n) = date_of(d); assert day_of(y, m, n) == d; d += 97 }
+}
+
+test "rows go by start date, children below their parent, without dates last" {
+    let (g, t) = chart("", notes())?
+    assert rows(g, t) == "client-dns broker-operator >broker-phase-1 kickoff someday"
+    let (g2, t2) = chart(", sortByStart: false", notes())?
+    assert rows(g2, t2) == "broker-operator >broker-phase-1 client-dns kickoff someday"
+    let (g3, t3) = chart(", groupRows: false", notes())?
+    assert rows(g3, t3) == "client-dns broker-operator broker-phase-1 kickoff someday"
+    let (g4, t4) = chart(", groupRows: false, sortByStart: false", notes())?
+    assert rows(g4, t4) == "broker-operator broker-phase-1 client-dns kickoff someday"
+    let (g5, t5) = chart("", [
+        ("tasks/p.md", "{id: p, parentId: '', start: 2026-06-01, due: 2026-06-30}"),
+        ("tasks/late.md", "{id: l, parentId: p, start: 2026-08-01}"),
+        ("tasks/early.md", "{id: e, parentId: p, due: 2026-01-20}"),
+    ])?
+    assert rows(g5, t5) == "p >early >late"
+    for k in 1..t.rows.len() { assert t.rows[k].y >= t.rows[k - 1].y + t.row_h }
+    assert t.bottom == t.rows[4].y + 50.0
+}
+
+test "notes that are each other's parents all get a row" {
+    let (c, g) = build("levels: [{id: a, from: a}, {id: b, from: b}]\nedges: [{from: a, to: b, via: up}, {from: b, to: a, via: down}]\ngantt: {start: start, end: due}", [("a/A.md", "{title: A, down: B}"), ("b/B.md", "{title: B, up: A}")])?
+    let t = g.chart(c, [true, true], .Month, false, .None)?
+    assert t.rows.len() == 2 && t.rows[0].depth <= 2 && t.rows[1].depth <= 2
+}
+
+test "bars go by days, one date is a mark, and what is done fills the bar" {
+    let (_, t) = chart("", notes())?
+    let bar = t.rows[1].bar ?? Span { x: 0.0, w: 0.0, done: .None }
+    assert bar.w == 68.0 * 4.0 && ((bar.done ?? 0.0) - bar.w * 0.3).abs() < 0.001 && t.rows[1].mark is .None
+    assert t.rows[2].bar is .Some(b) && b.x == bar.x && b.w == 39.0 * 4.0
+    assert t.rows[3].bar is .None && t.rows[3].mark is .Some(x) && x > NAMES_W
+    assert t.rows[4].bar is .None && t.rows[4].mark is .None
+    assert t.rows[0].color == "#2ecc71" && t.rows[1].color == "#3498db" && t.rows[3].color == "#95a5a6"
+    assert t.rows[1].has_kids && !t.rows[0].has_kids
+    let (_, t2) = chart(", progress: pct", [("tasks/a.md", "{title: A, start: 2026-01-01, due: 2026-02-01, pct: 250}"), ("tasks/b.md", "{title: B, start: 2026-01-01, due: 2026-02-01}")])?
+    assert t2.rows[0].bar is .Some(b) && b.done == .Some(b.w)
+    assert t2.rows[1].bar is .Some(b2) && b2.done is .None
+}
+
+test "the axis has the periods of its scale, stronger where a longer one starts" {
+    let (_, t) = chart("", notes())?
+    assert ticks_of(t) == "Dec 2025, Jan 2026*, Feb 2026, Mar 2026, Apr 2026*, May 2026, Jun 2026, Jul 2026*, Aug 2026, Sep 2026"
+    assert t.ticks[0].x == NAMES_W && t.right == t.ticks[9].x
+    assert ticks_of(chart(", scale: quarter", notes())?.1) == "Q4 2025, Q1 2026*, Q2 2026, Q3 2026, Q4 2026"
+    assert ticks_of(chart(", scale: year", notes())?.1) == "2025, 2026, 2027"
+    assert ticks_of(chart(", scale: week", [("tasks/a.md", "{start: 2026-01-20, due: 2026-02-10}")])?.1) == "19 Jan*, 26 Jan, 2 Feb*, 9 Feb, 16 Feb"
+    assert ticks_of(chart(", scale: week", [("tasks/a.md", "{start: 1969-12-30}")])?.1) == "29 Dec*, 5 Jan*"
+    let far = try chart(", scale: week", [("tasks/a.md", "{start: 0001-01-20, due: 9999-02-10}")])
+    assert far.is_err()
+    let (_, none) = chart("", [("tasks/a.md", "{title: A}")])?
+    assert none.ticks.is_empty() && none.rows.len() == 1
+    let (_, empty) = chart("", [])?
+    assert empty.bottom == CHART_TOP && empty.rows.is_empty()
+}
+
+test "today has a line if it is in the chart" {
+    let (c, g) = build("$TASKS}", notes())?
+    let seen = g.visible(c, Set.new(), [])
+    assert g.chart(c, seen, .Month, false, .Some(day("2026-06-15")))?.today is .Some(x) && x > NAMES_W
+    for d in ["2030-01-01", "2000-01-01"] { assert g.chart(c, seen, .Month, false, .Some(day(d)))?.today is .None }
+}
+
+test "comfortable rows are larger, and tags and all a note says are with its row" {
+    let (_, t) = chart(", density: comfortable", notes())?
+    assert t.row_h == 70.0 && t.bar_h == 20.0 && t.line_h == 21.0 && t.indent == 20.0
+    let (c, g) = build("levels: [{id: t, from: t, card: {title: title, progress: progress, labels: [area, kind]}}]\ngantt: {start: start, end: due}", [("t/x.md", "{title: Ship it, status: in-progress, start: 2026-03-02, due: 2026-03-20, progress: 30, area: devops, kind: big}"), ("t/y.md", "{title: Launch, status: todo, due: 2026-04-01}"), ("t/z.md", "{title: Bare}")])?
+    let r = g.chart(c, [true, true, true], .Month, false, .None)?.rows
+    assert r[0].tags == "devops · big"
+    assert r[0].tip == "Ship it\n2026-03-02 → 2026-03-20\nStatus: in-progress\nProgress: 30%\nTags: devops · big"
+    assert r[1].tip == "Launch\n2026-04-01\nStatus: todo" && r[2].tip == "Bare"
+}
+
+test "statuses that mean the same have one colour" {
+    for s in ["done", "Complete", " COMPLETED ", "closed", "shipped"] { assert status_color(s) == .Some("#2ecc71") }
+    for s in ["In   Progress", "in-progress", "wip", "ongoing"] { assert status_color(s) == .Some("#3498db") }
+    for s in ["todo", "To do", "backlog", "not started"] { assert status_color(s) == .Some("#95a5a6") }
+    assert status_color("whatever") is .None && status_color("") is .None
+}
+
+priv fn board(block: str, notes: Vec<(str, str)>) -> (Graph, Placed) fails { Bad } {
+    let (c, g) = build(block, notes)?
+    let b = g.board(c, g.visible(c, Set.new(), []))?
+    (move g, move b)
+}
+
+priv fn heads(b: Placed) -> str { std.text.join(["${h.label} ${h.count}" for h in b.heads], ", ") }
+
+test "a board has a column for each value, those of the block first, and one for notes without" {
+    let (g, b) = board("$TASKS}", notes())?
+    assert heads(b) == "in-progress 2, done 1, todo 2" && b.heads[0].color == COLORS[0] && b.wires.is_empty()
+    assert std.text.join([g.nodes[i].base.clone() for i in b.shown], " ") == "broker-operator broker-phase-1 client-dns kickoff someday"
+    for i in b.shown { assert b.spots[i].x + b.spots[i].w <= b.right && b.spots[i].y + b.spots[i].h <= b.bottom }
+    assert b.spots[b.shown[1]].y >= b.spots[b.shown[0]].y + b.spots[b.shown[0]].h && b.spots[b.shown[1]].x == b.spots[b.shown[0]].x && b.spots[b.shown[2]].x > b.spots[b.shown[0]].x
+    let some = notes()
+    some.push(("tasks/lost.md", "{title: Lost, parentId: ''}"))
+    let own = TASKS.replace("{groupBy: status}", "{groupBy: status, columns: [todo, in-progress], colors: {done: '#2ecc71'}}")
+    let (_, b2) = board("$own}", some)?
+    assert heads(b2) == "todo 2, in-progress 2, done 1, (none) 1" && b2.heads[2].color == "#2ecc71"
+}
+
+test "a view that the block does not describe says what is missing" {
+    let (c, g) = build("levels: [{id: a, from: a}]", [("a/A.md", "{}")])?
+    assert (try g.chart(c, [true], .Month, false, .None)).is_err() && (try g.board(c, [true])).is_err()
+    let (c2, g2) = build("levels: [{id: a, from: a}]\ngantt: {start: x}\nkanban: {columns: [a]}", [("a/A.md", "{}")])?
+    assert (try g2.chart(c2, [true], .Month, false, .None)).is_err() && (try g2.board(c2, [true])).is_err()
+}

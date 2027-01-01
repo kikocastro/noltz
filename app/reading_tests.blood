@@ -1,0 +1,418 @@
+/// Read mode, through real events.
+namespace app
+
+/// ⌘R.
+priv fn Rig.read(mut r: Rig) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } { r.cmd('r') }
+
+priv fn Rig.scroll(r: Rig) -> f32 { r.a.s.docs[r.a.s.cur].scroll }
+
+priv fn Rig.selected(r: Rig) -> str { r.a.s.docs[r.a.s.cur].buf.selected_text() }
+
+/// How far line `n` is from the top of the page.
+priv fn Rig.place_of(r: Rig, n: u64) -> f32 { r.layout().tops[n] - r.scroll() + PAGE_TOP }
+
+/// Clicks the middle of the first link on line `n`.
+priv fn Rig.click_link(mut r: Rig, n: u64) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let at: f32 = 0.0
+    for g in r.line(n).segs { if g.ink is .Link && at == 0.0 { at = g.x + g.w / 2.0 } }
+    assert at > 0.0
+    r.click_line(n, r.line(n).inset + at, 13.0)
+}
+
+priv fn long_note() -> str { std.text.join(["Paragraph $n of many\n" for n in 0..200u64], "\n") }
+
+test "in read mode no line shows Markdown, one click follows a link and a tick still counts" {
+    provide { Real } {
+        for shown in [false, true] {
+            let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+            defer { let _ = (try t.close()).ok() }
+            let r = Rig.open(t.path())?
+            r.a.s.markdown = shown
+            r.a.s.open_note("One.md", .None)
+            r.send_tick()
+            r.caret(2, 3)
+            assert r.line(2).source == shown
+            r.read()
+            assert r.a.s.reading() && !r.a.s.vault.read_only && !r.line(2).source && r.shown(2) == "Hello world and Two."
+            assert r.w.focused() == r.a.s.page_id()
+            r.click_line(4, 11.0, 13.0)
+            assert r.text().contains("- [x] a task") && r.a.s.toast != READING
+            r.frames(60)
+            assert std.sys.Fs.read_text("${r.dir}/One.md")?.contains("- [x] a task")
+            // On the line of the caret too, where a click while editing only places it.
+            r.click_link(2)
+            assert r.a.s.docs[r.a.s.cur].path == "Two.md" && !r.a.s.reading()
+            // It is about one tab.
+            r.type("typed ")
+            assert r.text() == "typed Second note\n"
+            r.cmd('[')
+            assert r.a.s.docs[r.a.s.cur].path == "One.md" && r.a.s.reading()
+            r.sh.close()
+        }
+    }
+}
+
+test "a task is not ticked in read mode if read-only mode is on" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.read()
+        r.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.vault.read_only && r.a.s.reading()
+        r.click_line(4, 11.0, 13.0)
+        assert r.text().contains("- [ ] a task") && r.a.s.toast == READ_ONLY
+        // Each is turned off on its own.
+        r.read()
+        assert r.a.s.vault.read_only && !r.a.s.reading()
+        r.type("x")
+        assert r.text().contains("- [ ] a task") && !r.text().contains("x") && r.a.s.toast == READ_ONLY
+        r.sh.close()
+    }
+}
+
+test "keys scroll in read mode, and editing goes on at the same place" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(long_note())?
+        r.read()
+        let page = r.a.s.page_h(r.a.s.focus)
+        r.key(.Space, ui.Mods {})
+        assert (r.scroll() - page * 0.85).abs() < 1.0
+        r.key(.PageDown, ui.Mods {})
+        let far = r.scroll()
+        assert far > page * 1.6
+        r.key(.Space, ui.Mods { shift: true })
+        r.key(.PageUp, ui.Mods {})
+        assert r.scroll() < 1.0
+        r.key(.Down, ui.Mods {})
+        let step = r.scroll()
+        assert step > 20.0 && step < 120.0
+        r.key(.Up, ui.Mods {})
+        assert r.scroll() < 1.0
+        r.key(.End, ui.Mods {})
+        let last = r.layout().lines.len() - 2
+        assert r.place_of(last) > 0.0 && r.place_of(last) + r.line(last).h < page && r.place_of(last) > page * 0.7
+        r.key(.Home, ui.Mods {})
+        assert r.scroll() == 0.0
+        r.key(.Down, ui.Mods { cmd: true })
+        assert r.place_of(last) > 0.0 && r.place_of(last) < page
+        r.key(.Up, ui.Mods { cmd: true })
+        for _ in 0..3u64 { r.key(.Space, ui.Mods {}) }
+        // Not by `scroll`, which also changes when lines above turn out higher than guessed.
+        let mark = r.layout().line_at(r.scroll() + page / 2.0)
+        let at = r.place_of(mark)
+        r.read()
+        assert !r.a.s.reading() && (r.place_of(mark) - at).abs() < 1.0
+        // The caret is on the page now, so what is typed goes in where the person looks.
+        let y = r.place_of(r.head().line)
+        assert y > 0.0 && y < page
+        r.type("here ")
+        assert (r.place_of(mark) - at).abs() < 1.0 && r.text().contains("here Paragraph")
+        // A caret that is in sight stays where it is.
+        let head = r.head()
+        r.read()
+        r.key(.Down, ui.Mods {})
+        r.read()
+        assert r.head() == head
+        r.sh.close()
+    }
+}
+
+test "text is selected, copied and found in read mode" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.held_text = .Some("")
+        r.open_text(long_note().replace("Paragraph 120", "Parágrafo 120"))?
+        r.read()
+        let page = r.page()
+        let x = page.x + r.a.s.text_x(r.a.s.focus)
+        r.send(.Down { x: x + 1.0, y: page.y + r.place_of(0) + 13.0 })
+        r.send(.Move { x: x + 60.0, y: page.y + r.place_of(2) + 13.0 })
+        r.send(.Up { x: x + 60.0, y: page.y + r.place_of(2) + 13.0 })
+        r.frames(2)
+        assert r.selected().starts_with("Paragraph 0 of many\n\nPar") && r.lit() == "-"
+        r.key(.Right, ui.Mods { shift: true })
+        assert r.selected().starts_with("Paragraph 0 of many\n\nPar")
+        r.cmd('c')
+        assert r.a.s.held_text == .Some(r.selected())
+        r.key(.Escape, ui.Mods {})
+        assert r.selected() == "" && r.a.s.picked is .None
+        r.cmd('a')
+        assert r.selected() == r.text()
+        r.key(.Escape, ui.Mods {})
+        r.cmd('f')
+        r.type("paragrafo 120")
+        r.key(.Enter, ui.Mods {})
+        r.key(.Escape, ui.Mods {})
+        assert r.selected() == "Parágrafo 120" && r.place_of(240) > 0.0 && r.place_of(240) < page.h && r.a.s.reading()
+        r.sh.close()
+    }
+}
+
+/// A bit of everything that can be edited.
+priv const ALL: str = "---\ntags: [a, b]\ndone: false\ndue: 2026-12-30\n---\n# Head\n\nHello **bold** and [[Two]] and more words.\n\n| A | B |\n|---|---|\n| 2 | x |\n| 1 | y |\n\n- one\n- two\n\n> [!note] Title\n> body\n\n```rust\nlet a = 1\n```\n\n```mermaid\ngraph TD\nA --> B\n```\n\n- [ ] a task\n"
+
+test "nothing changes the text in read mode, whatever is typed, clicked, dropped or run" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        put_image("${t.path()}-in.png", 4, 4)?
+        defer { let _ = (try std.sys.Fs.remove("${t.path()}-in.png")).ok() }
+        r.a.s.held_text = .Some("pasted")
+        r.open_text(ALL)?
+        r.caret(7, 8)
+        r.type("kept ")
+        r.read()
+        // What was typed just before is saved after the usual pause.
+        r.frames(60)
+        let text = r.text()
+        assert text.contains("kept ") && !r.a.s.docs[0].dirty() && std.sys.Fs.read_text("${r.dir}/Two.md")? == text
+        r.a.s.toast = ""
+        for w in ["x", "/", "[[", "é"] { r.type(w) }
+        r.send(.Preedit { text: "´", cursor_start: 1, cursor_end: 1 })
+        r.frames(1)
+        assert r.a.s.composing == "" && r.a.s.complete is .None
+        for k in [ui.KeyIn.Enter, .Tab, .Backspace, .Delete, .Left, .Right] { r.key(k, ui.Mods {}) }
+        r.key(.Backspace, ui.Mods { cmd: true })
+        // Typing says nothing.
+        assert r.text() == text && r.a.s.toast == ""
+        r.apply(.Paste)
+        assert r.text() == text && r.a.s.toast == READING
+        let page = r.page()
+        r.drop(page.x + r.a.s.text_x(1) + 40.0, page.y + 200.0, ["${t.path()}-in.png"])
+        assert r.text() == text && r.a.s.toast == READING && !(std.sys.Fs.exists("${r.dir}/attachments")?)
+        r.pick(7, 0, 7, 5)
+        assert r.lit() == "-"
+        r.cmd('x')
+        assert r.text() == text && r.a.s.held_text == .Some("pasted")
+        r.apply(.Tool(0))
+        assert r.text() == text
+        for e in COMMANDS {
+            if !e.cmd.edits() { continue }
+            r.pick(7, 0, 7, 5)
+            r.a.s.toast = ""
+            r.apply(.Run(e.cmd))
+            assert r.text() == text && r.a.s.toast == READING && r.a.s.panel is .None && r.a.s.field is .None && r.a.s.link is .None
+        }
+        // Properties, handles, the language of code and the source of a drawing.
+        assert !r.click_part("done", .Tick(false), 0) || r.a.s.toast == READING
+        assert r.text() == text && r.a.s.field is .None
+        for n in 5..r.layout().lines.len() {
+            r.apply(.Drag { pane: 1, x: r.a.s.text_x(1) + 4.0, y: r.place_of(n) + 6.0 })
+            assert r.a.s.handles(0).is_empty()
+        }
+        let code = for n in 0..r.layout().lines.len() { if r.layout().lines[n].kind.block is .Fence { break n } } else { 0 }
+        r.click_line(code, 8.0, 8.0)
+        assert r.a.s.complete is .None
+        let art = for n in 0..r.layout().lines.len() { if r.layout().drawing_on(n) is .Some(_) { break n } } else { 0 }
+        assert r.block(art).starts_with("D")
+        r.apply(.Press { pane: 1, x: r.a.s.text_x(1) + r.layout().width - 8.0, y: r.place_of(art) + 12.0, clicks: 1, extend: false, follow: false })
+        assert r.block(art).starts_with("D")
+        r.a.s.panel = .None
+        assert !r.a.s.can(.Drawing(DrawingSpot { doc: r.a.s.docs[0].id, line: art }), .EditSource) && r.a.s.can(.Drawing(DrawingSpot { doc: r.a.s.docs[0].id, line: art }), .CopyImage)
+        assert r.text() == text
+        r.sh.close()
+    }
+}
+
+test "menus dim what edits in read mode, and keep what is about the note" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(ALL)?
+        r.read()
+        let id = r.a.s.docs[0].id
+        for a in [Action.Paste, .Cut, .EditLink, .Do(.Bold), .Do(.Table(.RowBelow)), .Turn(.Text), .Drop] { assert !r.a.s.can(.Page, a) }
+        assert r.a.s.can(.Page, .Copy) && r.a.s.can(.Page, .SelectAll) && r.a.s.can(.Tab(id), .Rename) && r.a.s.can(.Tab(id), .Trash)
+        r.sh.close()
+    }
+}
+
+test "random keys, clicks and commands in read mode only tick tasks" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.held_text = .Some("pasted")
+        r.open_text(ALL)?
+        r.read()
+        let keys: [ui.KeyIn; 12] = [.Left, .Right, .Up, .Down, .Home, .End, .Enter, .PageDown, .Backspace, .Delete, .Tab, .Space]
+        let seed: u64 = 0x9E3779B97F4A7C15
+        for _ in 0..600u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let dice = seed >> 24
+            let n = (dice >> 8) % 1000
+            match dice % 5 {
+                0 => r.send(.Commit { text: ["[[", "a", "ção", "/"][n % 4].clone() })
+                1 | 2 => r.send(.Key { key: keys[n % keys.len()], mods: ui.Mods { cmd: dice % 7 == 0, shift: dice % 3 == 0, opt: dice % 11 == 0 } })
+                3 => r.click(280.0 + n.to_f32() * 0.85, 60.0 + ((dice >> 20) % 660).to_f32())
+                _ => { let c = COMMANDS[n % COMMANDS.len()].cmd; if c.edits() || c is .ToggleProps | .FoldAll | .FoldHere | .UnfoldAll | .FindNext | .SelectLine | .ShowMarkdown | .ShowMenu { r.apply(.Run(c)) } }
+            }
+            // Panels and links are for other tests.
+            r.a.s.panel = .None
+            r.a.s.context = .None
+            r.a.s.open_note("Two.md", .None)
+            assert r.a.s.reading()
+            assert r.text().replace("- [x]", "- [ ]") == ALL
+        }
+        r.sh.close()
+    }
+}
+
+test "folds, the table of contents and the larger view work in read mode" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note(FOLDED)?
+        r.read()
+        let (x, y) = r.arrow_at(3)
+        r.click(x, y)
+        assert r.layout().any_fold && r.scroll() < 1.0
+        r.key(.Char { ch: ']' }, ui.Mods { cmd: true, ctrl: true })
+        assert r.open_wide()
+        r.key(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true })
+        r.apply(.Contents(.Go(1)))
+        assert r.a.s.reading() && r.head().line == r.layout().headings[1].line
+        r.open_text(ALL)?
+        r.read()
+        let art = for n in 0..r.layout().lines.len() { if r.layout().drawing_on(n) is .Some(_) { break n } } else { 0 }
+        for by_key in [false, true] {
+            if by_key { r.key(.Enter, ui.Mods { cmd: true, shift: true }) } else { r.click_drawing(art) }
+            assert r.a.s.panel is .Drawing
+            r.key(.Escape, ui.Mods {})
+            assert r.a.s.panel is .None
+        }
+        r.sh.close()
+    }
+}
+
+test "a mind map can be used in read mode, but its block is not written" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.plan(t.path(), PLAN)?
+        r.read()
+        r.frames(2)
+        r.click_sign("Grow")
+        assert r.cards() == "Grow Rest Sleep"
+        let b = r.box()
+        r.drag(b.x + b.w / 2.0, b.y + b.h - 1.0, 0.0, 80.0)
+        assert r.box().h == b.h
+        let id = r.a.s.maps[0].id
+        r.apply(.Map { id, cam: 0, act: .NameStart(false) })
+        r.apply(.Map { id, cam: 0, act: .Name("Mine") })
+        r.apply(.Map { id, cam: 0, act: .NameDone })
+        r.apply(.Map { id, cam: 0, act: .Source })
+        assert r.text() == PLAN && r.block(2).starts_with("D") && r.a.s.toast == READING
+        r.sh.close()
+    }
+}
+
+test "what is not typed on the page still reaches a note that is open for reading" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.clock = clock_at("2026-12-30T12:00:00Z", 0)?
+        std.sys.Fs.make_dir_all("${r.dir}/Daily")?
+        r.show_note("Daily/2026-12-30.md", "today\n")?
+        r.read()
+        r.a.s.capture_route = .Some("")
+        r.apply(.Capture(.Open))
+        r.apply(.Capture(.Text("Ring Ana")))
+        r.apply(.Capture(.Add))
+        assert r.text().contains("Ring Ana") && r.a.s.reading()
+        assert std.sys.Fs.read_text("${r.dir}/Daily/2026-12-30.md")? == r.text()
+        // From a list of tasks, itself in a note that is open for reading.
+        r.a.s.open_note("One.md", .None)
+        r.send_tick()
+        r.read()
+        r.show_note("Q.md", "top\n\n```tasks\nnot done\n```\n")?
+        r.frames(3)
+        r.read()
+        let _ = r.a.s.enlarge(2)
+        assert r.a.s.panel is .TaskList
+        r.apply(.Run(.ToggleTask))
+        assert std.sys.Fs.read_text("${r.dir}/One.md")?.contains("- [x] a task")
+        // Another program's change shows.
+        r.a.s.panel = .None
+        r.a.s.open_note("One.md", .None)
+        std.sys.write_text("${r.dir}/One.md", "# Theirs\n")?
+        r.a.s.disk_changed()
+        r.type("x")
+        assert r.text() == "# Theirs\n" && r.a.s.reading()
+        r.sh.close()
+    }
+}
+
+test "read mode belongs to a tab, and is there again after the next launch" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("One.md", .None)
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.read()
+        r.key(.Char { ch: 'm' }, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.reading() && r.a.s.docs[r.a.s.cur].path == "Two.md"
+        let was = Session.decode(r.a.s.session().encode())
+        let s = State.new(core.vault.Vault.open(r.dir)?)
+        s.restore(was)
+        assert s.docs.len() == 2
+        for d in s.docs { assert d.reading == (d.path == "Two.md") }
+        // A file from before there was a read mode.
+        let old = Session.decode("root /tmp/n\nmode edit\ntab One.md\nat 0 0 front\ncaret 2 0\nview 2 -7\n")
+        assert old.tabs.len() == 1 && !old.tabs[0].reading && old.tabs[0].front
+        // Opened again, a note is there to edit.
+        r.cmd('w')
+        r.key(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true })
+        assert r.a.s.docs[r.a.s.cur].path == "Two.md" && !r.a.s.reading()
+        r.sh.close()
+    }
+}
+
+test "properties fold in read mode, but are not edited" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text(ALL)?
+        r.read()
+        let x = r.page().x + r.a.s.text_x(r.a.s.focus) + 20.0
+        let top = r.page().y + PAGE_TOP
+        r.click(x, top + r.layout().tops[0] + 8.0)
+        assert r.layout().is_folded() && r.a.s.docs[r.a.s.cur].props == .Some(false)
+        // Refused, so they don't open for it either.
+        r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, opt: true })
+        r.key(.Char { ch: 'a' }, ui.Mods { cmd: true, shift: true })
+        assert r.layout().is_folded() && r.a.s.field is .None && r.a.s.panel is .None && r.a.s.toast == READING
+        r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, shift: true })
+        assert !r.layout().is_folded()
+        r.right(x, top + r.layout().tops[0] + 8.0)
+        assert r.menu() == "Fold or unfold properties, Open or folded in all notes"
+        r.choose("Fold or unfold properties")
+        assert r.layout().is_folded()
+        r.right(x, top + r.layout().tops[0] + 8.0)
+        r.choose("Open or folded in all notes")
+        assert !r.a.s.show_props
+        r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, ctrl: true })
+        assert r.a.s.show_props && r.layout().is_folded()
+        // Both the choice and read mode are there after a restart.
+        r.restart()
+        assert r.a.s.reading() && r.layout().is_folded() && r.a.s.docs[r.a.s.cur].props == .Some(false)
+        r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, shift: true })
+        assert !r.layout().is_folded() && r.a.s.reading() && r.text() == ALL
+        r.sh.close()
+    }
+}

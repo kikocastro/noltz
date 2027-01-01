@@ -1,0 +1,115 @@
+/// Obsidian's callouts, `> [!warning] Title`, as coloured boxes. `core.md` says which one a line is
+/// in; here is how much room the box takes, and how it is painted.
+namespace app
+
+/// The callout around depth `k` of a quote, 0 being the outermost.
+pub fn callout_at(kind: core.md.Line, k: u64) -> Option<core.md.Callout> {
+    if k < core.md.CALLOUT_DEPTH { kind.callouts[k] } else { .None }
+}
+
+/// The callout whose text this line is. `.None` for a plain quote inside one.
+pub fn callout_of(kind: core.md.Line) -> Option<core.md.Callout> {
+    if kind.block is .Quote(n) { callout_at(kind, n.to_u64() - 1) } else { .None }
+}
+
+/// What the boxes around a line take from its width, on the right.
+pub fn callout_margin(kind: core.md.Line, size: f32) -> f32 {
+    let w: f32 = 0.0
+    for k in 0..core.md.CALLOUT_DEPTH { if kind.callouts[k] is .Some(_) { w += size * INSET } }
+    w
+}
+
+/// Room for the icon beside a title.
+pub fn callout_icon_w(size: f32) -> f32 { size * 1.45 }
+
+/// Splits the first line of a callout into spans: `[!type]` is syntax, then comes the title. Without
+/// a title the type stands in for it when `source` is off; that is what it returns.
+pub fn callout_spans(line: str, content: u32, h: core.md.CalloutHead, source: bool, mut out: Vec<core.md.Span>) -> bool {
+    let named = !source && h.title.to_u64() == line.len()
+    if named {
+        out.clear()
+        out.push(core.md.Span { start: h.name_start, end: h.name_end, kind: .Text })
+    } else {
+        core.md.spans(line, h.title, mut out)
+        let _ = (try out.insert(0, core.md.Span { start: content, end: h.title, kind: .Syntax })).ok()
+    }
+    named
+}
+
+/// A type as a title: `warning` is shown as "Warning".
+pub fn callout_name(name: str) -> str {
+    if name.is_empty() { return "" }
+    let c = std.text.decode_char(name, 0)
+    let out = std.text.upper(name[..c.len])
+    out.push(name[c.len..])
+    out
+}
+
+priv fn callout_symbol(c: core.md.Callout) -> str {
+    match c {
+        .Note => "pencil", .Tip => "lightbulb", .Info => "info.circle", .Warning => "exclamationmark.triangle"
+        .Danger => "bolt", .Success => "checkmark.circle", .Question => "questionmark.circle", .Quote => "quote.opening"
+    }
+}
+
+/// A box behind some lines: `depth` quotes in, from `y` to `to` in the note.
+@derive(Copy)
+pub struct CalloutBox { pub look: core.md.Callout, pub depth: u64, pub y: f32, pub to: f32 }
+
+/// The boxes behind lines `from..end`, outer ones first. Each is one rectangle, so its corners are
+/// round and no seam shows between lines. One that goes on past those lines is cut off outside the
+/// page. Folded lines have no box, and the lines in sight beside them get a whole one.
+pub fn Layout.callout_boxes(l: Layout, from: u64, end: u64) -> Vec<CalloutBox> {
+    let out: Vec<CalloutBox> = []
+    // The box of the line above reaches a little into this one.
+    let first = if from > 0 { l.in_sight(from - 1) } else { 0 }
+    let past: f32 = 40.0
+    for k in 0..core.md.CALLOUT_DEPTH {
+        let n = first
+        while n < end {
+            let .Some(look) = callout_at(l.lines[n].kind, k) else { n += 1; continue }
+            let start = n
+            let seen = false
+            while n < end && callout_at(l.lines[n].kind, k) is .Some(_) {
+                if !l.lines[n].away { seen = true }
+                n += 1
+            }
+            if !seen { continue }
+            // Folded lines have no height, so `tops` is right with them at either end.
+            let opens = start == 0 || l.lines[start].away || callout_at(l.lines[start - 1].kind, k) is .None
+            let ends = n == l.lines.len() || l.lines[n - 1].away || callout_at(l.lines[n].kind, k) is .None
+            out.push(CalloutBox {
+                look, depth: k
+                y: l.tops[start] + (if opens { l.size * 0.2 } else { 0.0 - past })
+                to: l.tops[n] + (if ends { l.size * (0.35 - 0.08 * k.to_f32()) } else { past })
+            })
+        }
+    }
+    out
+}
+
+/// `cut`: nothing goes below line `end`, as in an embed that shows only part of a callout.
+pub fn paint_callouts(p: Palette, lay: Layout, from: u64, end: u64, cut: bool, x0: f32, y0: f32, mut v: ui.View<Msg>) {
+    for q in lay.callout_boxes(from, end) {
+        let to = if cut { std.num.min(q.to, lay.tops[end] + lay.size * 0.35) } else { q.to }
+        let step = q.depth.to_f32()
+        let inset = lay.size * INSET
+        let at = ui.Rect { x: x0 + step * inset, y: y0 + q.y, w: std.num.max(0.0, lay.width - step * inset * 2.0), h: to - q.y }
+        let _ = v.paint_rect(ui.PaintRect { at, fill: p.callout_bg(q.look), radius: RADIUS })
+    }
+}
+
+/// The icon beside a title, unless the line shows its Markdown or is folded away.
+pub fn draw_callout_icon(s: State, p: Palette, lay: Layout, key: str, n: u64, x0: f32, y0: f32, mut v: ui.View<Msg>) {
+    let kind = lay.lines[n].kind
+    if !kind.opens || lay.lines[n].source || lay.lines[n].away { return }
+    let .Some(c) = callout_of(kind) else { return }
+    let side = s.zoom * 1.1
+    let left = x0 + lay.lines[n].inset - callout_icon_w(s.zoom)
+    let top = y0 + lay.tops[n] + lay.lines[n].top + s.zoom * (LEADING / 2.0) - side / 2.0
+    if top + side < 0.0 { return }
+    let hold = held(ui.Rect { x: left, y: top, w: side, h: side }, 1.0, mut v)
+    v.row_at("${key}callout", n, hold) { mut v =>
+        v.system_symbol("i", callout_symbol(c), side, s.zoom * 0.9, 2, .Color { color: p.callout(c) })
+    }
+}

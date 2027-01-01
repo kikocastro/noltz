@@ -1,0 +1,361 @@
+/// Tables on the page: the width of columns, the words of each cell in rows of their own, and where the
+/// caret and clicks go in them. Which bytes are a cell is for `core.table` to say.
+///
+/// A row stays a row of cells while it is edited. The cell with the caret, `Layout.live`, shows its
+/// Markdown if the line with the caret does elsewhere. A row that is being typed from its first `|` on
+/// (`Layout.by_hand`) shows as text until the caret leaves it, and so does a table that is not understood.
+namespace app
+
+/// A cell on the page. `x` is from the text column. `gone`: the row ends before this column, and `at` is
+/// the end of the line.
+@derive(Copy)
+pub struct CellBox { pub at: core.table.Cell, pub x: f32, pub w: f32, pub align: core.table.Align, pub gone: bool }
+
+/// The cell being edited. `to`: the end of what was typed, if that is past the end of its text, which
+/// leaves out blanks.
+@derive(Copy, Eq)
+pub struct Live { pub line: u64, pub cell: u64, pub to: u64 }
+
+/// A run of one style in a cell, without what is hidden.
+@derive(Copy)
+priv struct Piece { start: u32, end: u32, span: core.md.Span }
+
+/// How many rows are measured to find the width of the columns.
+priv const TABLE_ROWS: u64 = 400
+
+/// The lines that start with `|` around line `i`.
+pub fn Layout.table_around(l: Layout, i: u64) -> (u64, u64) {
+    let from = i
+    while from > 0 && l.lines[from - 1].kind.block is .Table { from -= 1 }
+    let to = i + 1
+    while to < l.lines.len() && l.lines[to].kind.block is .Table { to += 1 }
+    (from, to)
+}
+
+/// Whether line `i` is a row of cells, or the line below the heading, rather than text.
+pub fn Layout.in_grid(l: Layout, b: core.buffer.Buffer, i: u64) -> bool { l.table_at(b, i) is .Some(_) }
+
+/// The table that line `i` belongs to; `.None` if it shows as text.
+pub fn Layout.table_at(l: Layout, b: core.buffer.Buffer, i: u64) -> Option<core.table.Table> {
+    if i >= l.lines.len() || !(l.lines[i].kind.block is .Table) || l.by_hand == .Some(i) { return .None }
+    let (from, to) = l.table_around(i)
+    core.table.read(b, from, to)
+}
+
+priv fn cell_face(sp: core.md.Span, head: bool) -> u8 {
+    if sp.kind is .Code | .Math { ui.FACE_MONO }
+    else if (sp.bold || head) && sp.italic { FACE_BOLD_ITALIC }
+    else if sp.bold { ui.FACE_BOLD }
+    else if head { ui.FACE_SEMIBOLD }
+    else if sp.italic { FACE_ITALIC }
+    else { ui.FACE_REGULAR }
+}
+
+/// What cell `k` of line `i` shows. The `\` that a `|` needs in a table is never seen.
+priv fn Layout.cell_pieces(mut l: Layout, line: str, i: u64, k: u64, c: core.table.Cell, mut out: Vec<Piece>) {
+    out.clear()
+    let live = l.live is .Some(v) && v.line == i && v.cell == k
+    let to = if l.live is .Some(v) && live { std.num.clamp(v.to, c.end, c.to) } else { c.end }
+    if c.start >= to { return }
+    let text: str = line[c.start..to].clone()
+    core.md.spans(text, 0, mut l.spans)
+    let b: [u8] = text
+    let d = c.start.to_u32()
+    for sp in l.spans {
+        if sp.kind is .Syntax && !(live && l.markdown) { continue }
+        let q = core.md.Span { start: sp.start + d, end: sp.end + d, target_start: sp.target_start + d, target_end: sp.target_end + d, ..sp }
+        if sp.target_end == sp.target_start { q.target_start = 0; q.target_end = 0 }
+        let from = sp.start
+        for n in sp.start..sp.end {
+            if b[n.to_u64()] != '\\' || n.to_u64() + 1 >= b.len() || b[n.to_u64() + 1] != '|' { continue }
+            if n > from { out.push(Piece { start: from + d, end: n + d, span: q }) }
+            from = n + 1
+        }
+        if sp.end > from { out.push(Piece { start: from + d, end: sp.end + d, span: q }) }
+    }
+}
+
+/// Measures the cells of the first rows and shares the page between the columns: narrow ones keep their
+/// natural width and wide ones split what is left. All fit on the page, however many there are.
+priv fn Layout.size_columns(mut l: Layout, b: core.buffer.Buffer, i: u64, mut r: Ruler) needs { ui.WindowHost } {
+    if i >= l.cols_from && i < l.cols_to { return }
+    let (from, to) = l.table_around(i)
+    l.cols_from = from
+    l.cols_to = to
+    l.cols.clear()
+    l.aligns.clear()
+    let .Some(t) = core.table.read(b, from, to) else { return }
+    let size = l.size * CELL
+    let pieces: Vec<Piece> = []
+    let widths: Vec<f32> = [0.0 for _ in 0..t.width()]
+    for n in from..std.num.min(to, from + TABLE_ROWS) {
+        if n == from + 1 { continue }
+        let line = b.line(n)
+        let cells = core.table.cells(line, t.width())
+        for k in 0..cells.len() {
+            l.cell_pieces(line, n, k, cells[k], mut pieces)
+            let w: f32 = 0.0
+            for q in pieces {
+                let face = l.font.face(cell_face(q.span, n == from))
+                w += r.width(line[q.start.to_u64()..q.end.to_u64()], face, l.font.size(face, size))
+            }
+            if k == widths.len() { widths.push(0.0) }
+            widths[k] = std.num.max(widths[k], w)
+        }
+    }
+    let count = widths.len().to_f32()
+    l.cell_pad = std.num.min(l.size * CELL_INSET, l.width / count * 0.12)
+    // Wide enough to click when it is empty.
+    let least = l.least_column(widths.len())
+    for w in widths { l.cols.push(std.num.max(least, w + l.cell_pad * 2.0)) }
+    let fair = l.width / count
+    // Settles in at most one pass per column: each pass fixes the ones under the fair share.
+    for _ in 0..l.cols.len() {
+        let rest = l.width
+        let wide: u64 = 0
+        for c in 0..l.cols.len() { if l.cols[c] <= fair { rest -= l.cols[c] } else { wide += 1 } }
+        if wide == 0 { break }
+        fair = rest / wide.to_f32()
+    }
+    for c in 0..l.cols.len() { l.cols[c] = std.num.min(l.cols[c], fair) }
+    l.use_chosen(b, from)
+    l.aligns = t.aligns.clone()
+}
+
+/// Says which cell is being edited. Its Markdown can make its column wider.
+pub fn Layout.show_live(mut l: Layout, b: core.buffer.Buffer, live: Option<Live>, mut r: Ruler) needs { ui.WindowHost } {
+    if l.live == live { return }
+    let was = l.live
+    l.live = live
+    for v in [was, live] {
+        if v is .None { continue }
+        let .Some(at) = v else { continue }
+        if at.line >= l.lines.len() || !(l.lines[at.line].kind.block is .Table) { continue }
+        l.lines[at.line].ready = false
+        let known = at.line >= l.cols_from && at.line < l.cols_to
+        let cols = l.cols.clone()
+        l.cols_to = 0
+        l.size_columns(b, at.line, mut r)
+        if known && cols == l.cols { continue }
+        for n in l.cols_from..l.cols_to { l.lines[n].ready = false }
+    }
+}
+
+/// Marks the line that is typed as text, `|` and all.
+pub fn Layout.write_by_hand(mut l: Layout, line: Option<u64>) {
+    if l.by_hand == line { return }
+    for v in [l.by_hand, line] { if v is .Some(n) && n < l.lines.len() { l.lines[n].ready = false } }
+    l.by_hand = line
+}
+
+pub fn Layout.lay_table_row(mut l: Layout, b: core.buffer.Buffer, i: u64, mut r: Ruler) needs { ui.WindowHost } {
+    l.size_columns(b, i, mut r)
+    let line = b.line(i)
+    if l.aligns.is_empty() || l.by_hand == .Some(i) { l.lay_line(i, line, mut r); return }
+    let wide: f32 = 0.0
+    for w in l.cols { wide += w }
+    let out = LineBox { ready: true, h: TABLE_RULE_H, wide, kind: l.lines[i].kind, chosen: l.lines[i].chosen }
+    if i == l.cols_from + 1 {
+        out.rows.push(Row { y: 0.0, h: TABLE_RULE_H, first: 0, end: 0 })
+        l.lines[i] = move out
+        return
+    }
+    let head = i == l.cols_from
+    let size = l.size * CELL
+    let line_h = size * 1.5
+    let above = l.size * 0.35
+    let cells = core.table.cells(line, l.aligns.len())
+    // Each cell wraps on its own; `at_row` says which drawn row a piece belongs to.
+    let segs: Vec<Seg> = []
+    let at_row: Vec<u64> = []
+    let deepest: u64 = 0
+    let left: f32 = 0.0
+    let bytes: [u8] = line
+    let pieces: Vec<Piece> = []
+    for c in 0..l.cols.len() {
+        let align: core.table.Align = if c < l.aligns.len() { l.aligns[c] } else { .None }
+        let end = line.len()
+        let gone = c >= cells.len()
+        let at = if gone { core.table.Cell { from: end, start: end, end, to: end } } else { cells[c] }
+        out.cells.push(CellBox { at, x: left, w: l.cols[c], align, gone })
+        if gone { left += l.cols[c]; continue }
+        let live = l.live is .Some(v) && v.line == i && v.cell == c
+        let room = l.cols[c] - l.cell_pad * 2.0
+        let x: f32 = 0.0
+        let row: u64 = 0
+        let first = segs.len()
+        // Where the words of each row end, for alignment.
+        let ends: Vec<f32> = [0.0]
+        l.cell_pieces(line, i, c, cells[c], mut pieces)
+        for q in pieces {
+            let sp = q.span
+            let face = l.font.face(cell_face(sp, head))
+            let size = l.font.size(face, size)
+            let ink: Ink = match sp.kind {
+                .Syntax => .Faint, .Code | .Math => .Mono, .Wiki | .Link | .Url | .Image => .Link, .Tag => .Topic, _ => .Text
+            }
+            let from = q.start
+            let fresh = true
+            while from < q.end {
+                let stop = word_end(bytes, from, q.end)
+                let solid = trim_end(bytes, from, stop)
+                let w = r.width(line[from.to_u64()..solid.to_u64()], face, size)
+                if x > 0.0 && x + w > room + 0.5 { row += 1; x = 0.0; ends.push(0.0); fresh = true }
+                if w > room + 0.5 {
+                    stop = fit(line, from, solid, room, face, size, mut r)
+                    w = r.width(line[from.to_u64()..stop.to_u64()], face, size)
+                }
+                let full = r.width(line[from.to_u64()..stop.to_u64()], face, size)
+                if fresh {
+                    segs.push(seg_of(sp, from, stop, left + l.cell_pad + x, full, face, size, ink))
+                    at_row.push(row)
+                } else {
+                    let last = segs.len() - 1
+                    segs[last].end = stop
+                    segs[last].w = segs[last].w + full
+                }
+                fresh = false
+                if w > 0.0 { ends[row] = x + w }
+                x += full
+                if live { ends[row] = x }
+                from = stop
+            }
+        }
+        for n in first..segs.len() { segs[n].x = segs[n].x + slack(align, room - ends[at_row[n]]) }
+        deepest = std.num.max(deepest, row)
+        left += l.cols[c]
+    }
+    for k in 0..deepest + 1 {
+        let first = out.segs.len().to_u32()
+        for n in 0..segs.len() { if at_row[n] == k { out.segs.push(segs[n]) } }
+        out.rows.push(Row { y: above + k.to_f32() * line_h, h: line_h, first, end: out.segs.len().to_u32() })
+    }
+    out.h = above * 2.0 + (deepest + 1).to_f32() * line_h
+    l.lines[i] = move out
+}
+
+/// How far text moves to the right when `room` is left beside it.
+priv fn slack(a: core.table.Align, room: f32) -> f32 {
+    let free = std.num.max(0.0, room)
+    match a { .Center => free / 2.0, .Right => free, _ => 0.0 }
+}
+
+// ---- The caret and clicks
+
+/// The cell of line `i` drawn at `x`, from the text column; the nearest one beside the table.
+pub fn Layout.column_at(l: Layout, i: u64, x: f32) -> Option<u64> {
+    let out: Option<u64> = .None
+    for k in 0..l.lines[i].cells.len() { if k == 0 || x >= l.lines[i].cells[k].x { out = .Some(k) } }
+    out
+}
+
+/// The cell of line `i` that byte `col` is in, or the last before it.
+pub fn Layout.column_of(l: Layout, i: u64, col: u64) -> u64 {
+    let out: u64 = 0
+    for k in 0..l.lines[i].cells.len() { if !l.lines[i].cells[k].gone && l.lines[i].cells[k].at.from <= col { out = k } }
+    out
+}
+
+/// Whether segment `g` belongs to cell `k`.
+priv fn Layout.seg_in(l: Layout, i: u64, g: u64, k: u64) -> bool {
+    let at = l.lines[i].cells[k].at
+    !l.lines[i].cells[k].gone && l.lines[i].segs[g].start.to_u64() >= at.from && l.lines[i].segs[g].end.to_u64() <= at.to
+}
+
+/// The caret at byte `col` of cell `k`, or in the middle of an empty one.
+pub fn Layout.cell_caret(l: Layout, line: str, i: u64, k: u64, col: u64, mut r: Ruler) -> ui.Rect needs { ui.WindowHost } {
+    let q = l.lines[i].cells[k]
+    let row = l.lines[i].rows[0]
+    let best = ui.Rect { x: q.x + l.cell_pad + slack(q.align, q.w - l.cell_pad * 2.0), y: row.y, w: 2.0, h: row.h }
+    for row in l.lines[i].rows {
+        for g in row.first.to_u64()..row.end.to_u64() {
+            if !l.seg_in(i, g, k) { continue }
+            let s = l.lines[i].segs[g]
+            if col < s.start.to_u64() { if g > 0 && best.w == 2.0 && !l.any_before(i, g, k) { best = ui.Rect { x: s.x, y: row.y, w: 2.0, h: row.h } }; continue }
+            let x = if col >= s.end.to_u64() { s.x + s.w } else { s.x + r.width(line[s.start.to_u64()..col], s.face, s.size) }
+            best = ui.Rect { x, y: row.y, w: 2.0, h: row.h }
+        }
+    }
+    best
+}
+
+/// Whether a segment before `g` belongs to cell `k` too.
+priv fn Layout.any_before(l: Layout, i: u64, g: u64, k: u64) -> bool {
+    for n in 0..g { if l.seg_in(i, n, k) { return true } }
+    false
+}
+
+/// The byte of cell `k` nearest to a point.
+pub fn Layout.cell_hit(l: Layout, line: str, i: u64, k: u64, x: f32, y: f32, mut r: Ruler) -> u64 needs { ui.WindowHost } {
+    let q = l.lines[i].cells[k].at
+    let row: Option<Row> = .None
+    for w in l.lines[i].rows {
+        let any = for g in w.first.to_u64()..w.end.to_u64() { if l.seg_in(i, g, k) { break true } } else { false }
+        if any && (row is .None || y >= w.y) { row = .Some(w) }
+    }
+    let .Some(w) = row else { return q.start }
+    let best = q.start
+    let last = false
+    for g in w.first.to_u64()..w.end.to_u64() {
+        if !l.seg_in(i, g, k) { continue }
+        let s = l.lines[i].segs[g]
+        if x < s.x && last { break }
+        last = true
+        let at = s.start.to_u64()
+        let left = s.x
+        while at < s.end.to_u64() {
+            let next = next_char(line, at)
+            let right = s.x + r.width(line[s.start.to_u64()..next], s.face, s.size)
+            if x < (left + right) / 2.0 { break }
+            left = right
+            at = next
+        }
+        best = at
+    }
+    // Not between a `\` and its `|`. Past the end of a wrapped row, stay on that row.
+    let b: [u8] = line
+    if best > q.from && best < q.to && b[best] == '|' && b[best - 1] == '\\' { return best - 1 }
+    if best < q.end && best > q.start && b[best - 1] == ' ' && l.cell_caret(line, i, k, best, mut r).y > w.y { best - 1 } else { best }
+}
+
+/// The drawn row of cell `k` above or below the one at `y`.
+pub fn Layout.row_beside(l: Layout, i: u64, k: u64, y: f32, down: bool) -> Option<f32> {
+    let out: Option<f32> = .None
+    for w in l.lines[i].rows {
+        if if down { w.y <= y } else { w.y >= y } { continue }
+        let any = for g in w.first.to_u64()..w.end.to_u64() { if l.seg_in(i, g, k) { break true } } else { false }
+        if any && (out is .None || !down) { out = .Some(w.y) }
+    }
+    out
+}
+
+/// The parts of the bytes `from..to` of a row, for a selection inside a cell.
+pub fn Layout.cell_rects(l: Layout, line: str, i: u64, from: u64, to: u64, mut r: Ruler, mut out: Vec<ui.Rect>) needs { ui.WindowHost } {
+    for w in l.lines[i].rows {
+        for g in w.first.to_u64()..w.end.to_u64() {
+            let s = l.lines[i].segs[g]
+            let a = std.num.max(from, s.start.to_u64())
+            let z = std.num.min(to, s.end.to_u64())
+            if a >= z { continue }
+            let x = s.x + r.width(line[s.start.to_u64()..a], s.face, s.size)
+            out.push(ui.Rect { x, y: l.tops[i] + w.y, w: r.width(line[a..z], s.face, s.size), h: w.h })
+        }
+    }
+}
+
+/// The cells `g`, as far as lines `from..=to` are concerned.
+pub fn Layout.range_rects(l: Layout, g: core.table.Range, from: u64, to: u64, mut out: Vec<ui.Rect>) {
+    for n in std.num.max(g.r0, from)..std.num.min(g.r1, to) + 1 {
+        if n >= l.lines.len() || l.lines[n].away || l.lines[n].cells.is_empty() { continue }
+        if l.cell_rect(n, g.c0, g.c1) is .Some(q) { out.push(q) }
+    }
+}
+
+/// Where cells `c0..=c1` of line `n` are on the page.
+pub fn Layout.cell_rect(l: Layout, n: u64, c0: u64, c1: u64) -> Option<ui.Rect> {
+    let last = l.lines[n].cells.len()
+    if c0 >= last { return .None }
+    let a = l.lines[n].cells[c0]
+    let z = l.lines[n].cells[std.num.min(c1, last - 1)]
+    .Some(ui.Rect { x: a.x, y: l.tops[n], w: z.x + z.w - a.x, h: l.lines[n].h })
+}

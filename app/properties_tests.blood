@@ -1,0 +1,359 @@
+namespace app
+
+priv const PROPS: str = "---\r\ntitle: Olá  # keep\r\ndone: false\r\ndue: 2026-12-31\r\ntags: [a, \"b c\"]\r\nraw: {x: 1}\r\nnames:\r\n  - Ana # first\r\n  - Zé\r\nempty:\r\n---\r\n# Body\r\nlast"
+
+/// Opens a note with `text`, the keyboard in its page.
+fn Rig.props(mut r: Rig, text: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    std.sys.write_text("${r.dir}/P.md", text)?
+    r.a.s.disk_changed()
+    r.a.s.open_note("P.md", .None)
+    r.send_tick()
+}
+
+/// Clicks the middle of a control of property `name`. False if it is not there.
+fn Rig.click_part(mut r: Rig, name: str, part: Part, item: u64) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let d = r.a.s.cur
+    let page = r.page()
+    for n in 0..r.a.s.docs[d].layout.front_end {
+        for q in r.a.s.docs[d].layout.lines[n].spots {
+            if q.part != part || q.item != item || (part != .New && r.a.s.docs[d].layout.props[q.prop].name != name) { continue }
+            let x = page.x + r.a.s.text_x(r.a.s.focus) + q.x + q.w - 8.0
+            r.click(x, page.y + PAGE_TOP - r.a.s.docs[d].scroll + r.a.s.docs[d].layout.tops[n] + q.y + q.h / 2.0)
+            return true
+        }
+    }
+    false
+}
+
+/// Which field has the keyboard, as `name/item`, checking that it really has it.
+fn Rig.at_field(r: Rig) -> str {
+    let .Some(f) = r.a.s.field else {
+        assert r.w.focused() == r.a.s.page_id()
+        return "page"
+    }
+    assert r.w.focused() == r.a.s.value_id(f)
+    "${r.a.s.docs[r.a.s.cur].layout.props[f.prop].name}/${f.item}"
+}
+
+test "clicks tick, step, add and remove, each as one step to undo" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.props(PROPS)?
+        let caret = r.head()
+        let scroll = r.a.s.docs[0].scroll
+        assert r.click_part("done", .Tick(false), 0)
+        assert r.text() == PROPS.replace("false", "true") && r.at_field() == "page"
+        assert r.click_part("done", .Tick(true), 0) && r.text() == PROPS
+        assert r.click_part("due", .Later, 0) && r.text() == PROPS.replace("2026-12-31", "2027-01-01")
+        assert r.click_part("due", .Earlier, 0) && r.text() == PROPS
+        assert r.click_part("tags", .Less, 0) && r.text() == PROPS.replace("a, ", "")
+        r.cmd('z')
+        assert r.text() == PROPS && r.head() == caret
+        assert r.click_part("names", .Less, 0) && r.text() == PROPS.replace("\r\n  - Ana # first", "") && r.head().line == caret.line - 1
+        r.cmd('z')
+        assert r.text() == PROPS && r.a.s.docs[0].scroll == scroll
+        assert r.click_part("tags", .More, 2) && r.at_field() == "tags/2"
+        r.type("ação")
+        // Nothing changes until it is done.
+        assert r.text() == PROPS
+        r.key(.Enter, ui.Mods {})
+        assert r.text() == PROPS.replace("c\"]", "c\", ação]") && r.at_field() == "tags/3"
+        r.key(.Enter, ui.Mods {})
+        assert r.at_field() == "page"
+        r.cmd('z')
+        assert r.text() == PROPS
+        r.sh.close()
+    }
+}
+
+test "looking at every field changes no byte" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.props(PROPS)?
+        let rev = r.a.s.docs[0].buf.rev
+        r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, opt: true })
+        let seen: Vec<str> = []
+        while r.a.s.field is .Some(_) && seen.len() < 30 { seen.push(r.at_field()); r.key(.Tab, ui.Mods {}) }
+        assert seen == ["title/0", "done/0", "due/0", "tags/0", "tags/1", "tags/2", "names/0", "names/1", "names/2", "empty/0"]
+        assert r.at_field() == "page"
+        r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, opt: true })
+        let down: Vec<str> = []
+        for _ in 0..5 { r.key(.Down, ui.Mods {}); down.push(r.at_field()) }
+        assert down == ["done/0", "due/0", "tags/2", "names/2", "empty/0"]
+        r.key(.Tab, ui.Mods { shift: true })
+        assert r.at_field() == "names/2"
+        for _ in 0..12 { r.key(.Tab, ui.Mods { shift: true }) }
+        assert r.at_field() == "title/0"
+        r.key(.Enter, ui.Mods {})
+        assert r.at_field() == "page"
+        for (name, part, item) in [("title", Part.Value, 0u64), ("empty", Part.Blank, 0)] {
+            assert r.click_part(name, part, item) && r.at_field() == "$name/$item"
+            r.click(r.page().x + 200.0, r.page().y + 600.0)
+            assert r.at_field() == "page"
+        }
+        r.frames(60)
+        assert r.text() == PROPS && r.a.s.docs[0].buf.rev == rev && std.sys.Fs.read_text("${r.dir}/P.md")? == PROPS
+        r.sh.close()
+    }
+}
+
+test "clicks open a field, stay in it, and leave it for another control" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.props(PROPS.replace("Olá", "\"[[Two]]\""))?
+        // The left end of a chip is its text, the right end its ×.
+        let page = r.page()
+        let chip = r.a.s.docs[0].layout.lines[4].spots[0]
+        r.click(page.x + r.a.s.text_x(r.a.s.focus) + chip.x + 9.0, page.y + PAGE_TOP + r.a.s.docs[0].layout.tops[4] + 12.0)
+        assert chip.part is .Chip && r.at_field() == "tags/0"
+        assert r.click_part("tags", .Input, 0) && r.at_field() == "tags/0"
+        r.type("a")
+        // Above and to the left of the field, where nothing of it shows. What was typed counts too.
+        assert r.click_part("done", .Tick(false), 0) && r.at_field() == "page"
+        assert r.text().contains("done: true") && r.text().contains("tags: [aa, ")
+        // Other items of the same list, while one is added or cleared.
+        assert r.click_part("names", .More, 2)
+        r.type("Bia")
+        assert r.click_part("names", .Less, 0) && r.text().contains("names:\r\n  - Zé\r\n  - Bia\r\nempty")
+        r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, opt: true })
+        for _ in 0..3 { r.key(.Tab, ui.Mods {}) }
+        assert r.at_field() == "tags/0"
+        r.cmd('a')
+        r.key(.Backspace, ui.Mods {})
+        assert r.click_part("tags", .Less, 1) && r.text().contains("tags: []")
+        // Beside a link is the way to its field; on it, the link is followed.
+        assert r.click_part("title", .Value, 0) && r.at_field() == "title/0"
+        r.key(.Escape, ui.Mods {})
+        let link = r.a.s.docs[0].layout.lines[1].segs[1]
+        r.click(page.x + r.a.s.text_x(r.a.s.focus) + link.x + 5.0, page.y + PAGE_TOP + r.a.s.docs[0].layout.tops[1] + 12.0)
+        assert r.a.s.docs[r.a.s.cur].path == "Two.md"
+        r.sh.close()
+    }
+}
+
+test "values are edited with the keyboard alone" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.props(PROPS)?
+        r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, opt: true })
+        r.cmd('a')
+        r.type("a: b")
+        r.key(.Tab, ui.Mods {})
+        let want = PROPS.replace("Olá  #", "\"a: b\"  #")
+        assert r.text() == want && r.at_field() == "done/0"
+        r.key(.Space, ui.Mods {})
+        want = want.replace("false", "true")
+        assert r.text() == want && r.at_field() == "done/0"
+        r.type("x")
+        assert r.text() == want
+        r.key(.Tab, ui.Mods {})
+        // A day that does not exist keeps the field open.
+        r.cmd('a')
+        r.type("2026-02-30")
+        r.key(.Enter, ui.Mods {})
+        assert r.text() == want && r.at_field() == "due/0" && r.a.s.toast_bad
+        r.cmd('a')
+        r.type("2026-03-01")
+        r.key(.Down, ui.Mods { shift: true })
+        assert r.text() == want
+        r.key(.Tab, ui.Mods {})
+        want = want.replace("2026-12-31", "2026-02-28")
+        assert r.text() == want && r.at_field() == "tags/0"
+        // Clearing an item removes it, and the next one takes its place.
+        r.cmd('a')
+        r.key(.Backspace, ui.Mods {})
+        r.key(.Tab, ui.Mods {})
+        want = want.replace("[a, ", "[")
+        assert r.text() == want && r.at_field() == "tags/0"
+        r.key(.Tab, ui.Mods {})
+        r.key(.Backspace, ui.Mods {})
+        want = want.replace("[\"b c\"]", "[]")
+        assert r.text() == want && r.at_field() == "tags/0"
+        r.type("[[Two]]")
+        r.key(.Down, ui.Mods {})
+        want = want.replace("[]", "[\"[[Two]]\"]")
+        assert r.text() == want && r.at_field() == "names/2"
+        r.type("Bia")
+        r.key(.Tab, ui.Mods {})
+        want = want.replace("  - Zé", "  - Zé\r\n  - Bia")
+        assert r.text() == want && r.at_field() == "empty/0"
+        // Escape gives up what was typed.
+        r.type("nothing")
+        r.key(.Escape, ui.Mods {})
+        assert r.text() == want && r.at_field() == "page"
+        for _ in 0..8 { r.cmd('z') }
+        assert r.text() == PROPS
+        r.sh.close()
+    }
+}
+
+test "a property is added, in a note with some or with none" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.panel is .AddProp
+        r.type("tags")
+        r.key(.Enter, ui.Mods {})
+        assert r.text() == "---\ntags:\n---\nSecond note\n" && r.at_field() == "tags/0" && r.head().line == 3
+        r.type("x")
+        r.key(.Char { ch: 'a' }, ui.Mods { cmd: true, shift: true })
+        assert r.text() == "---\ntags: [x]\n---\nSecond note\n" && r.a.s.panel is .AddProp
+        r.type("tags")
+        assert r.a.s.items[0].to is .Info
+        r.type(" due: 2026-01-02")
+        assert r.a.s.items[0].detail == "Date" && r.a.s.items[0].label == "Add “tags due”"
+        r.key(.Enter, ui.Mods {})
+        assert r.text() == "---\ntags: [x]\ntags due: 2026-01-02\n---\nSecond note\n" && r.at_field() == "page"
+        assert r.click_part("", .New, 0) && r.a.s.panel is .AddProp
+        r.type("done")
+        r.key(.Enter, ui.Mods {})
+        r.type("true")
+        r.key(.Enter, ui.Mods {})
+        assert r.text().contains("done: true\n---") && r.click_part("done", .Tick(true), 0)
+        for _ in 0..6 { r.cmd('z') }
+        assert r.text() == "Second note\n"
+        r.sh.close()
+    }
+}
+
+test "text typed in a field is never lost" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let path = "${r.dir}/P.md"
+        // Autosave leaves the field alone; read-only mode, other tabs and quitting put it in the note.
+        for way in 0..5u64 {
+            r.props("---\ndue: 2026-12-31\n---\nx\n")?
+            r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, opt: true })
+            r.cmd('a')
+            r.type("soon")
+            r.frames(60)
+            assert r.at_field() == "due/0" && std.sys.Fs.read_text(path)?.contains("2026-12-31")
+            match way {
+                0 => r.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true })
+                1 => r.apply(.OpenNote(r.a.s.vault.find("Two.md") ?? 0))
+                2 => r.apply(.Quit)
+                3 => r.cmd('w')
+                _ => r.click(r.page().x + 200.0, r.page().y + 600.0)
+            }
+            r.frames(60)
+            assert r.a.s.field is .None && std.sys.Fs.read_text(path)? == "---\ndue: soon\n---\nx\n"
+            if way == 0 { assert r.a.s.vault.read_only; r.a.s.set_read_only(false) }
+            while r.a.s.docs.len() > 0 { r.apply(.CloseTab(0)) }
+        }
+        // A change on disk asks, and both versions can be kept.
+        r.props("---\na: b\n---\nx\n")?
+        r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, opt: true })
+        r.type("mine")
+        std.sys.write_text(path, "---\nc: d\n---\ntheirs\n")?
+        r.a.s.disk_changed()
+        assert r.a.s.docs[r.a.s.cur].conflict && r.at_field() == "a/0"
+        r.apply(.KeepBoth(r.a.s.cur))
+        assert std.sys.Fs.read_text(path)?.contains("theirs") && std.sys.Fs.read_text("${r.dir}/P (my copy).md")?.contains("mine")
+        // A field nobody typed in gives way.
+        r.a.s.open_note("P.md", .None)
+        r.send_tick()
+        r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.field is .Some(_)
+        std.sys.write_text(path, "---\nz: 1\n---\nagain\n")?
+        r.a.s.disk_changed()
+        r.send_tick()
+        assert r.at_field() == "page" && r.text() == "---\nz: 1\n---\nagain\n"
+        r.sh.close()
+    }
+}
+
+test "read-only mode refuses every change to a property" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.props(PROPS)?
+        r.a.s.set_read_only(true)
+        r.send_tick()
+        for (name, part, item) in [("done", Part.Tick(false), 0u64), ("due", Part.Later, 0), ("due", Part.Earlier, 0), ("tags", Part.Less, 0), ("names", Part.Less, 1), ("tags", Part.More, 2), ("empty", Part.Blank, 0), ("", Part.New, 0)] {
+            r.a.s.toast = ""
+            assert r.click_part(name, part, item)
+            assert r.text() == PROPS && r.a.s.field is .None && r.a.s.panel is .None && r.a.s.toast == READ_ONLY
+        }
+        for edit in [true, false] {
+            r.a.s.toast = ""
+            r.key(.Char { ch: if edit { 'p' } else { 'a' } }, ui.Mods { cmd: true, opt: edit, shift: !edit })
+            assert r.text() == PROPS && r.a.s.field is .None && r.a.s.panel is .None && r.a.s.toast == READ_ONLY
+        }
+        // A value can still be reached, to copy from it.
+        assert r.click_part("title", .Value, 0) && r.a.s.field is .None && r.head().line == 1
+        r.sh.close()
+    }
+}
+
+test "a template's properties show as fields and leave in one step" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        std.sys.Fs.make_dir_all("${r.dir}/Templates")?
+        std.sys.write_text("${r.dir}/Templates/T.md", "---\ndue: {{date}}\ndone: false\n---\n")?
+        r.a.s.disk_changed()
+        r.a.s.clock = clock_at("2026-12-30T12:00:00Z", 0)?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.key(.Char { ch: 'i' }, ui.Mods { cmd: true, shift: true })
+        r.key(.Enter, ui.Mods {})
+        assert r.text() == "---\ndue: 2026-12-30\ndone: false\n---\nSecond note\n"
+        assert r.a.s.docs[0].layout.props[0].kind is .Date && r.a.s.docs[0].layout.props[1].kind is .Check
+        assert r.click_part("done", .Tick(false), 0) && r.text().contains("done: true")
+        r.cmd('z')
+        r.cmd('z')
+        assert r.text() == "Second note\n" && r.a.s.docs[0].layout.props.is_empty()
+        r.sh.close()
+    }
+}
+
+test "random use of the fields changes only the properties, and undo brings back every byte" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.props(PROPS)?
+        let seed: u64 = 0x2545F4914F6CDD1D
+        let bits = ["a", "true", ": ", " #", "\"", "'", "[[", "]", "日本", "2026-01-02", ",", "-", " "]
+        let keys: [ui.KeyIn; 8] = [.Tab, .Down, .Up, .Enter, .Backspace, .Space, .Escape, .Left]
+        for step in 0..700u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let dice = seed >> 24
+            let n = (dice >> 8) % 1000
+            if r.a.s.field is .None { r.key(.Char { ch: 'p' }, ui.Mods { cmd: true, opt: true }) }
+            if r.a.s.panel != .None { r.key(.Escape, ui.Mods {}); continue }
+            match dice % 6 {
+                0 | 1 => r.type(bits[n % bits.len()])
+                2 | 3 | 4 => r.key(keys[n % keys.len()], ui.Mods { shift: dice % 5 == 0 })
+                _ => {
+                    let page = r.page()
+                    r.click(page.x + r.a.s.text_x(r.a.s.focus) + n.to_f32() * 0.4, page.y + PAGE_TOP + ((dice >> 20) % 200).to_f32() + 34.0)
+                    // The caret in the raw text is another way to edit, tried elsewhere.
+                }
+            }
+            if r.a.s.docs[r.a.s.cur].path != "P.md" { r.a.s.open_note("P.md", .None); r.send_tick() }
+            if step % 50 == 49 { r.key(.Escape, ui.Mods {}); r.key(.Escape, ui.Mods {}) }
+            assert r.text().ends_with("---\r\n# Body\r\nlast") && r.text().contains("raw: {x: 1}\r\n") && r.text().starts_with("---\r\ntitle:")
+        }
+        if r.a.s.field is .Some(_) { r.key(.Escape, ui.Mods {}) }
+        for _ in 0..700 { r.apply(.Run(.Undo)) }
+        assert r.text() == PROPS
+        r.sh.close()
+    }
+}

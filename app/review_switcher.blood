@@ -1,0 +1,106 @@
+namespace app
+
+fn ReviewDesk.match_choices(mut d: ReviewDesk) {
+    d.previous_query = d.typed.clone()
+    d.matches.clear()
+    d.choice = 0
+    let words = core.vault.bare(d.typed).split(" ")
+    let trees: Set<str> = Set.new()
+    for c in d.choices {
+        if c.query.scope == "tree" { let _ = trees.insert(c.name.clone()) }
+    }
+    if words.contains("branch") { d.commits = true }
+    else if words.contains("worktree") { d.commits = false }
+    let disk = !d.commits
+    for i in 0..d.choices.len() {
+        let c = d.choices[i]
+        if c.query.scope == "tree" {
+            if !disk { continue }
+        } else if disk && trees.contains(c.name) { continue }
+        // The caption can also name a comparison base. Only search the destination.
+        let kind = if c.query.scope == "tree" { "worktree ${c.query.base}" } else { "branch" }
+        let label = core.vault.bare("$kind ${c.name} ${c.revision}")
+        let hit = for word in words { if !label.contains(word) { break false } } else { true }
+        if hit { d.matches.push(i) }
+    }
+}
+
+fn review_drop(s: State, p: Palette, key: str, title: str, on: bool, action: str, mut v: ui.View<Msg>) {
+    let ink = if on { p.accent } else { p.text }
+    let chip = v.style(ui.Style { bg: .Some(if on { p.bg.over_srgb(p.accent, 0.13) } else { ui.Color.clear() }),
+        hover_bg: .Some(p.active), radius: 7.0, pad: ui.Insets.xy(9.0, 6.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0, style: chip }) { mut v =>
+        label(mut v, "caption", title, 12.5, ui.FACE_MEDIUM, ink)
+        v.system_symbol("icon", "chevron.down", 12.0, 9.0, 2, .Color { color: ink })
+    }
+    v.on_click(.Changes(.Menu(action.clone())))
+    tip(mut v, s, title, if action == "branches" { "B" } else { "" })
+    v.describe_label(title)
+}
+
+fn review_switcher(s: State, p: Palette, d: ReviewDesk, width: f32, mut v: ui.View<Msg>) {
+    let w = ui.Sizing.Fixed { pt: width }
+    v.row("contents", ui.Box { w, h: .Fixed { pt: 44.0 }, align: .Center }) { mut v =>
+        let disk = !d.commits
+        review_chip(p, "disk", "Include local edits", disk, .Commits(false), mut v)
+        review_chip(p, "commits", "Commits only", !disk, .Commits(true), mut v)
+    }
+    if d.loading || d.matches.is_empty() {
+        let text = if d.loading { "Reading local branches…" } else if d.choices.is_empty() { "No local branches or worktrees available" } else { "No matches" }
+        label(mut v, "empty", text, 14.0, ui.FACE_MEDIUM, p.muted)
+        return
+    }
+    let n = std.num.min(d.matches.len(), std.num.max(1, (std.num.max(58.0, s.win_h - 340.0) / 58.0).to_u64()))
+    let start = std.num.min(d.matches.len() - n, d.choice - std.num.min(d.choice, n / 2))
+    for k in start..start + n {
+        let index = d.matches[k]
+        let item = d.choices[index]
+        let selected = k == d.choice
+        let detail = item.detail.clone()
+        if item.query.scope == "tree" {
+            let at = item.query.base
+            let parent = std.path.parent(at) ?? ""
+            let short = "…/${std.path.file_name(parent) ?? ""}/${std.path.file_name(at) ?? ""}"
+            detail = detail.replace(at, short)
+        }
+        let st = v.style(ui.Style { bg: .Some(if selected { p.bg.over_srgb(p.accent, 0.12) } else { ui.Color.clear() }),
+            hover_bg: .Some(p.hover), radius: 9.0, pad: ui.Insets.xy(12.0, 4.0) })
+        v.row_at("suggestion", k, ui.Box { w, h: .Fixed { pt: 58.0 }, align: .Center, gap: 10.0, style: st }) { mut v =>
+            v.system_symbol("icon", if item.query.scope == "tree" { "folder" } else { "point.3.connected.trianglepath.dotted" },
+                20.0, 15.0, 1, .Color { color: if selected { p.accent } else { p.muted } })
+            v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                fitted(mut v, "ref", core.review.visible(item.name), .Fill, 14.0, ui.FACE_SEMIBOLD, p.text)
+                fitted(mut v, "side", core.review.visible(detail), .Fill, 12.0, ui.FACE_REGULAR, p.muted)
+            }
+            on_press_named(mut v, s, .Changes(.PickBranch(index)), item.detail, "")
+            if selected { review_chip(p, "select", "Review", true, .PickBranch(index), mut v) }
+            review_chip(p, "visit", "Open…", false, .PrepareVisit(index), mut v)
+        }
+    }
+    fitted(mut v, "hint", "↑ ↓   Choose    ·    Return   Review    ·    Open…   Switch workspace", w, 12.0, ui.FACE_MEDIUM, p.muted)
+}
+
+fn review_confirm(p: Palette, d: ReviewDesk, width: f32, mut v: ui.View<Msg>) {
+    let w = ui.Sizing.Fixed { pt: width }
+    if d.choice >= d.choices.len() { return }
+    let item = d.choices[d.choice]
+    let tree = item.query.scope == "tree"
+    let path = if tree { item.query.base.clone() } else { item.query.root.clone() }
+    fitted(mut v, "name", core.review.visible(item.name), w, 18.0, ui.FACE_SEMIBOLD, p.accent)
+    fitted(mut v, "dir", core.review.visible(path), w, 12.0, ui.FACE_REGULAR, p.muted)
+    let sha = if item.revision.len() >= 8 { item.revision[..8].clone() } else { "" }
+    fitted(mut v, "revision", "Revision  $sha", w, 12.0, ui.FACE_MEDIUM, p.muted)
+    let detail = if tree { "Open the existing worktree in its own workspace." } else { "Create a private local checkout in application support." }
+    fitted(mut v, "about", detail, w, 14.0, ui.FACE_REGULAR, p.text)
+    fitted(mut v, "back", "Your current files stay in place. Return with ⌃⌘O.", w, 14.0, ui.FACE_REGULAR, p.text)
+    if !tree { fitted(mut v, "private", "This copy stays on this Mac and has no remote.", w, 14.0, ui.FACE_REGULAR, p.text) }
+    if !tree { fitted(mut v, "history", "Includes the branch history. Opens read-only.", w, 14.0, ui.FACE_REGULAR, p.muted) }
+    v.row("buttons", ui.Box { w, h: .Fixed { pt: 64.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        v.space()
+        if d.menu == "visiting" { label(mut v, "progress", "Opening workspace…", 14.0, ui.FACE_MEDIUM, p.muted) }
+        else {
+            review_chip(p, "no", "Cancel", false, .Escape, mut v)
+            review_chip(p, "yes", if tree { "Open worktree" } else { "Create local checkout" }, true, .Visit, mut v)
+        }
+    }
+}

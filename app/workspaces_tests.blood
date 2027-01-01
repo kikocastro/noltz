@@ -1,0 +1,624 @@
+/// Workspaces: the file they are kept in, going from one to another, and what must never happen on the way.
+namespace app
+
+/// What Noltz wrote before there were workspaces.
+const OLD_FILE: str = "root /tmp/my notes\nlook dark\nzoom 18\nfont serif\nprops folded\nmode read-only\nlist stays\nside backlinks open\ncur 1\nwidth 80\nrecent Bold\nrecent Open today's note\ntab One.md\nat 0 0 front\ntab Pasta/Ação.md\nat 1 0 front\nfolds One.md\nfold 0 7\n"
+
+/// Two folders beside each other, `a` open. `b` is another workspace.
+struct Two { r: Rig, a: str, b: str }
+
+fn two_folders(dir: str) -> Two needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    let (a, b) = ("$dir/work", "$dir/home")
+    std.sys.Fs.make_dir_all("$b/Casa")?
+    std.sys.write_text("$b/Olá.md", "# Olá\n\nem casa\n")?
+    std.sys.write_text("$b/Casa/List.md", "milk\n")?
+    std.sys.Fs.make_dir_all(a)?
+    let r = Rig.open(a)?
+    r.a.s.spaces.list.push(Workspace { name: "Home", was: Session { root: b.clone() } })
+    r.send_tick()
+    Two { r: move r, a, b }
+}
+
+fn Rig.spaces(mut r: Rig) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } { r.key(.Char { ch: 'o' }, ui.Mods { cmd: true, ctrl: true }) }
+
+/// Goes to a workspace with the keys that a person would use.
+fn Rig.go_space(mut r: Rig, name: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.spaces()
+    r.type(name)
+    r.plain(.Enter)
+}
+
+fn Rig.names(r: Rig) -> Vec<str> { [w.name.clone() for w in r.a.s.spaces.list] }
+
+fn Rig.rows(r: Rig) -> Vec<str> { [i.label.clone() for i in r.a.s.items] }
+
+/// Runs a command by typing its name in ⌘P.
+fn Rig.by_name(mut r: Rig, name: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.cmd('p')
+    r.type(name)
+    r.plain(.Enter)
+}
+
+/// Types over what is in the field of a panel.
+fn Rig.retype(mut r: Rig, text: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.cmd('a')
+    r.type(text)
+}
+
+test "the session of before becomes the first workspace, with all its tabs" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = "${t.path()}/support"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/session", OLD_FILE)?
+        let a = Spaces.load_from(dir)
+        assert a.list.len() == 1 && a.list[0].name == "my notes" && a.recent == ["Bold", "Open today's note"]
+        let was = a.list[0].was.clone()
+        assert was.root == "/tmp/my notes" && was.look == .Dark && was.zoom == 18.0 && was.font == .Serif && !was.props && was.read_only && !was.follow && was.width == .Some(80)
+        assert was.aside && was.aside_tab is .Links && was.cur == 1 && was.sidebar
+        assert was.tabs.len() == 2 && was.tabs[1].path == "Pasta/Ação.md" && was.tabs[1].col == 1 && was.tabs[0].front && was.tabs[1].front
+        assert was.folds.len() == 1 && was.folds[0].folds == [Fold { line: 0, mark: 7 }]
+        // From then on there is a file of its own, and the old one stays as it was.
+        a.store_in(dir)?
+        assert std.sys.Fs.read_text("$dir/session")? == OLD_FILE
+        std.sys.write_text("$dir/session", "root /elsewhere\n")?
+        let b = Spaces.load_from(dir)
+        assert b.list.len() == 1 && b.list[0].was.root == "/tmp/my notes" && b.list[0].was.tabs.len() == 2 && b.recent == a.recent
+    }
+}
+
+test "the tabs of the session of before open again" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let a = Spaces.decode(OLD_FILE.replace("/tmp/my notes", r.dir))
+        let .Some(v) = a.open_first() else { assert false; return }
+        r.a.s = State.start(move v, move a, false)
+        r.send_tick()
+        assert r.a.s.docs.len() == 2 && r.a.s.cols.len() == 2 && r.a.s.docs[r.a.s.cur].path == "Pasta/Ação.md"
+        assert r.a.s.vault.read_only && r.a.s.zoom == 18.0 && !r.a.s.show_props && r.a.s.recent == [Cmd.Bold, .OpenToday]
+        r.sh.close()
+    }
+}
+
+test "a damaged file of workspaces loses as little as it can" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = t.path()
+        assert Spaces.load_from("$dir/none").list.is_empty()
+        for bad in ["", "\n\n", "nonsense\ntab x.md\nat 9\n"] {
+            std.sys.write_text("$dir/session", bad)?
+            assert Spaces.load_from(dir).list.is_empty()
+        }
+        // One line that is no text does not take the others along.
+        let bytes: Vec<u8> = []
+        bytes.push_str("workspace Work\nroot /tmp/w\nmode read-only\ntab One.md\nat x y\nzoom huge\nworkspace \nroot /tmp/h\ntab Two.md\nworkspace Lost\ntab Three.md\nworkspace Work\nroot /tmp/x\nlook ")
+        bytes.push(0xFF)
+        std.sys.Fs.write_atomic("$dir/workspaces", bytes)?
+        let a = Spaces.load_from(dir)
+        assert [w.name.clone() for w in a.list] == ["Work", "h", "Lost", "Work 2"]
+        assert a.list[0].was.read_only && a.list[0].was.tabs.len() == 1 && a.list[0].was.zoom == 16.0
+        assert a.list[2].was.root.is_empty() && a.list[2].was.tabs.len() == 1
+        assert std.sys.Fs.read("$dir/workspaces.damaged")? == bytes
+        // With nothing in it to use, the old session still counts, and the damaged file is kept.
+        std.sys.write_text("$dir/session", OLD_FILE)?
+        std.sys.write_text("$dir/workspaces", "?????")?
+        assert Spaces.load_from(dir).list[0].name == "my notes"
+        assert std.sys.Fs.read_text("$dir/workspaces.damaged")? == "?????"
+    }
+}
+
+test "workspaces survive a round trip" {
+    let a = Spaces { recent: ["Bold"], list: [
+        Workspace { name: "Trabalho não", was: Session { root: "/tmp/a", read_only: true, tabs: [SavedTab { path: "a.md", caret: .Some((1, 2)) }] } }
+        Workspace { name: "Home", was: Session { root: "/tmp/a", zoom: 20.0, sidebar: false } }
+    ] }
+    let b = Spaces.decode(a.encode())
+    assert b.encode() == a.encode() && b.list.len() == 2 && b.recent == ["Bold"]
+    assert b.list[0].name == "Trabalho não" && b.list[0].was.read_only && b.list[0].was.tabs[0].caret == .Some((1, 2))
+    assert b.list[1].was.root == "/tmp/a" && !b.list[1].was.read_only && b.list[1].was.zoom == 20.0 && !b.list[1].was.sidebar && b.list[1].was.tabs.is_empty()
+}
+
+test "switching brings back tabs, panes, caret, scroll and settings" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let two = two_folders(t.path())?
+        // Lines of very different heights, above and below.
+        let long = "---\ntag: x\n---\n"
+        for n in 0..300u64 {
+            long.push(if n % 9 == 0 { "## Part $n\n" } else if n % 4 == 0 { "\n" } else if n % 7 == 0 { "- [ ] task\n" } else { "word $n " })
+            if n % 4 != 0 && n % 9 != 0 && n % 7 != 0 { for _ in 0..n % 60 { long.push("and some more ") }; long.push("\n") }
+        }
+        std.sys.write_text("${two.a}/Long.md", long)?
+        two.r.a.s.disk_changed()
+        two.r.a.s.open_note("Two.md", .None)
+        two.r.a.s.open_note("Long.md", .None)
+        two.r.send_tick()
+        let _ = two.r.a.s.split(false)
+        two.r.a.s.open_note("Pasta/Ação.md", .None)
+        two.r.send_tick()
+        let left = two.r.a.s.cols[0].panes[0].id
+        two.r.a.s.focus_pane(left)
+        let d = two.r.a.s.cur
+        assert two.r.a.s.docs[d].path == "Long.md"
+        two.r.a.s.docs[d].buf.set_caret(core.buffer.Pos { line: 150, col: 8 }, false)
+        two.r.a.s.reveal(true)
+        two.r.frames(2)
+        two.r.apply(.Scroll { pane: left, by: 133.0 })
+        two.r.cmd('=')
+        two.r.apply(.Run(.ToggleTheme))
+        two.r.frames(2)
+        let view = two.r.a.s.view_of(d)
+        let look = two.r.a.s.look
+        assert view is .Some(_)
+        let list = two.r.a.s.open_folders.contains("Pasta/")
+        two.r.go_space("home")
+        assert two.r.a.s.vault.root == two.b && two.r.a.s.docs.is_empty() && two.r.a.s.cols.len() == 1 && two.r.a.s.zoom == 16.0 && two.r.a.s.look is .System
+        assert two.r.names() == ["Home", "work"] && two.r.where_keys() == "files"
+        two.r.cmd('\\')
+        two.r.a.s.open_note("Olá.md", .None)
+        two.r.send_tick()
+        assert two.r.where_keys() == "page"
+        // The one used before is first, so Enter alone goes back.
+        two.r.spaces()
+        assert two.r.rows()[0] == "work" && two.r.a.s.pick == 0
+        two.r.plain(.Enter)
+        assert two.r.names() == ["work", "Home"] && two.r.a.s.vault.root == two.a
+        assert [x.path.clone() for x in two.r.a.s.docs] == ["Two.md", "Long.md", "Pasta/Ação.md"] && two.r.a.s.cols.len() == 2
+        assert two.r.a.s.docs[two.r.a.s.cur].path == "Long.md" && two.r.head() == (core.buffer.Pos { line: 150, col: 8 })
+        assert two.r.a.s.zoom == 17.0 && two.r.a.s.look == look && two.r.a.s.sidebar && two.r.a.s.open_folders.contains("Pasta/") == list
+        assert two.r.where_keys() == "page"
+        let now = two.r.a.s.view_of(two.r.a.s.cur)
+        if view is .Some((n, y)) && now is .Some((m, z)) { assert "$m ${(z - y).abs() < 1.5} $z" == "$n true $z" } else { assert false }
+        two.r.type("x")
+        assert two.r.a.s.docs[two.r.a.s.cur].dirty()
+        two.r.go_space("home")
+        assert !two.r.a.s.sidebar && two.r.a.s.docs.len() == 1 && two.r.a.s.docs[0].path == "Olá.md"
+        two.r.sh.close()
+    }
+}
+
+test "notes are saved before switching, and one that can't be saved keeps the workspace" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let two = two_folders(t.path())?
+        two.r.two()
+        two.r.type("mine ")
+        assert two.r.a.s.docs[two.r.a.s.cur].dirty()
+        two.r.go_space("home")
+        assert two.r.a.s.vault.root == two.b && std.sys.Fs.read_text("${two.a}/One.md")?.contains("mine ")
+        two.r.go_space("work")
+        two.r.type("more ")
+        // Another program writes to it just before.
+        std.sys.write_text("${two.a}/One.md", "theirs\n")?
+        two.r.a.s.show(0)
+        two.r.a.s.after_switch()
+        two.r.go_space("home")
+        assert two.r.a.s.vault.root == two.a && two.r.names()[0] == "work" && two.r.a.s.toast_bad && two.r.a.s.toast.contains("could not be saved")
+        assert two.r.a.s.docs[two.r.a.s.cur].path == "One.md" && two.r.text().contains("more ") && two.r.where_keys() == "page"
+        assert std.sys.Fs.read_text("${two.a}/One.md")? == "theirs\n"
+        // Neither do the others leave it: a new one, Open folder…, deleting this one.
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([two.b.clone()]))
+        two.r.apply(.Run(.OpenVault))
+        two.r.a.s.subject = "work"
+        two.r.a.s.pick_space(.Here, "Third")
+        two.r.a.s.subject = "work"
+        two.r.a.s.pick_space(.Drop, "")
+        assert two.r.a.s.vault.root == two.a && two.r.names() == ["work", "Home"] && two.r.text().contains("more ")
+        two.r.sh.close()
+    }
+}
+
+test "a missing folder is said, keeps its workspace, and can be found" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let two = two_folders(t.path())?
+        two.r.a.s.open_note("One.md", .None)
+        two.r.send_tick()
+        two.r.a.s.spaces.list[1].was.tabs = [SavedTab { path: "Olá.md" }]
+        two.r.a.s.spaces.list[1].was.read_only = true
+        std.sys.Fs.rename(two.b, "${two.b}-moved")?
+        two.r.go_space("home")
+        assert two.r.a.s.panel is .FindSpace && two.r.rows()[0] == "Find the folder of “Home”…" && two.r.where_keys() == "query"
+        assert two.r.a.s.vault.root == two.a && two.r.names() == ["work", "Home"]
+        // Escape goes back to the list, as it was, and then to the page.
+        two.r.plain(.Escape)
+        assert two.r.a.s.panel is .Spaces && two.r.a.s.query == "home"
+        two.r.plain(.Enter)
+        // Nothing is picked in the window of macOS.
+        two.r.plain(.Enter)
+        assert two.r.a.s.panel is .FindSpace && two.r.where_keys() == "query"
+        // A folder without any of its notes is not it.
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([two.a.clone()]))
+        two.r.plain(.Enter)
+        assert two.r.a.s.panel is .FindSpace && two.r.a.s.toast_bad && two.r.a.s.spaces.list[1].was.root == two.b
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["${two.b}-moved"]))
+        two.r.plain(.Enter)
+        assert two.r.names() == ["Home", "work"] && two.r.a.s.vault.root == "${two.b}-moved" && two.r.a.s.docs[0].path == "Olá.md" && two.r.a.s.vault.read_only
+        assert two.r.a.s.panel is .None && two.r.where_keys() == "page"
+        two.r.sh.close()
+    }
+}
+
+test "read-only mode is never turned off by switching" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let two = two_folders(t.path())?
+        // The same folder by another way, one inside it, and one that has nothing to do with it.
+        std.sys.Fs.symlink(two.a, "${t.path()}/link")?
+        for (name, root) in [("Link", "${t.path()}/link"), ("Inside", "${two.a}/Pasta")] { two.r.a.s.spaces.list.push(Workspace { name: name.clone(), was: Session { root: root.clone() } }) }
+        two.r.a.s.open_note("One.md", .None)
+        two.r.send_tick()
+        let before = std.sys.Fs.read_text("${two.a}/One.md")?
+        two.r.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true })
+        assert two.r.a.s.vault.read_only
+        for name in ["link", "inside", "work"] {
+            two.r.go_space(name)
+            assert "$name ${two.r.a.s.vault.read_only}" == "$name true"
+        }
+        assert two.r.a.s.docs[0].path == "One.md"
+        two.r.type("x")
+        two.r.frames(60)
+        assert std.sys.Fs.read_text("${two.a}/One.md")? == before
+        // Each folder has its own mode.
+        two.r.go_space("home")
+        assert !two.r.a.s.vault.read_only
+        // Turned off by hand in one, the other that has it on still counts.
+        two.r.go_space("link")
+        two.r.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true })
+        assert !two.r.a.s.vault.read_only
+        two.r.go_space("work")
+        assert two.r.a.s.vault.read_only
+        // Also when the one that has it on is deleted.
+        two.r.a.s.spaces.list.retain { w => w.name != "Inside" }
+        two.r.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true })
+        two.r.go_space("home")
+        for w in two.r.a.s.spaces.list { assert "${w.name} ${w.was.read_only}" == "${w.name} false" }
+        for i in 0..two.r.a.s.spaces.list.len() { if two.r.a.s.spaces.list[i].name == "Link" { two.r.a.s.spaces.list[i].was.read_only = true } }
+        two.r.a.s.subject = "Link"
+        two.r.a.s.pick_space(.Drop, "")
+        assert two.r.names() == ["Home", "work"]
+        two.r.go_space("work")
+        assert two.r.a.s.vault.read_only
+        // A new workspace and Open folder… take it along.
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["${two.b}/Casa"]))
+        two.r.apply(.Run(.OpenVault))
+        assert two.r.names()[0] == "Casa" && two.r.a.s.vault.read_only
+        two.r.sh.close()
+    }
+}
+
+test "nothing that was going on in the old workspace reaches the new one" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let two = two_folders(t.path())?
+        // The other has a note of the same name.
+        std.sys.write_text("${two.b}/Two.md", "at home\n")?
+        two.r.a.s.clock = clock_at("2026-12-31T12:00:00Z", 0)?
+        two.r.a.s.open_note("Two.md", .None)
+        two.r.send_tick()
+        two.r.rename("Three")
+        // The link to it in One.md is shown first.
+        two.r.plain(.Enter)
+        assert two.r.a.s.undo is .Some(_) && two.r.a.s.toast_undo
+        // An image still being decoded.
+        let job = Job { epoch: 0, id: 0, dir: two.a.clone(), path: "p.png", w: 1, h: 1, turn: 1 }
+        two.r.a.s.pics.busy = 1
+        let old = two.r.a.s.docs[0].id
+        // A line typed in the small window keeps both.
+        two.r.a.s.capture_route = .Some("Private")
+        two.r.a.s.capture_msg(.Open)
+        two.r.a.s.capture_msg(.Text("for work"))
+        two.r.go_space("home")
+        assert two.r.a.s.vault.root == two.a && two.r.a.s.toast_bad && two.r.a.s.capture is .Some(c) && c.text == "for work"
+        two.r.a.s.capture_msg(.Text(" "))
+        two.r.go_space("home")
+        assert two.r.a.s.vault.root == two.b && two.r.a.s.capture is .None && !two.r.a.s.toast_undo
+        two.r.undo_file()
+        assert two.r.a.s.toast.contains("There is no rename") && two.r.file("Three.md") == "Second note\n"
+        assert std.sys.Fs.read_text("${two.b}/Two.md")? == "at home\n" && !(std.sys.Fs.exists("${two.b}/Three.md")?)
+        assert !two.r.a.s.pics.finish(Decoded { epoch: job.epoch, id: job.id, w: 1, h: 1, pixels: [0, 0, 0, 0] }) && two.r.a.s.pics.busy == 0 && two.r.a.s.pics.items.is_empty()
+        two.r.a.s.open_note("Two.md", .None)
+        assert two.r.a.s.docs[0].id > old && two.r.a.s.back.is_empty() && two.r.a.s.closed.is_empty()
+        // Capture configuration never follows across workspaces. Choose daily here.
+        assert two.r.a.s.capture_route is .None
+        two.r.a.s.capture_msg(.Open)
+        two.r.a.s.capture_msg(.Text("for home"))
+        two.r.a.s.capture_msg(.Add)
+        two.r.a.s.capture_msg(.Add)
+        assert two.r.a.s.capture_route == .Some("")
+        two.r.a.s.capture_msg(.Add)
+        assert std.sys.Fs.read_text("${two.b}/Daily/2026-12-31.md")?.contains("for home") && !(std.sys.Fs.exists("${two.a}/Daily")?)
+        two.r.sh.close()
+    }
+}
+
+test "the folder that is watched follows the workspace" {
+    provide { Real, std.sys.Clock.Live, std.os.Libc, MacFolder } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let two = two_folders(t.path())?
+        let w = Watcher { events: false }
+        defer Watcher.close(move w)
+        w.turn(mut two.r.a.s, true, 0)
+        assert w.dir == two.r.a.s.vault.folder()
+        two.r.go_space("home")
+        std.sys.write_text("${two.a}/Late.md", "work\n")?
+        std.sys.write_text("${two.b}/Late.md", "home\n")?
+        w.turn(mut two.r.a.s, true, 0)
+        assert w.dir == two.r.a.s.vault.folder() && w.dir.ends_with("/home")
+        two.r.a.s.open_note("Late.md", .None)
+        assert two.r.text() == "home\n"
+        two.r.sh.close()
+    }
+}
+
+test "workspaces are made, renamed, duplicated and deleted from the list" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let two = two_folders(t.path())?
+        let files = all_files(two.a)?
+        two.r.two()
+        // How properties start goes along to a new workspace, and what was chosen in one note does not, as with folds.
+        two.r.a.s.start_props(false)
+        two.r.a.s.folds.push(NoteFolds { path: "Pasta/Ação.md", props: .Some(true) })
+        // A new one with this folder, by typing a name that no other has.
+        two.r.go_space("Garden")
+        assert two.r.a.s.panel is .NameSpace && two.r.a.s.query == "Garden" && two.r.where_keys() == "query"
+        two.r.plain(.Escape)
+        assert two.r.a.s.panel is .Spaces && two.r.a.s.query == "Garden"
+        two.r.plain(.Enter)
+        two.r.plain(.Down)
+        two.r.plain(.Enter)
+        assert two.r.names() == ["Garden", "work", "Home"] && two.r.a.s.docs.is_empty() && two.r.a.s.vault.root == two.a
+        assert !two.r.a.s.show_props && two.r.a.s.folds.is_empty()
+        // Another, with a folder to choose. A name in use is refused.
+        two.r.by_name("new workspace")
+        two.r.type("HOME")
+        assert two.r.rows() == ["There is already a workspace called “HOME”"]
+        two.r.plain(.Enter)
+        assert two.r.a.s.panel is .NameSpace
+        two.r.retype("House")
+        two.r.plain(.Enter)
+        assert two.r.a.s.panel is .NameSpace && two.r.a.s.query == "House" && two.r.names().len() == 3
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([two.b.clone()]))
+        two.r.plain(.Enter)
+        assert two.r.names() == ["House", "Garden", "work", "Home"] && two.r.a.s.vault.root == two.b
+        // Rename one that is not in use: which, then its name.
+        two.r.spaces()
+        two.r.type("rename")
+        two.r.plain(.Enter)
+        assert two.r.a.s.panel is .WhichSpace && two.r.where_keys() == "query"
+        two.r.type("gard")
+        two.r.plain(.Enter)
+        assert two.r.a.s.panel is .NameSpace && two.r.a.s.query == "Garden"
+        two.r.plain(.Escape)
+        assert two.r.a.s.panel is .WhichSpace && two.r.a.s.query == "gard"
+        two.r.plain(.Enter)
+        two.r.retype("  Horta   da avó ")
+        two.r.plain(.Enter)
+        assert two.r.names() == ["House", "Horta da avó", "work", "Home"] && two.r.a.s.panel is .None && two.r.where_keys() == "files"
+        // Duplicate it with its tabs.
+        two.r.spaces()
+        two.r.type("dupl")
+        two.r.plain(.Enter)
+        two.r.type("work")
+        two.r.plain(.Enter)
+        assert two.r.a.s.query == "work 2"
+        two.r.plain(.Enter)
+        assert two.r.names() == ["House", "work 2", "Horta da avó", "work", "Home"]
+        two.r.spaces()
+        two.r.plain(.Enter)
+        assert two.r.names()[0] == "work 2" && two.r.a.s.docs.len() == 2
+        assert !two.r.a.s.show_props && two.r.a.s.take_folds("Pasta/Ação.md").props == .Some(true)
+        // Delete the one in use, then another with the shortcut for notes.
+        two.r.by_name("delete workspace")
+        assert two.r.a.s.panel is .DropSpace && two.r.rows()[0] == "Delete the workspace “work 2”"
+        two.r.plain(.Enter)
+        assert two.r.names() == ["House", "Horta da avó", "work", "Home"] && two.r.a.s.vault.root == two.b
+        two.r.spaces()
+        two.r.type("horta")
+        two.r.key(.Backspace, ui.Mods { cmd: true, shift: true })
+        assert two.r.a.s.panel is .DropSpace && two.r.a.s.subject == "Horta da avó"
+        two.r.plain(.Enter)
+        assert two.r.names() == ["House", "work", "Home"]
+        // ⌘P in the list is about the one that is picked.
+        two.r.spaces()
+        two.r.type("work")
+        two.r.by_name("rename workspace")
+        assert two.r.a.s.panel is .NameSpace && two.r.a.s.subject == "work"
+        for _ in 0..3u64 { two.r.plain(.Escape) }
+        assert two.r.a.s.panel is .None
+        two.r.by_name("rename workspace")
+        assert two.r.a.s.subject == "House"
+        two.r.plain(.Escape)
+        two.r.plain(.Escape)
+        for name in ["work", "House"] { two.r.a.s.subject = name.clone(); two.r.a.s.pick_space(.Drop, "") }
+        assert two.r.names() == ["Home"]
+        two.r.by_name("delete workspace")
+        assert two.r.a.s.panel is .None && two.r.names() == ["Home"] && two.r.a.s.toast == "This is the only workspace"
+        assert all_files(two.a)? == files
+        two.r.sh.close()
+    }
+}
+
+test "deleting the one in use goes past a missing folder, and stays if there is no other" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let two = two_folders(t.path())?
+        two.r.a.s.spaces.list[1].was.root = "${two.b}/gone"
+        two.r.a.s.subject = "work"
+        two.r.a.s.pick_space(.Drop, "")
+        assert two.r.names() == ["work", "Home"] && two.r.a.s.toast_bad
+        two.r.a.s.spaces.list.push(Workspace { name: "Third", was: Session { root: two.b.clone() } })
+        two.r.a.s.subject = "work"
+        two.r.a.s.pick_space(.Drop, "")
+        assert two.r.names() == ["Third", "Home"] && two.r.a.s.vault.root == two.b
+        two.r.sh.close()
+    }
+}
+
+test "the name over the file list opens the list, and the keyboard goes back" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let two = two_folders(t.path())?
+        two.r.two()
+        let at = two.r.w.rect_of(ui.key("root").child("cols").child("tree").child("head").child("space")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert at.w > 0.0 && at.x + at.w <= SIDEBAR_W
+        two.r.click(at.x + 8.0, at.y + at.h / 2.0)
+        assert two.r.a.s.panel is .Spaces && two.r.where_keys() == "query"
+        assert two.r.rows()[0] == "Home" && two.r.rows()[1] == "work" && two.r.a.s.items[1].detail == "In use"
+        // The shortcut closes it too, and works over another panel.
+        two.r.spaces()
+        assert two.r.a.s.panel is .None && two.r.where_keys() == "page"
+        two.r.cmd('o')
+        two.r.spaces()
+        assert two.r.a.s.panel is .Spaces
+        two.r.plain(.Escape)
+        assert two.r.a.s.panel is .Files
+        two.r.plain(.Escape)
+        assert two.r.where_keys() == "page"
+        two.r.sh.close()
+    }
+}
+
+test "Open folder… goes to the workspace of that folder, or makes one" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let two = two_folders(t.path())?
+        two.r.two()
+        for (root, names) in [(two.b.clone(), "Home, work"), ("${two.b}/", "Home, work"), ("${two.b}/Casa", "Casa, Home, work"), (two.a.clone(), "work, Casa, Home")] {
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([root.clone()]))
+            two.r.apply(.Run(.OpenVault))
+            two.r.frames(2)
+            assert std.text.join(two.r.names(), ", ") == names
+        }
+        assert two.r.a.s.docs.len() == 2
+        two.r.sh.close()
+    }
+}
+
+test "a launch opens the first workspace whose folder is there" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let two = two_folders(t.path())?
+        let gone = "${t.path()}/gone"
+        let a = Spaces { recent: ["Bold"], list: [
+            Workspace { name: "Gone", was: Session { root: gone.clone(), tabs: [SavedTab { path: "Olá.md" }] } }
+            Workspace { name: "Work", was: Session { root: two.a.clone(), zoom: 20.0, tabs: [SavedTab { path: "One.md" }] } }
+        ] }
+        let first = a.clone()
+        let .Some(v) = first.open_first() else { assert false; return }
+        two.r.a.s = State.start(move v, move first, false)
+        two.r.send_tick()
+        assert two.r.names() == ["Work", "Gone"] && two.r.a.s.zoom == 20.0 && two.r.a.s.docs.len() == 1 && two.r.a.s.recent == [Cmd.Bold]
+        assert two.r.a.s.panel is .FindSpace && two.r.a.s.subject == "Gone" && two.r.where_keys() == "query"
+        two.r.plain(.Escape)
+        assert two.r.where_keys() == "page"
+        // A folder that was named: the workspace that has it, or a new one with the settings of the last.
+        let known = a.clone()
+        assert known.open_at("${two.a}/") is .Some(_) && known.list[0].name == "Work" && known.list.len() == 2
+        a.list[0].was.read_only = true
+        let fresh = a.clone()
+        let .Some(v) = fresh.open_at(two.b) else { assert false; return }
+        let s = State.start(move v, move fresh, false)
+        assert [w.name.clone() for w in s.spaces.list] == ["home", "Gone", "Work"] && s.docs.is_empty() && s.vault.read_only
+        let same = a.clone()
+        assert same.open_at(gone) is .None && same.list.len() == 2
+        // Every folder is missing, and one is picked: the right one, or another.
+        let lost = Spaces { list: [a.list[0].clone()] }
+        assert lost.open_first() is .None
+        let right = lost.clone()
+        assert right.open_found(two.b) is .Some(_) && right.list.len() == 1 && right.list[0].name == "Gone" && right.list[0].was.root == two.b
+        assert lost.open_found(two.a) is .Some(_) && lost.list.len() == 2 && lost.list[1].was.root == gone && lost.list[1].was.tabs.len() == 1
+        // The very first launch.
+        let none = Spaces {}
+        assert none.open_first() is .None && none.open_found(two.a) is .Some(_) && none.list[0].name == "work"
+        two.r.sh.close()
+    }
+}
+
+test "the file is under HOME, beside the session of before, and another launch goes on from it" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let two = two_folders(t.path())?
+        let dir = "${t.path()}/Library/Application Support/Noltz"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/session", "root ${two.a}\nmode read-only\ntab One.md\nat 0 0 front\n")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", t.path())])?) } {
+            let a = Spaces.load()
+            let .Some(v) = a.open_first() else { assert false; return }
+            two.r.a.s = State.start(move v, move a, false)
+            two.r.a.s.store_spaces()
+            let b = Spaces.load()
+            assert b.list.len() == 1 && b.list[0].name == "work" && b.list[0].was.read_only && b.list[0].was.tabs[0].path == "One.md"
+        }
+        assert std.sys.Fs.read_text("$dir/workspaces")?.starts_with("workspace work\nformat 2\nroot ${std.json.encode(two.a)}\n")
+        two.r.sh.close()
+    }
+}
+
+test "workspace paths cannot introduce records or override read-only mode" {
+    let path = "line\nmode edit\nworkspace Other\nroot /another\n\"name.md"
+    let a = Spaces { list: [Workspace { name: "One", was: Session { root: "/my\nname", tabs: [SavedTab { path: path.clone() }], top: "text\n/", unfolded: ["text\n/"], read_only: true } }] }
+    let b = Spaces.decode(a.encode())
+    assert b.list.len() == 1 && b.list[0].was.root == "/my\nname" && b.list[0].was.read_only
+    assert b.list[0].was.tabs[0].path == path && b.list[0].was.top == "text\n/"
+    assert Session.decode("format 2\nroot \"/my\"\n").read_only
+    assert Session.decode("root /legacy\ntab name.md\n").tabs[0].path == "name.md"
+}
+
+test "workspace state is private on creation and replacement" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = "${t.path()}/old/app"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/workspaces", "old")?
+        let a = Spaces { list: [Workspace { name: "One", was: Session { root: "/my notes" } }] }
+        for _ in 0..2 {
+            a.store_in(dir)?
+            assert std.sys.Fs.lstat(dir)?.mode & 0o777 == 0o700
+            assert std.sys.Fs.lstat("$dir/workspaces")?.mode & 0o777 == 0o600
+            assert Spaces.load_from(dir).encode() == a.encode()
+        }
+    }
+}
+
+test "a preview support folder isolates state and refuses to chmod an unrelated directory" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let dir = "${t.path()}/preview"
+        let home = "${t.path()}/home"
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("NOLTZ_DATA_DIR", dir.clone())])?) } {
+            let a = Spaces { list: [Workspace { name: "One", was: Session { root: "/my notes" } }] }
+            assert spaces_dir() == .Some(dir.clone())
+            a.store_in(dir)?
+            assert Spaces.load().encode() == a.encode()
+            assert !(std.sys.Fs.exists(home)?)
+        }
+        let shared = "${t.path()}/elsewhere"
+        std.sys.Fs.create_dir_mode(shared, 0o755)?
+        std.sys.write_text("$shared/keep", "untouched")?
+        let prev = std.sys.Fs.lstat(shared)?.mode
+        if prev & 0o777 != 0o700 {
+            assert (try private_dir(shared)) is .Err(_)
+            assert std.sys.Fs.lstat(shared)?.mode == prev
+        }
+    }
+}

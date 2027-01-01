@@ -1,0 +1,7 @@
+/// UI-free engine: Markdown, text buffer, vault index and search. Must stay portable
+/// (macOS, Android, WebAssembly), so it declares only file-system and clock access.
+Package {
+    name: "core"
+    caps: [.Fs, .Clock]
+    deps: [Dep { name: "yaml", source: .Blood }]
+}

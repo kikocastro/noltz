@@ -1,0 +1,282 @@
+namespace app
+
+// ---- The / menu
+
+/// Opens a note that holds `text`, with the caret at its end.
+fn Rig.open_at_end(mut r: Rig, text: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    r.open_text(text)?
+    r.key(.Down, ui.Mods { cmd: true })
+}
+
+/// What the list beside the caret offers.
+fn Rig.offers(r: Rig) -> str {
+    let .Some(c) = r.a.s.complete else { return "" }
+    std.text.join([i.label.clone() for i in c.items], ", ")
+}
+
+test "a slash offers blocks, and one is put in with the keyboard as one step" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_at_end("Olá\r\n")?
+        r.type("/")
+        assert r.a.s.complete is .Some(c) && c.menu && c.items.len() == MENU.len()
+        r.type("h")
+        r.type("2")
+        assert r.offers() == "Heading 2"
+        r.key(.Enter, ui.Mods {})
+        assert r.text() == "Olá\r\n## " && r.a.s.complete is .None
+        r.type("Título")
+        r.cmd('z')
+        assert r.text() == "Olá\r\n## "
+        r.cmd('z')
+        assert r.text() == "Olá\r\n/h2"
+        r.key(.Backspace, ui.Mods { cmd: true })
+        // Down the list and back up round its end, with Tab to pick.
+        r.type("/")
+        r.key(.Down, ui.Mods {})
+        r.key(.Up, ui.Mods {})
+        r.key(.Up, ui.Mods {})
+        r.key(.Up, ui.Mods {})
+        r.key(.Up, ui.Mods {})
+        r.key(.Tab, ui.Mods {})
+        assert r.text() == "Olá\r\n\r\n| Column 1 | Column 2 |\r\n| --- | --- |\r\n|  |  |\r\n"
+        r.type("Nome")
+        assert r.text().contains("| Nome | Column 2 |")
+        r.sh.close()
+    }
+}
+
+test "every row of the menu does something, and one undo takes it back" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        for k in 0..MENU.len() {
+            r.open_at_end("um\r\n\r\n- ção ")?
+            let name = MENU[k].name
+            r.type("/${core.vault.bare(name)}")
+            assert r.offers() == name
+            let typed = r.text()
+            r.key(.Enter, ui.Mods {})
+            let now = r.text()
+            assert now != typed && !now.contains("/") && now.starts_with("um\r\n\r\n") && now.contains("ção")
+            assert !now.replace("\r\n", "").contains("\n")
+            r.key(.Escape, ui.Mods {})
+            r.cmd('z')
+            assert r.text() == typed && r.head().line == 2
+            r.cmd('z')
+            r.frames(60)
+            r.cmd('w')
+        }
+        r.sh.close()
+    }
+}
+
+test "Escape and moving away leave the slash as typed, and a typo can be mended" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_at_end("a ")?
+        r.type("/")
+        r.type("q")
+        r.key(.Escape, ui.Mods {})
+        assert r.a.s.complete is .None && r.text() == "a /q"
+        r.type("u")
+        assert r.a.s.complete is .None
+        r.key(.Enter, ui.Mods {})
+        assert r.text() == "a /qu\n"
+        r.type("/")
+        r.type("quu")
+        assert r.a.s.complete is .None
+        r.key(.Backspace, ui.Mods {})
+        assert r.offers() == "Quote"
+        r.key(.Left, ui.Mods {})
+        assert r.a.s.complete is .None
+        r.type("x")
+        assert r.a.s.complete is .None && r.text() == "a /qu\n/qxu"
+        // Undo, a shortcut, a paste or a click close it too.
+        r.key(.End, ui.Mods {})
+        r.type(" /")
+        assert r.a.s.complete is .Some(_)
+        r.cmd('z')
+        assert r.a.s.complete is .None && r.a.s.slash is .None
+        r.type(" /")
+        r.cmd('a')
+        assert r.a.s.complete is .None
+        r.sh.close()
+    }
+}
+
+test "the menu stays shut where a slash means something else" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        for text in ["and", "http:/", "```\ncode\n", "```\n", "---\nkey: ", "| a | ", "[[", "[[Two ", "1", "ção"] {
+            r.open_at_end(text)?
+            r.type("/")
+            std.test.assert_eq(text, r.a.s.slash is .None && !(r.a.s.complete is .Some(c) && c.menu), true)
+            r.key(.Escape, ui.Mods {})
+            r.key(.Enter, ui.Mods {})
+            std.test.assert_eq(text, r.text().contains("$text/"), true)
+            r.frames(60)
+            r.cmd('w')
+        }
+        // Inside code in a line, and before what was there.
+        r.open_text("`a b` /quote")?
+        r.caret(0, 3)
+        r.type("/")
+        assert r.a.s.complete is .None
+        r.caret(0, 13)
+        r.type("x")
+        r.key(.Backspace, ui.Mods {})
+        assert r.a.s.complete is .None
+        // A space right after it is the end of it.
+        r.type(" / ")
+        assert r.a.s.complete is .None
+        r.sh.close()
+    }
+}
+
+test "a click picks a row and the keyboard stays in the page" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_at_end("")?
+        r.type("/")
+        let card = r.w.rect_of(r.a.s.page_id().child("pick").child("card")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert card.w > 200.0
+        r.click(card.x + 100.0, card.y + 5.0 + 30.0 * 5.5)
+        assert r.text() == "- "
+        r.type("ok")
+        assert r.text() == "- ok"
+        r.sh.close()
+    }
+}
+
+test "the menu leads on to notes and images" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        put_image("${r.dir}/Foto ção.png", 4, 4)?
+        put_image("${r.dir}/Pasta/Foto ção.png", 4, 4)?
+        r.open_at_end("")?
+        r.type("/link")
+        r.key(.Enter, ui.Mods {})
+        r.type("aca")
+        assert r.offers() == "Ação"
+        r.key(.Enter, ui.Mods {})
+        assert r.text() == "[[Ação]]"
+        r.type(" /image")
+        r.key(.Enter, ui.Mods {})
+        r.type("pasta")
+        assert r.offers() == "Pasta/Foto ção.png, Ação"
+        r.key(.Enter, ui.Mods {})
+        assert r.text() == "[[Ação]] ![[Pasta/Foto ção.png]]"
+        // To embed, notes are offered too.
+        r.type(" ![[")
+        assert r.offers().starts_with("Foto ção.png, Pasta/Foto ção.png, ") && r.offers().contains("Two")
+        r.type("foto")
+        assert r.offers() == "Foto ção.png, Pasta/Foto ção.png"
+        r.sh.close()
+    }
+}
+
+test "the new shortcuts work, but not on code or properties, nor in read-only mode" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_text("um\r\ndois")?
+        r.cmd('a')
+        r.key(.Char { ch: '7' }, ui.Mods { cmd: true, shift: true })
+        assert r.text() == "1. um\r\n2. dois"
+        r.key(.Char { ch: '9' }, ui.Mods { cmd: true, shift: true })
+        assert r.text() == "> 1. um\r\n> 2. dois"
+        r.key(.Char { ch: '9' }, ui.Mods { cmd: true, shift: true })
+        r.key(.Char { ch: '7' }, ui.Mods { cmd: true, shift: true })
+        assert r.text() == "um\r\ndois"
+        r.key(.Char { ch: 'c' }, ui.Mods { cmd: true, opt: true })
+        let made = r.text()
+        assert made == "```\r\num\r\ndois\r\n```"
+        r.key(.Char { ch: 'c' }, ui.Mods { cmd: true, opt: true })
+        r.key(.Char { ch: '7' }, ui.Mods { cmd: true, shift: true })
+        assert r.text() == made && r.a.s.toast == NOT_HERE
+        r.frames(60)
+        r.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true })
+        r.caret(0, 0)
+        r.type("/")
+        assert r.text() == made && r.a.s.complete is .None && r.a.s.toast == READ_ONLY
+        r.sh.close()
+    }
+}
+
+test "blocks never change or hide what is folded" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        let note = "# Um\nção\n# Dois\nfim"
+        r.open_text(note)?
+        for name in ["table", "divider", "code"] {
+            r.caret(0, 5)
+            r.key(.Char { ch: '[' }, ui.Mods { cmd: true, opt: true })
+            assert r.line(1).away
+            r.type(" /$name")
+            let typed = r.text()
+            r.key(.Enter, ui.Mods {})
+            assert r.text() == typed && !r.line(1).away
+            // Seen now, so the same key goes ahead.
+            r.key(.Enter, ui.Mods {})
+            assert r.text() != typed && r.a.s.complete is .None
+            for _ in 0..12u64 { r.cmd('z') }
+            assert r.text() == note
+        }
+        let digits: [u32; 2] = ['7', '9']
+        for ch in digits {
+            r.caret(0, 0)
+            r.key(.Char { ch: '[' }, ui.Mods { cmd: true, opt: true })
+            r.key(.Down, ui.Mods { shift: true })
+            assert r.head().line == 2
+            r.key(.Char { ch }, ui.Mods { cmd: true, shift: true })
+            assert r.text() == note && !r.line(1).away
+        }
+        r.caret(0, 0)
+        r.key(.Char { ch: '[' }, ui.Mods { cmd: true, opt: true })
+        r.key(.Char { ch: 'c' }, ui.Mods { cmd: true, opt: true })
+        assert r.text() == note && !r.line(1).away
+        r.sh.close()
+    }
+}
+
+test "a callout is made from the menu, and leaves no mark behind when it goes" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.open_at_end("um\r\n\r\n")?
+        r.type("/call")
+        assert r.offers() == "Callout"
+        r.key(.Enter, ui.Mods {})
+        assert r.text() == "um\r\n\r\n> [!note] " && r.head() == (core.buffer.Pos { line: 2, col: 10 }) && r.line(2).kind.opens
+        r.cmd('z')
+        assert r.text() == "um\r\n\r\n/call"
+        r.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+        r.type("Olá")
+        let made = r.text()
+        // Its title can't be a heading or an item: the box would fall apart.
+        r.key(.Char { ch: '1' }, ui.Mods { cmd: true, opt: true })
+        r.cmd('l')
+        let digits: [u32; 2] = ['7', '8']
+        for ch in digits { r.key(.Char { ch }, ui.Mods { cmd: true, shift: true }) }
+        assert r.text() == made && r.a.s.toast.contains("callout")
+        r.key(.Char { ch: '9' }, ui.Mods { cmd: true, shift: true })
+        assert r.text() == "um\r\n\r\nOlá"
+        r.sh.close()
+    }
+}

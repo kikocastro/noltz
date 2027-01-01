@@ -1,0 +1,187 @@
+/// The `/` menu: what it offers, when it opens, and what picking a row does. To add a row, add it to
+/// `MENU` and, if no `Pick` does what it needs, an arm to `State.take_row`.
+namespace app
+
+/// What a row does with the line it was typed on.
+@derive(Copy, Eq)
+pub enum Pick { Turn(core.buffer.Shape), Callout, Code, Divider, Table, Image, NoteLink }
+
+/// `mark` stands in for an icon, `words` also find the row, and `cmd` has the shortcut to show.
+pub struct MenuRow { pub pick: Pick, pub name: str, pub mark: str, pub words: str, pub cmd: Option<Cmd> = .None }
+
+pub const MENU: [MenuRow; 15] = [
+    MenuRow { pick: .Turn(.Text), name: "Text", mark: "Aa", words: "plain paragraph" },
+    MenuRow { pick: .Turn(.Heading(1)), name: "Heading 1", mark: "H1", words: "h1 title", cmd: .Some(.Heading(1)) },
+    MenuRow { pick: .Turn(.Heading(2)), name: "Heading 2", mark: "H2", words: "h2", cmd: .Some(.Heading(2)) },
+    MenuRow { pick: .Turn(.Heading(3)), name: "Heading 3", mark: "H3", words: "h3", cmd: .Some(.Heading(3)) },
+    MenuRow { pick: .Turn(.Heading(4)), name: "Heading 4", mark: "H4", words: "h4", cmd: .Some(.Heading(4)) },
+    MenuRow { pick: .Turn(.Bullet), name: "Bullet list", mark: "•", words: "ul unordered", cmd: .Some(.ToggleBullet) },
+    MenuRow { pick: .Turn(.Ordered), name: "Numbered list", mark: "1.", words: "ol ordered", cmd: .Some(.ToggleOrdered) },
+    MenuRow { pick: .Turn(.Task), name: "Task", mark: "☐", words: "todo checkbox", cmd: .Some(.ToggleTask) },
+    MenuRow { pick: .Turn(.Quote), name: "Quote", mark: "❝", words: "blockquote", cmd: .Some(.ToggleQuote) },
+    MenuRow { pick: .Callout, name: "Callout", mark: "!", words: "note tip info warning box" },
+    MenuRow { pick: .Code, name: "Code block", mark: "{}", words: "fence snippet", cmd: .Some(.CodeBlock) },
+    MenuRow { pick: .Divider, name: "Divider", mark: "—", words: "rule line hr separator" },
+    MenuRow { pick: .Table, name: "Table", mark: "⊞", words: "grid" },
+    MenuRow { pick: .Image, name: "Image", mark: "▣", words: "picture photo" },
+    MenuRow { pick: .NoteLink, name: "Link to note", mark: "[[", words: "wiki page" },
+]
+
+pub const NOT_HERE: str = "That does not work inside code or properties"
+
+/// The shortcut of `c`, as the shortcut sheet shows it.
+pub fn Cmd.keys(c: Cmd) -> str {
+    for e in COMMANDS { if e.cmd == c { return e.keys.clone() } }
+    ""
+}
+
+/// The rows where each word of `query` starts a word of the row, those found by name first.
+pub fn menu_rows(query: str) -> Vec<Item> {
+    let words = [w.clone() for w in core.vault.bare(query).split(" ") if !w.is_empty()]
+    let out: Vec<Item> = []
+    let rest: Vec<Item> = []
+    for k in 0..MENU.len() {
+        let m = MENU[k]
+        let name = core.vault.bare(m.name)
+        let named = true
+        let any = true
+        for w in words {
+            if starts_word(name, w) { continue }
+            named = false
+            if !starts_word(m.words, w) { any = false }
+        }
+        if !any { continue }
+        let it = Item { label: m.name.clone(), detail: "", keys: if m.cmd is .Some(c) { c.keys() } else { "" }, to: .Block(k) }
+        if named { out.push(move it) } else { rest.push(move it) }
+    }
+    out.append_move(move rest)
+    out
+}
+
+priv fn starts_word(text: str, w: str) -> bool {
+    for t in text.split(" ") { if t.starts_with(w) { return true } }
+    false
+}
+
+/// Opens or updates the menu after `typed` went in at the caret, or after a deletion if it is empty.
+/// It opens for a `/` just typed, never for one that was there. False if there is nothing to offer.
+pub fn State.offer_blocks(mut s: State, typed: str) -> bool {
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    let p = sel.head
+    if s.complete is .None && typed.contains("/") && typed.len() <= p.col {
+        let from = p.col - typed.len()
+        let b: [u8] = typed
+        for k in 0..b.len() { if b[k] == '/' && s.may_open(p.line, from + k) { s.slash = .Some(core.buffer.Pos { line: p.line, col: from + k }) } }
+    }
+    let .Some(at) = s.slash else { return false }
+    let line = s.docs[i].buf.line(p.line)
+    let there = sel.anchor == p && at.line == p.line && at.col < p.col && line.byte(at.col) == '/'
+    if !there || line[at.col + 1..p.col].starts_with(" ") { s.slash = .None; return false }
+    // With no match it is only out of sight: a typo can be deleted.
+    let items = menu_rows(line[at.col + 1..p.col].clone())
+    if items.is_empty() { return false }
+    s.complete = .Some(Complete { from: at.col + 1, items: move items, menu: true })
+    true
+}
+
+/// Whether a `/` at `col` starts a word of plain text.
+priv fn State.may_open(s: State, line: u64, col: u64) -> bool {
+    let i = s.cur
+    if s.is_verbatim(line) || s.docs[i].layout.lines[line].kind.block is .Table { return false }
+    let text = s.docs[i].buf.line(line)
+    let content = s.docs[i].layout.lines[line].kind.content.to_u64()
+    if col < content || (col > content && text.byte(col - 1) != ' ' && text.byte(col - 1) != '\t') { return false }
+    // In an unfinished `[[` it is part of a path.
+    let open = text[..col].rfind("[[") catch { std.NotFound {} => col }
+    if !text[open..col].contains("]]") && open < col { return false }
+    let out: Vec<core.md.Span> = []
+    core.md.spans(text, content.to_u32(), mut out)
+    for q in out { if col >= q.start.to_u64() && col < q.end.to_u64() { return q.kind is .Text } }
+    true
+}
+
+/// Whether line `n` is code or a property, where Markdown means nothing.
+pub fn State.is_verbatim(s: State, n: u64) -> bool {
+    s.docs[s.cur].layout.lines[n].kind.block is .Code | .Fence | .Front
+}
+
+/// The same for either end of the selection.
+pub fn State.in_verbatim(s: State) -> bool {
+    let sel = s.docs[s.cur].buf.sel
+    s.is_verbatim(sel.anchor.line) || s.is_verbatim(sel.head.line)
+}
+
+/// Does what row `k` of `MENU` says and takes out the `/` and what follows it up to the caret, as one
+/// undo step.
+pub fn State.take_row(mut s: State, k: u64) needs { ui.WindowHost } {
+    let i = s.cur
+    let .Some(at) = s.slash else { return }
+    s.slash = .None
+    let p = s.docs[i].buf.sel.head
+    if p.line != at.line || p.col <= at.col { return }
+    let cut = p.col - at.col
+    match MENU[k].pick {
+        .Turn(to) => { s.edited(s.docs[i].buf.turn_into(to, cut)); s.tell_title(to) }
+        .Callout => s.edited(s.docs[i].buf.callout(cut))
+        .Code => s.edited(s.docs[i].buf.code_block(cut))
+        .Divider => s.edited(s.docs[i].buf.divider(cut))
+        .Table => s.edited(s.docs[i].buf.table(cut))
+        .Image => {
+            s.start_link(at, "![[")
+            if s.vault.pictures.is_empty() { s.complete = .None; s.say("There are no images in this folder", false) }
+        }
+        .NoteLink => s.start_link(at, "[[")
+    }
+}
+
+/// Whether picking the row that `m` picks puts lines below the caret's.
+pub fn State.adds_lines(s: State, m: Msg) -> bool {
+    let .Some(c) = s.complete else { return false }
+    let at = if m is .Choose(k) { k } else { c.pick }
+    at < c.items.len() && c.items[at].to is .Block(k) && MENU[k].pick is .Code | .Divider | .Table
+}
+
+/// Says why nothing happened if the caret's line is the title of a callout.
+pub fn State.tell_title(mut s: State, to: core.buffer.Shape) {
+    let sel = s.docs[s.cur].buf.sel
+    if sel.anchor.line != sel.head.line || to is .Text | .Quote || !s.docs[s.cur].layout.lines[sel.head.line].kind.opens { return }
+    s.say("The title of a callout can only be turned into text", false)
+}
+
+/// Puts `open` in place of the text from `at` to the caret, and offers what can go in it.
+priv fn State.start_link(mut s: State, at: core.buffer.Pos, open: str) needs { ui.WindowHost } {
+    let i = s.cur
+    let p = s.docs[i].buf.sel.head
+    s.docs[i].buf.set_caret(at, false)
+    s.docs[i].buf.set_caret(p, true)
+    s.edited(s.docs[i].buf.insert(open))
+    s.suggest("")
+}
+
+/// Images whose path holds `query`, as they are to be written in the note in use.
+pub fn State.match_pictures(s: State, query: str, limit: u64) -> Vec<Item> {
+    let q = core.vault.bare(query)
+    let here = s.docs[s.cur].path
+    let out: Vec<Item> = []
+    for path in s.vault.pictures {
+        if out.len() == limit { break }
+        if !core.vault.bare(path).contains(q) { continue }
+        let name = path.clone()
+        let folder = ""
+        if (try std.path.parent(path)).ok() is .Some(f) { folder = f.clone(); name = path[f.len() + 1..].clone() }
+        // Its name alone may mean another one.
+        if s.vault.picture(name, here) != .Some(path.clone()) { name = path.clone() }
+        out.push(Item { label: move name, detail: move folder, path: path.clone(), to: .Info })
+    }
+    out
+}
+
+priv fn names(q: str) -> str { std.text.join([r.label.clone() for r in menu_rows(q)], ", ") }
+
+test "the menu finds rows by name, by other words, and in the order of the table" {
+    assert menu_rows("").len() == MENU.len()
+    assert names("ta") == "Task, Table" && names("heading 3") == "Heading 3" && names("H2") == "Heading 2"
+    assert names("todo") == "Task" && names("num") == "Numbered list" && names("li") == "Bullet list, Numbered list, Link to note, Divider"
+    assert names("etc/hosts") == "" && names("xyz") == ""
+}

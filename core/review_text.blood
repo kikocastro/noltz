@@ -1,0 +1,244 @@
+/// Patience anchors for distinctive lines, Myers inside the gaps and between words.
+/// Independent of Markdown. Each match consumes one item on both sides.
+namespace core.review
+
+/// A visible alternative for control characters, Unicode spacing, bidi overrides and trailing blanks.
+/// Keep this separate from source, which can still be copied byte for byte.
+pub fn visible(line: str) -> str {
+    let end = line.len()
+    while end > 0 && (line.byte(end - 1) == ' ' || line.byte(end - 1) == '\r' || line.byte(end - 1) == '\t') { end -= 1 }
+    let out = ""
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let d = std.text.decode_char(line, at)
+        let c: u32 = d.c
+        if c < 32 || (c == 32 && at >= end) || (c >= 127 && c <= 160) || c == 173 || c == 0x061C || c == 0xFEFF ||
+           (c >= 0x2000 && c <= 0x200F) || (c >= 0x2028 && c <= 0x202F) || (c >= 0x205F && c <= 0x206F) || c == 0x3000 {
+            out.push(line[start..at])
+            if c == '\r' { out.push("␍") }
+            else if c == '\t' { out.push("⇥") }
+            else if c == 32 { out.push("·") }
+            else { out.push("⟨U+${std.text.fmt_hex_u64_upper(c.to_u64(), 4)}⟩") }
+            start = at + d.len
+        }
+        at += d.len
+    }
+    out.push(line[start..])
+    out
+}
+
+/// The same ID means byte equality. Never use a hash alone as evidence of a match.
+fn token_id(mut ids: Map<str, u64>, word: str) -> u64 {
+    if ids.get_cloned(word) is .Some(i) { return i }
+    let next = ids.len()
+    ids.insert(word.clone(), next)
+    next
+}
+
+/// Find unique lines in each document, then reconstruct their longest ordered subsequence.
+fn patience(a: Vec<u64>, b: Vec<u64>, size: u64) -> Vec<(u64, u64)> {
+    let seen: Vec<u64> = Vec.filled(size, 0)
+    let where_b: Vec<u64> = Vec.filled(size, 0)
+    for k in a { seen[k] += 1 }
+    for i in 0..b.len() {
+        let k = b[i]
+        where_b[k] = if where_b[k] == 0 { i + 1 } else { std.u64.MAX }
+    }
+    let prev: Vec<u64> = Vec.filled(a.len(), 0)
+    let tails: Vec<u64> = []
+    for i in 0..a.len() {
+        let j = where_b[a[i]]
+        if seen[a[i]] != 1 || j == 0 || j == std.u64.MAX { continue }
+        let lo: u64 = 0
+        let hi = tails.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if where_b[a[tails[mid]]] < j { lo = mid + 1 } else { hi = mid }
+        }
+        if lo > 0 { prev[i] = tails[lo - 1] }
+        if lo == tails.len() { tails.push(i) } else { tails[lo] = i }
+    }
+    let matches: Vec<(u64, u64)> = Vec.filled(tails.len(), (0, 0))
+    let k = tails.len()
+    if k > 0 {
+        let i = tails[k - 1]
+        while k > 0 {
+            k -= 1
+            matches[k] = (i, where_b[a[i]] - 1)
+            i = prev[i]
+        }
+    }
+    matches
+}
+
+/// At distance d, j deletions and d-j insertions reach one diagonal. Keep only the
+/// furthest x per diagonal. Triangular trace, at most 385 rows (581 KiB).
+priv fn advance(trace: Vec<u64>, d: u64, j: u64) -> bool {
+    let base = (d - 1) * d / 2
+    j > 0 && (j == d || trace[base + j - 1] >= trace[base + j])
+}
+
+priv fn backtrack(trace: Vec<u64>, start: (u64, u64), distance: u64, deletions: u64, mut out: Vec<(u64, u64)>) {
+    let first = out.len()
+    let d = distance
+    let j = deletions
+    while d > 0 {
+        let del = advance(trace, d, j)
+        let x = trace[d * (d + 1) / 2 + j]
+        let y = x - j + (d - j)
+        if del { j -= 1 }
+        d -= 1
+        let from = trace[d * (d + 1) / 2 + j] + (if del { 1 } else { 0 })
+        while x > from {
+            x -= 1
+            y -= 1
+            out.push((start.0 + x, start.1 + y))
+        }
+    }
+    for i in 0..((out.len() - first) / 2) {
+        let last = out.len() - 1 - i
+        let save = out[first + i]
+        out[first + i] = out[last]
+        out[last] = save
+    }
+}
+
+/// Common ends are already stripped. A wholesale rewrite or exhausted work budget
+/// gives no speculative matches, so the caller still displays the entire gap.
+priv fn myers(a: Vec<u64>, b: Vec<u64>, start: (u64, u64), end: (u64, u64), mut fuel: u64, mut out: Vec<(u64, u64)>) {
+    let m = end.0 - start.0
+    let n = end.1 - start.1
+    if m == 0 || n == 0 || std.num.max(m, n) - std.num.min(m, n) > 384 { return }
+    let trace: Vec<u64> = [0]
+    for d in 1..std.num.min(385, m + n + 1) {
+        let base = (d - 1) * d / 2
+        for j in 0..d + 1 {
+            if fuel == 0 { return }
+            fuel -= 1
+            let x = if advance(trace, d, j) { trace[base + j - 1] + 1 } else { trace[base + j] }
+            let y = x - j + (d - j)
+            while x < m && y < n && a[start.0 + x] == b[start.1 + y] {
+                if fuel == 0 { return }
+                fuel -= 1
+                x += 1
+                y += 1
+            }
+            trace.push(x)
+            if x == m && y == n { return backtrack(trace, start, d, j, mut out) }
+        }
+    }
+}
+
+fn align(a: Vec<u64>, b: Vec<u64>, start: (u64, u64), end: (u64, u64), mut fuel: u64, mut out: Vec<(u64, u64)>) {
+    let (i, j) = start
+    let (m, n) = end
+    while i < m && j < n && a[i] == b[j] {
+        out.push((i, j))
+        i += 1
+        j += 1
+    }
+    while m > i && n > j && a[m-1] == b[n-1] { m -= 1; n -= 1 }
+    myers(a, b, (i, j), (m, n), mut fuel, mut out)
+    for k in 0..end.0 - m { out.push((m + k, n + k)) }
+}
+
+priv struct Words { ids: Vec<u64> = [], offsets: Vec<u64> = [0] }
+
+/// Punctuation, spaces and symbols are separate tokens. Word boundaries are always grapheme boundaries.
+priv fn words(s: str, mut ids: Map<str, u64>) -> Words {
+    let w = Words {}
+    let i: u64 = 0
+    while i < s.len() {
+        let start = i
+        let letters = std.text.is_alphanumeric(std.text.decode_char(s, i).c)
+        i = std.text.next_grapheme(s, i)
+        while letters && i < s.len() && std.text.is_alphanumeric(std.text.decode_char(s, i).c) {
+            i = std.text.next_grapheme(s, i)
+        }
+        let id = token_id(mut ids, s[start..i].clone())
+        w.ids.push(id)
+        w.offsets.push(i)
+    }
+    w
+}
+
+/// For a one-word substitution, distinguish a small spelling edit from a new word.
+priv fn narrow(a: str, b: str, start: (u64, u64), end: (u64, u64)) -> ((u64, u64), (u64, u64)) {
+    let (i, j) = start
+    let (m, n) = end
+    while i < m && j < n {
+        let x = std.text.next_grapheme(a, i)
+        let y = std.text.next_grapheme(b, j)
+        if a[i..x] != b[j..y] { break }
+        i = x
+        j = y
+    }
+    while m > i && n > j {
+        let x = std.text.prev_grapheme(a, m)
+        let y = std.text.prev_grapheme(b, n)
+        if x < i || y < j || a[x..m] != b[y..n] { break }
+        m = x
+        n = y
+    }
+    let same = (i - start.0) + (end.0 - m)
+    if same * 2 >= std.num.min(end.0 - start.0, end.1 - start.1) { ((i, j), (m, n)) } else { (start, end) }
+}
+
+/// Limit temporary token tables for pathological minified lines. Whole-line highlighting
+/// still shows everything when a finer answer is unavailable.
+fn highlights(a: str, b: str, mut fuel: u64) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    word_changes(a, b, mut fuel, false)
+}
+
+/// When combining text, retain whole words and explicit insertion or deletion points.
+/// Source views can use narrower ranges that emphasize only the changed graphemes.
+fn word_changes(a: str, b: str, mut fuel: u64, whole: bool) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let left: Vec<(u64, u64)> = []
+    let right: Vec<(u64, u64)> = []
+    if a.is_empty() || b.is_empty() || a.len() + b.len() > 16_384 || fuel == 0 {
+        if !a.is_empty() { left.push((0, a.len())) }
+        if !b.is_empty() { right.push((0, b.len())) }
+        return (move left, move right)
+    }
+    let ids: Map<str, u64> = Map.new()
+    let x = words(a, mut ids)
+    let y = words(b, mut ids)
+    let matches: Vec<(u64, u64)> = []
+    let end = (x.ids.len(), y.ids.len())
+    align(x.ids, y.ids, (0, 0), end, mut fuel, mut matches)
+    matches.push(end)
+    let i: u64 = 0
+    let j: u64 = 0
+    for (m, n) in matches {
+        let start = (x.offsets[i], y.offsets[j])
+        let stop = (x.offsets[m], y.offsets[n])
+        let ((lo, at), (hi, to)) = if !whole && i + 1 == m && j + 1 == n { narrow(a, b, start, stop) } else { (start, stop) }
+        if hi > lo || (whole && to > at) { left.push((lo, hi)) }
+        if to > at || (whole && hi > lo) { right.push((at, to)) }
+        i = m + 1
+        j = n + 1
+    }
+    (move left, move right)
+}
+
+fn line_pairs(a: Vec<u64>, b: Vec<u64>, size: u64) -> Vec<(u64, u64)> {
+    let matches: Vec<(u64, u64)> = []
+    let fuel: u64 = 4_000_000
+    let start = (0u64, 0u64)
+    for at in patience(a, b, size) {
+        align(a, b, start, at, mut fuel, mut matches)
+        matches.push(at)
+        start = (at.0 + 1, at.1 + 1)
+    }
+    align(a, b, start, (a.len(), b.len()), mut fuel, mut matches)
+    matches
+}
+
+/// Exact line pairs for clients needing no Markdown scan or inline differences.
+pub fn matching_lines(a: Vec<str>, b: Vec<str>) -> Vec<(u64, u64)> {
+    let ids: Map<str, u64> = Map.new()
+    let x = [token_id(mut ids, s) for s in a]
+    let y = [token_id(mut ids, s) for s in b]
+    line_pairs(x, y, ids.len())
+}

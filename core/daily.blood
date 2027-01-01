@@ -1,0 +1,292 @@
+/// Daily notes and templates: which note is today's, and what a template becomes. The caller passes
+/// the local date and time.
+namespace core.daily
+
+/// Where a vault keeps its settings, if someone asked for them. Any text editor can change it.
+pub const FILE: str = ".noltz.json"
+
+priv const OBSIDIAN_DAILY: str = ".obsidian/daily-notes.json"
+priv const OBSIDIAN_TEMPLATES: str = ".obsidian/templates.json"
+priv const DATE: str = "YYYY-MM-DD"
+priv const TIME: str = "HH:mm"
+
+/// Paths are relative to the vault. An empty folder is the top of the vault.
+@derive(Eq, Show)
+pub struct Settings {
+    pub folder: str = "Daily"
+    /// The name of a daily note, as `format_date` reads it. A `/` makes folders.
+    pub format: str = DATE
+    /// The template for new daily notes, with or without `.md`; empty for none.
+    pub template: str = "Templates/Daily"
+    /// The folder whose notes are offered as templates.
+    pub templates: str = "Templates"
+    /// The file these came from; empty if there is none.
+    pub from: str = ""
+}
+
+/// A settings file that can't be used. The message names it and is for showing.
+pub struct BadSettings { pub why: str }
+
+/// What became of the template of a daily note.
+@derive(Copy, Eq, Show)
+pub enum Used { None, Yes, Missing, Unreadable }
+
+/// Today's note. `made`: it did not exist before.
+pub struct Today { pub path: str, pub made: bool, pub template: Used }
+
+/// The settings in `.noltz.json`; without that file, those of Obsidian's daily notes and templates;
+/// without those, the defaults. A damaged file fails: going on without it would put notes in the wrong place.
+pub fn Settings.read(v: core.vault.Vault) -> Settings needs { std.sys.Fs } fails { BadSettings } {
+    let s = Settings {}
+    if text_of(v, FILE)? is .Some(text) {
+        s.from = FILE.clone()
+        s.folder = tidy(field(FILE, text, "dailyFolder")? ?? s.folder)
+        s.format = field(FILE, text, "dailyFormat")? ?? s.format
+        s.template = field(FILE, text, "dailyTemplate")? ?? s.template
+        s.templates = tidy(field(FILE, text, "templateFolder")? ?? s.templates)
+    } else {
+        if text_of(v, OBSIDIAN_DAILY)? is .Some(text) {
+            s.from = OBSIDIAN_DAILY.clone()
+            // Obsidian leaves out what was never set: no folder means the top of the vault.
+            s.folder = tidy(field(OBSIDIAN_DAILY, text, "folder")? ?? "")
+            s.format = field(OBSIDIAN_DAILY, text, "format")? ?? ""
+            s.template = field(OBSIDIAN_DAILY, text, "template")? ?? ""
+        }
+        if text_of(v, OBSIDIAN_TEMPLATES)? is .Some(text) {
+            s.templates = tidy(field(OBSIDIAN_TEMPLATES, text, "folder")? ?? s.templates)
+        }
+    }
+    if s.format.trim().is_empty() { s.format = DATE.clone() }
+    s.template = s.template.trim()
+    s
+}
+
+/// Puts these settings in a new `.noltz.json`. Fails `Conflict` if there already is one.
+pub fn Settings.create(s: Settings, v: core.vault.Vault) needs { std.sys.Fs } fails { core.vault.SaveError } {
+    let at = v.path_to_change(FILE)?
+    let text = "{\n  \"dailyFolder\": ${std.json.encode(s.folder)},\n  \"dailyFormat\": ${std.json.encode(s.format)},\n  \"dailyTemplate\": ${std.json.encode(s.template)},\n  \"templateFolder\": ${std.json.encode(s.templates)}\n}\n"
+    try {
+        let fd = std.sys.Fs.open(at, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => fail .Conflict
+        std.sys.IoError { kind, .. } => fail .Io(kind.message())
+    }
+}
+
+/// The path of the daily note for `now`. It may lead out of the vault; `open_today` refuses that.
+pub fn Settings.path(s: Settings, now: std.time.DateTime) -> str {
+    let name = format_date(now, s.format.trim())
+    if s.folder.is_empty() { "$name.md" } else { "${s.folder}/$name.md" }
+}
+
+/// The ids of the notes in the template folder and the folders inside it, by path.
+pub fn Settings.template_notes(s: Settings, v: core.vault.Vault) -> Vec<u32> {
+    let under = if s.templates.is_empty() { "" } else { core.vault.bare("${s.templates}/") }
+    [i.to_u32() for i in 0..v.notes.len() if core.vault.bare(v.notes[i].path).starts_with(under)]
+}
+
+/// Finds the daily note for `now`, or creates it from its template. A note already there is left as
+/// it is. Without its template the note is still created, empty.
+pub fn open_today(mut v: core.vault.Vault, s: Settings, now: std.time.DateTime) -> Today
+    needs { std.sys.Fs } fails { core.vault.SaveError } {
+    let path = s.path(now)
+    let used: Used = .None
+    let text = ""
+    if !s.template.is_empty() {
+        let from = if s.template.ends_with(".md") { s.template.clone() } else { "${s.template}.md" }
+        try {
+            text = from_template(v, from, now, title_of(path))?
+            used = .Yes
+        } catch {
+            std.sys.IoError { kind, .. } => used = if kind is .NotFound { .Missing } else { .Unreadable }
+        }
+    }
+    let (at, made) = v.find_or_create(path, text)?
+    Today { path: at, made, template: used }
+}
+
+/// What to put at the very end of `text` so that `line` stands there on its own: after an empty line, or
+/// right below if both are items of a list. The line breaks are those of `text`, and it ends in one only if
+/// `text` does.
+pub fn below(text: str, line: str) -> str {
+    let b: [u8] = text
+    let nl = std.bytes.rfind_byte(b, '\n')
+    let eol = if nl is .Some(k) && k > 0 && b[k - 1] == '\r' { "\r\n" } else { "\n" }
+    let closed = text.is_empty() || b[b.len() - 1] == '\n'
+    let end = if closed && !text.is_empty() { b.len() - 1 } else { b.len() }
+    let start = if std.bytes.rfind_byte(b[..end], '\n') is .Some(k) { k + 1 } else { 0 }
+    let last = text[start..end].trim()
+    let out = ""
+    if !closed { out.push(eol) }
+    if !last.is_empty() && !(is_item(last) && is_item(line)) { out.push(eol) }
+    out.push(line)
+    if closed { out.push(eol) }
+    out
+}
+
+/// Whether `line`, without space before it, is an item of a list.
+priv fn is_item(line: str) -> bool {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() && i < 9 && b[i] >= '0' && b[i] <= '9' { i += 1 }
+    if i >= b.len() { return false }
+    let mark = if i == 0 { b[0] == '-' || b[0] == '*' || b[0] == '+' } else { b[i] == '.' || b[i] == ')' }
+    mark && (i + 1 == b.len() || b[i + 1] == ' ' || b[i + 1] == '\t')
+}
+
+/// What the template at `path` becomes in a note called `title`.
+pub fn from_template(v: core.vault.Vault, path: str, now: std.time.DateTime, title: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (text, _) = v.read(path)?
+    expand(text, now, title)
+}
+
+/// Fills in `{{title}}`, `{{date}}`, `{{time}}`, `{{date:FORMAT}}` and `{{time:FORMAT}}`. Anything
+/// else in braces stays as it is, and what is filled in is not read again.
+pub fn expand(text: str, now: std.time.DateTime, title: str) -> str {
+    let b: [u8] = text
+    let out = ""
+    let done: u64 = 0
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        if b[i] != '{' || b[i + 1] != '{' { i += 1; continue }
+        // Variables are short and on one line.
+        let end = i + 2
+        let most = std.num.min(b.len(), i + 202)
+        while end < most && b[end] != '}' && b[end] != '{' && b[end] != '\n' { end += 1 }
+        if end + 1 >= b.len() || b[end] != '}' || b[end + 1] != '}' { i += 1; continue }
+        let .Some(value) = variable(text[i + 2..end].trim(), now, title) else { i = end; continue }
+        out.push(text[done..i])
+        out.push(value)
+        done = end + 2
+        i = done
+    }
+    out.push(text[done..])
+    out
+}
+
+priv fn variable(name: str, now: std.time.DateTime, title: str) -> Option<str> {
+    match name {
+        "title" => .Some(title.clone())
+        "date" => .Some(format_date(now, DATE))
+        "time" => .Some(format_date(now, TIME))
+        _ => if name.starts_with("date:") || name.starts_with("time:") { .Some(format_date(now, name[5..].trim())) } else { .None }
+    }
+}
+
+/// Writes `t` as `format` says, with the tokens Obsidian users know, in English:
+/// `YYYY YY`, `MMMM MMM MM M`, `Do DD D`, `dddd ddd`, `HH H hh h`, `mm m`, `ss s`, `A a`.
+/// Text in `[brackets]` loses the brackets and is not read. Everything else stays as it is.
+pub fn format_date(t: std.time.DateTime, format: str) -> str {
+    let b: [u8] = format
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '[' {
+            let end = std.bytes.find_byte(b, i, b.len(), ']')
+            if end < b.len() {
+                out.push(format[i + 1..end])
+                i = end + 1
+                continue
+            }
+        }
+        let j = i + 1
+        // A run of one letter is one token; a character of several bytes stays whole.
+        while j < b.len() && (b[j] == b[i] || (b[j] & 0xC0) == 0x80) { j += 1 }
+        if b[i] == 'D' && j == i + 1 && j < b.len() && b[j] == 'o' { j += 1 }
+        let run = format[i..j].clone()
+        out.push(token(t, run) ?? run)
+        i = j
+    }
+    out
+}
+
+priv fn token(t: std.time.DateTime, run: str) -> Option<str> {
+    let year = t.date.year.to_i64()
+    let month: u64 = t.date.month.to_u64()
+    let day: u64 = t.date.day.to_u64()
+    let hour: u64 = t.time.hour.to_u64()
+    let minute: u64 = t.time.minute.to_u64()
+    let second: u64 = t.time.second.to_u64()
+    let half: u64 = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let out = match run {
+        "YYYY" => if year >= 0 { padded(year.to_u64(), 4) } else { "$year" }
+        "YY" => if year >= 0 { padded(year.to_u64() % 100, 2) } else { "$year" }
+        "MMMM" => std.time.month_long(t.date.month)
+        "MMM" => std.time.month_short(t.date.month)
+        "MM" => padded(month, 2)
+        "M" => "$month"
+        "Do" => ordinal(day)
+        "DD" => padded(day, 2)
+        "D" => "$day"
+        "dddd" => std.time.weekday_long(std.time.weekday(t.date))
+        "ddd" => std.time.weekday_short(std.time.weekday(t.date))
+        "HH" => padded(hour, 2)
+        "H" => "$hour"
+        "hh" => padded(half, 2)
+        "h" => "$half"
+        "mm" => padded(minute, 2)
+        "m" => "$minute"
+        "ss" => padded(second, 2)
+        "s" => "$second"
+        "A" => if hour < 12 { "AM" } else { "PM" }
+        "a" => if hour < 12 { "am" } else { "pm" }
+        _ => return .None
+    }
+    .Some(out)
+}
+
+priv fn padded(n: u64, width: u64) -> str {
+    let out = "$n"
+    while out.len() < width { out = "0$out" }
+    out
+}
+
+priv fn ordinal(n: u64) -> str {
+    let ending = if n / 10 == 1 { "th" } else { match n % 10 { 1 => "st", 2 => "nd", 3 => "rd", _ => "th" } }
+    "$n$ending"
+}
+
+/// The name of the note at `path`.
+priv fn title_of(path: str) -> str {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    std.text.strip_suffix(name, ".md") ?? name
+}
+
+/// A folder without spaces around it or `/` at its end. A `/` at the start stays, to be refused:
+/// it reads as a place outside the vault. Alone it means the top of the vault, as in Obsidian.
+priv fn tidy(folder: str) -> str {
+    let f = folder.trim()
+    while f.ends_with("/") { f = f[..f.len() - 1].clone() }
+    f
+}
+
+/// The file at `path`, or `.None` if there is none.
+priv fn text_of(v: core.vault.Vault, path: str) -> Option<str> needs { std.sys.Fs } fails { BadSettings } {
+    try {
+        let (text, _) = v.read(path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound | .NotDir { return .None }
+            fail BadSettings { why: "Could not read $path: ${kind.message()}" }
+        }
+    }
+}
+
+/// The text called `key` in the JSON object `text`, which came from `file`.
+priv fn field(file: str, text: str, key: str) -> Option<str> fails { BadSettings } {
+    try {
+        // Reads it all, so that damage after the field is noticed too.
+        let all = std.json.Cursor.new(text)
+        all.skip_value()?
+        if !all.at_end() { fail BadSettings { why: "$file has text after its settings" } }
+        std.json.Cursor.new(text).opt_str(key)?
+    } catch {
+        BadSettings { why } => fail BadSettings { why: why.clone() }
+        e => fail BadSettings { why: "$file: ${e.format_in(text)}" }
+    }
+}

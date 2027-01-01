@@ -1,0 +1,252 @@
+/// A mind map as a chart over time: a row for each note, with a bar from its start to its end.
+namespace core.mindmap
+
+/// Where a bar is. `done` is the width of the part that is done.
+@derive(Copy, Eq, Show) pub struct Span { pub x: f64, pub w: f64, pub done: Option<f64> }
+
+/// `mark`: the middle of the diamond of a note with one date. `tip` says all in a few lines.
+@derive(Eq, Show)
+pub struct Row {
+    pub node: u64, pub y: f64, pub depth: u64, pub color: str
+    pub bar: Option<Span>, pub mark: Option<f64>
+    pub tags: str, pub tip: str, pub has_kids: bool
+}
+
+/// `major`: a longer period starts here too.
+@derive(Eq, Show) pub struct Tick { pub x: f64, pub label: str, pub major: bool }
+
+@derive(Eq, Show)
+pub struct Chart {
+    pub rows: Vec<Row>, pub ticks: Vec<Tick>, pub today: Option<f64>
+    pub row_h: f64, pub title: f64, pub sub: f64, pub bar_h: f64, pub line_h: f64, pub indent: f64
+    pub right: f64, pub bottom: f64
+}
+
+/// The column of titles, at the left of the first day.
+pub const NAMES_W: f64 = 260.0
+pub const CHART_TOP: f64 = 64.0
+pub const AXIS_Y: f64 = 36.0
+/// More periods than this can't be told apart, and would take long to draw.
+priv const MOST_TICKS: u64 = 2_000
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// How far a title is from the left; its sign, if it has one, is before it.
+pub fn Chart.name_x(c: Chart, depth: u64) -> f64 { 28.0 + depth.to_f64() * c.indent }
+/// The middle of the `+` or `−` of row `k`.
+pub fn Chart.sign_x(c: Chart, k: u64) -> f64 { c.name_x(c.rows[k].depth) - 12.0 }
+
+/// Points for a day.
+pub fn Scale.day_w(s: Scale) -> f64 { match s { .Week => 12.0, .Month => 4.0, .Quarter => 1.5, .Year => 0.4 } }
+pub fn Scale.name(s: Scale) -> str { match s { .Week => "week", .Month => "month", .Quarter => "quarter", .Year => "year" } }
+
+/// Days since 1970 of a date.
+pub fn day_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let of_era = y - era * 400
+    let of_year = (153 * (month + (if month > 2 { -3 } else { 9 })) + 2) / 5 + day - 1
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+/// The year, month and day of a day since 1970.
+pub fn date_of(day: i64) -> (i64, i64, i64) {
+    let z = day + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let of_era = z - era * 146_097
+    let y = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365
+    let of_year = of_era - (365 * y + y / 4 - y / 100)
+    let m = (5 * of_year + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    (y + era * 400 + (if month <= 2 { 1 } else { 0 }), month, of_year - (153 * m + 2) / 5 + 1)
+}
+
+/// The digits at `i`, `least` to `most` of them, and where they end.
+priv fn digits(b: [u8], i: u64, least: u64, most: u64) -> Option<(i64, u64)> {
+    let n: i64 = 0
+    let at = i
+    while at < b.len() && at < i + most && b[at] >= '0' && b[at] <= '9' { n = n * 10 + (b[at] - '0').to_i64(); at += 1 }
+    if at < i + least { .None } else { .Some((n, at)) }
+}
+
+/// Days since 1970 of a date such as `2026-06-09`, `2026-06`, `2026` or one with a time after it.
+pub fn parse_day(text: str) -> Option<i64> {
+    let t = text.trim().clone()
+    let b: [u8] = t
+    let .Some((year, i)) = digits(b, 0, 4, 4) else { return .None }
+    if i == b.len() { return .Some(day_of(year, 1, 1)) }
+    let sep = b[i]
+    if sep != '-' && sep != '/' { return .None }
+    let .Some((month, j)) = digits(b, i + 1, 1, 2) else { return .None }
+    if month < 1 || month > 12 { return .None }
+    if j == b.len() { return .Some(day_of(year, month, 1)) }
+    if b[j] != sep { return .None }
+    let .Some((day, k)) = digits(b, j + 1, 1, 2) else { return .None }
+    let at = day_of(year, month, day)
+    if day < 1 || date_of(at).1 != month { return .None }
+    if k < b.len() && b[k] != 'T' && b[k] != ' ' { return .None }
+    .Some(at)
+}
+
+/// `2026-06-09`
+priv fn iso(day: i64) -> str {
+    let (y, m, d) = date_of(day)
+    "$y-${if m < 10 { "0" } else { "" }}$m-${if d < 10 { "0" } else { "" }}$d"
+}
+
+/// The colour of a status that most people mean the same by.
+pub fn status_color(text: str) -> Option<str> {
+    let s = std.text.join([w.clone() for w in std.text.lower(text).split(" ") if !w.trim().is_empty()], " ")
+    match s {
+        "done" | "complete" | "completed" | "closed" | "shipped" => .Some("#2ecc71")
+        "in progress" | "in-progress" | "doing" | "active" | "wip" | "started" | "ongoing" => .Some("#3498db")
+        "todo" | "to do" | "to-do" | "planned" | "backlog" | "open" | "not started" | "new" | "pending" => .Some("#95a5a6")
+        _ => .None
+    }
+}
+
+/// The periods that cover `first..=last`: the day each starts, its name, and whether a longer one starts too.
+priv fn periods(first: i64, last: i64, scale: Scale) -> Vec<(i64, str, bool)> fails { Bad } {
+    let out: Vec<(i64, str, bool)> = []
+    if ((last - first).to_f64() / (match scale { .Week => 7.0, .Month => 30.0, .Quarter => 91.0, .Year => 365.0 })) > MOST_TICKS.to_f64() { fail Bad { why: "these dates are too far apart to draw" } }
+    if scale is .Week {
+        // Back to a Monday; 1970 began on a Thursday.
+        let off = (first + 3) % 7
+        let d = first - (if off < 0 { off + 7 } else { off })
+        let was: i64 = 0
+        while true {
+            let (_, m, day) = date_of(d)
+            out.push((d, "$day ${MONTHS[(m - 1).to_u64()]}", m != was))
+            was = m
+            if d > last { return out }
+            d += 7
+        }
+    }
+    let step: i64 = match scale { .Year => 12, .Quarter => 3, _ => 1 }
+    let (y, m, _) = date_of(first)
+    let month = m - 1 - (m - 1) % step
+    while true {
+        let d = day_of(y, month + 1, 1)
+        match scale {
+            .Year => out.push((d, "$y", y % 10 == 0))
+            .Quarter => out.push((d, "Q${month / 3 + 1} $y", month == 0))
+            _ => out.push((d, "${MONTHS[month.to_u64()]} $y", month % 3 == 0))
+        }
+        if d > last { return out }
+        month += step
+        if month > 11 { month -= 12; y += 1 }
+    }
+    out
+}
+
+/// How many primary parents are above a node.
+priv fn Graph.depth(g: Graph, i: u64) -> u64 {
+    let seen: Set<u64> = Set.new()
+    let _ = seen.insert(i)
+    let n: u64 = 0
+    let at = g.nodes[i].parent
+    while at is .Some(p) {
+        if !seen.insert(p) { break }
+        n += 1
+        at = g.nodes[p].parent
+    }
+    n
+}
+
+/// The rows from top to bottom: by date, with children below their parent unless the block says otherwise.
+priv fn Graph.rows_of(g: Graph, o: Gantt, seen: Vec<bool>, dates: Vec<(Option<i64>, Option<i64>)>) -> Vec<u64> {
+    // Without a date a note goes last.
+    let key = [if dates[i].0 is .Some(a) { a } else { dates[i].1 ?? std.i64.MAX } for i in 0..g.nodes.len()]
+    let all: Vec<u64> = []
+    for row in g.levels { for i in row { if seen[i] { all.push(i) } } }
+    if !o.grouped {
+        all.sort_by_key { i => order_of(g.nodes[i].path) }
+        if o.by_start { all.sort_by { a, b => key[a].cmp(key[b]) } }
+        return all
+    }
+    let out: Vec<u64> = []
+    let done: Vec<bool> = std.Vec.filled(g.nodes.len(), false)
+    let stack = [i for i in all if !(g.nodes[i].parent is .Some(p) && seen[p])]
+    g.by_date(o, key, mut stack)
+    while stack.try_pop() is .Some(i) {
+        if done[i] { continue }
+        done[i] = true
+        out.push(i)
+        let kids = [k for k in g.own_kids(i) if seen[k]]
+        g.by_date(o, key, mut kids)
+        for k in kids { stack.push(k) }
+    }
+    // Notes that are each other's parents have no root.
+    for i in all { if !done[i] { out.push(i) } }
+    out
+}
+
+/// Sorts from last to first, as they come off a stack.
+priv fn Graph.by_date(g: Graph, o: Gantt, key: Vec<i64>, mut some: Vec<u64>) {
+    some.sort_by { a, b => g.nodes[b].order.cmp(g.nodes[a].order) }
+    if o.by_start { some.sort_by { a, b => key[b].cmp(key[a]) } }
+}
+
+/// The chart of the nodes that are `seen`. `today` is a day since 1970.
+pub fn Graph.chart(g: Graph, c: Config, seen: Vec<bool>, scale: Scale, large: bool, today: Option<i64>) -> Chart fails { Bad } {
+    let .Some(o) = c.gantt else { fail Bad { why: "gantt view needs `gantt: { start, end }` field names." } }
+    if o.start.is_empty() || o.end.is_empty() { fail Bad { why: "gantt view needs `gantt: { start, end }` field names." } }
+    let px = scale.day_w()
+    let dense: f64 = if large { 1.4 } else { 1.0 }
+    let row_h = (50.0 * dense).round()
+    let gap = (6.0 * dense).round()
+    let dates = [(parse_day(field_text(n.fields, o.start)), parse_day(field_text(n.fields, o.end))) for n in g.nodes]
+    let ids = g.rows_of(o, seen, dates)
+    let first = std.i64.MAX
+    let last = std.i64.MIN
+    for i in ids {
+        for d in [dates[i].0, dates[i].1] { if d is .Some(x) { first = std.num.min(first, x); last = std.num.max(last, x) } }
+    }
+    let ticks: Vec<Tick> = []
+    let now: Option<f64> = .None
+    let day0: i64 = 0
+    let right = NAMES_W + 40.0
+    if first <= last {
+        let all = periods(first, last, scale)?
+        day0 = all[0].0
+        for t in all { ticks.push(Tick { x: NAMES_W + (t.0 - day0).to_f64() * px, label: t.1.clone(), major: t.2 }) }
+        right = ticks[ticks.len() - 1].x
+        if today is .Some(d) && d >= day0 && d <= all[all.len() - 1].0 { now = .Some(NAMES_W + (d - day0).to_f64() * px) }
+    }
+    let rows: Vec<Row> = []
+    for k in 0..ids.len() {
+        let i = ids[k]
+        let n = g.nodes[i]
+        let done = if o.progress.is_empty() { n.progress } else { number(n.fields.at(o.progress)) }
+        let bar: Option<Span> = .None
+        let mark: Option<f64> = .None
+        let range = ""
+        match dates[i] {
+            (.Some(a), .Some(b)) => {
+                range = "${iso(a)} → ${iso(b)}"
+                if b > a {
+                    let w = (b - a).to_f64() * px
+                    bar = .Some(Span { x: NAMES_W + (a - day0).to_f64() * px, w, done: if done is .Some(p) { .Some(w * std.f64.clamp(p, 0.0, 100.0) / 100.0) } else { .None } })
+                } else { mark = .Some(NAMES_W + (a - day0).to_f64() * px) }
+            }
+            (.Some(a), .None) | (.None, .Some(a)) => { range = iso(a); mark = .Some(NAMES_W + (a - day0).to_f64() * px) }
+            _ => {}
+        }
+        let tags = if o.labels { std.text.join([t.text.clone() for t in n.tags], " · ") } else { "" }
+        let status = field_text(n.fields, o.status).trim().clone()
+        let tip = n.title.clone()
+        if !range.is_empty() { tip.push("\n$range") }
+        if !status.is_empty() { tip.push("\nStatus: $status") }
+        if done is .Some(p) { tip.push("\nProgress: ${std.f64.clamp(p, 0.0, 100.0).round().to_u64()}%") }
+        if !tags.is_empty() { tip.push("\nTags: $tags") }
+        rows.push(Row {
+            node: i, y: CHART_TOP + k.to_f64() * (row_h + gap), depth: if o.grouped { g.depth(i) } else { 0 }
+            color: status_color(status) ?? n.color, bar, mark, tags: move tags, tip: move tip, has_kids: !g.own_kids(i).is_empty()
+        })
+    }
+    let bottom = if rows.is_empty() { CHART_TOP } else { rows[rows.len() - 1].y + row_h }
+    Chart {
+        rows: move rows, ticks: move ticks, today: now, row_h, title: TITLE_SIZE * dense, sub: SUB_SIZE * dense
+        bar_h: (14.0 * dense).round(), line_h: (15.0 * dense).round(), indent: (14.0 * dense).round(), right, bottom
+    }
+}

@@ -1,0 +1,395 @@
+/// The movement when a section or list item folds or unfolds: the lines below slide, and what is
+/// hidden or shown fades. Only the drawing moves. The layout, and so every click and key, is at its
+/// end from the start, and only lines on screen take part, however long the note is.
+///
+/// `State.before_slide` notes where lines are before the folds change, `State.settle_slide` works out
+/// the movement once the new layout is known, and `draw_page` paints it. Anything else that moves the
+/// page (typing, scrolling, a jump, another width) ends it at once.
+namespace app
+
+/// A line that was on screen: how far down the page it showed, and how clearly.
+priv struct Seen { line: u64, y: f32, alpha: f32, look: LineBox, text: str, framed: Option<Framed> = .None }
+
+pub struct Before {
+    doc: u64, rev: u64
+    /// Of every line, from the top of the page.
+    tops: Vec<f32>
+    away: Vec<bool>
+    seen: Vec<Seen> = []
+}
+
+/// Lines `from..to` that move together: how far from their place they start and end. The end differs
+/// from 0 only for lines that leave the page. `side`: how far to the right of it they start.
+@derive(Copy)
+pub struct Strip { pub from: u64, pub to: u64, start: f32 = 0.0, end: f32 = 0.0, side: f32 = 0.0 }
+
+/// Lines that come or, if `leaves`, go. Those are lines of `Slide.gone`. `after`: how many strips are above.
+@derive(Copy)
+priv struct Fade { from: u64, to: u64, leaves: bool, start: f32, end: f32, alpha: f32, after: u64 }
+
+pub struct Slide {
+    doc: u64, at_ns: u64
+    // It ends when one of these changes.
+    rev: u64, scroll: f32, height: f32, width: f32
+    strips: Vec<Strip> = []
+    fades: Vec<Fade> = []
+    /// Lines that are hidden now, as they were, with `tops` from the top of the page.
+    gone: Layout
+    gone_text: core.buffer.Buffer
+    /// The line of the note that each of them is.
+    gone_at: Vec<u64> = []
+}
+
+/// Longer than the spring takes to arrive.
+priv const SLIDE_NS: u64 = 400_000_000
+
+priv fn mix(a: f32, b: f32, p: f32) -> f32 { a + (b - a) * p }
+
+pub fn Strip.shift(t: Strip, p: f32) -> f32 { mix(t.start, t.end, p) }
+
+pub fn Strip.aside(t: Strip, p: f32) -> f32 { mix(t.side, 0.0, p) }
+
+priv fn Fade.shift(o: Fade, p: f32) -> f32 { mix(o.start, o.end, p) }
+priv fn Fade.shows(o: Fade, p: f32) -> f32 { mix(o.alpha, if o.leaves { 0.0 } else { 1.0 }, p) }
+
+/// How far what is at `y` in the layout is from its place, for what is painted over the lines.
+pub fn drift(l: Layout, strips: Vec<Strip>, y: f32, p: f32) -> f32 {
+    if p >= 1.0 { return 0.0 }
+    let n = l.line_at(y + 1.0)
+    for t in strips { if n >= t.from && n < t.to { return t.shift(p) } }
+    0.0
+}
+
+/// The same, sideways.
+pub fn aside(l: Layout, strips: Vec<Strip>, y: f32, p: f32) -> f32 {
+    let n = l.line_at(y + 1.0)
+    for t in strips { if n >= t.from && n < t.to { return t.aside(p) } }
+    0.0
+}
+
+/// Whether the page of tab `i` is moving.
+pub fn State.slides(s: State, i: u64) -> bool { s.slide is .Some(q) && q.doc == s.docs[i].id }
+
+/// How far the movement is, for when another starts before it ends. As `motion.SWIFT`, which draws it.
+pub fn Slide.progress(q: Slide, now_ns: u64) -> f32 {
+    let t = (now_ns - q.at_ns).to_f32() / 1.0e9 * 6.2832 / motion.SWIFT.enter.duration
+    1.0 - (1.0 + t) * (0.0 - t).exp()
+}
+
+/// The block whose drawing shows on line `i`.
+priv fn Layout.frame_of(l: Layout, i: u64) -> Option<Framed> { if l.lines[i].role is .Shown | .Foot && l.framed_at(i) is .Some(k) { .Some(l.framed[k]) } else { .None } }
+
+/// A copy of line `i` as it shows, with its drawing even if that belongs to a line above.
+priv fn Layout.look_of(l: Layout, i: u64) -> LineBox {
+    let out = l.lines[i].clone()
+    if out.role is .Foot && l.frame_of(i) is .Some(f) { out.drawing = l.lines[f.from].drawing.clone() }
+    out
+}
+
+/// To be called before a command changes folds of the note in use.
+pub fn State.before_slide(mut s: State) {
+    if s.still || s.before is .Some(_) { return }
+    let i = s.cur
+    let h = s.page_h(s.docs[i].pane)
+    let y0 = PAGE_TOP - s.docs[i].scroll
+    let n = s.docs[i].layout.lines.len()
+    let tops = [s.docs[i].layout.tops[k] + y0 for k in 0..n]
+    let alpha: Vec<f32> = [1.0 for _ in 0..n]
+    let left: Vec<Seen> = []
+    if s.slide is .Some(q) && q.doc == s.docs[i].id {
+        let p = q.progress(s.now_ns)
+        // Lines off the page go with the strip above them, but never past the one below.
+        for j in 0..q.strips.len() {
+            let t = q.strips[j]
+            let until = if j + 1 < q.strips.len() { q.strips[j + 1].from } else { n }
+            let most = if until < n { tops[until] + q.strips[j + 1].shift(p) } else { std.f32.MAX }
+            for k in (if j == 0 { 0 } else { t.from })..until {
+                tops[k] += t.shift(p)
+                if k >= t.to { tops[k] = std.num.min(tops[k], most) }
+            }
+        }
+        for o in q.fades {
+            for k in o.from..o.to {
+                if o.leaves {
+                    left.push(Seen { line: q.gone_at[k], y: q.gone.tops[k] + o.shift(p), alpha: o.shows(p), look: q.gone.look_of(k), text: q.gone_text.line(k).to_owned(), framed: q.gone.frame_of(k) })
+                } else { tops[k] = s.docs[i].layout.tops[k] + y0 + o.shift(p); alpha[k] = o.shows(p) }
+            }
+        }
+    }
+    let b = Before { doc: s.docs[i].id, rev: s.docs[i].buf.rev, tops: move tops, away: [s.docs[i].layout.lines[k].away for k in 0..n] }
+    let g: u64 = 0
+    for k in 0..n {
+        if b.away[k] {
+            if g < left.len() && left[g].line == k { b.seen.push(left[g].clone()); g += 1 }
+        } else if b.tops[k] < h && b.tops[k] + s.docs[i].layout.lines[k].h > 0.0 {
+            b.seen.push(Seen { line: k, y: b.tops[k], alpha: alpha[k], look: s.docs[i].layout.look_of(k), text: s.docs[i].buf.line(k).to_owned(), framed: s.docs[i].layout.frame_of(k) })
+        }
+    }
+    s.before = .Some(move b)
+}
+
+/// Once a turn, when every page is laid out: starts the movement that `before_slide` announced, and
+/// ends one that is over or out of date.
+pub fn State.settle_slide(mut s: State) {
+    if std.mem.replace(mut s.shown, .None) is .Some(b) {
+        s.before = .None
+        s.slide = if s.has_doc() && s.docs[s.cur].id == b.doc && s.docs[s.cur].buf.rev == b.rev { s.slide_moved(s.cur, b) } else { .None }
+        if s.slide is .Some(_) { s.slide_no += 1 }
+        return
+    }
+    if std.mem.replace(mut s.before, .None) is .Some(b) {
+        s.slide = .None
+        for i in 0..s.docs.len() {
+            if s.docs[i].id == b.doc && s.front(s.docs[i].pane) == .Some(i) && s.docs[i].buf.rev == b.rev && s.docs[i].layout.lines.len() == b.away.len() {
+                s.slide = s.slide_from(i, b)
+                if s.slide is .Some(_) { s.slide_no += 1 }
+            }
+        }
+        return
+    }
+    let over = if s.slide is .Some(q) {
+        let live = false
+        for i in 0..s.docs.len() {
+            if s.docs[i].id == q.doc && s.front(s.docs[i].pane) == .Some(i) {
+                live = s.docs[i].buf.rev == q.rev && s.docs[i].scroll == q.scroll && s.docs[i].layout.height() == q.height && s.docs[i].layout.width == q.width
+            }
+        }
+        !live || s.still || s.now_ns > q.at_ns + SLIDE_NS
+    } else { false }
+    if over { s.slide = .None }
+}
+
+/// A line in sight before and after, from `a` to `b` down the page.
+@derive(Copy)
+priv struct Kept { line: u64, a: f32, b: f32, h: f32, joined: bool }
+
+/// A line in sight only before or only after. `seen` is its place in `Before.seen`, if it is there.
+@derive(Copy)
+priv struct Other { line: u64, leaves: bool, seen: Option<u64>, after: u64 }
+
+priv fn State.slide_from(s: State, i: u64, b: Before) -> Option<Slide> {
+    let h = s.page_h(s.docs[i].pane)
+    let y0 = PAGE_TOP - s.docs[i].scroll
+    let n = b.away.len()
+    let kept: Vec<Kept> = []
+    let others: Vec<Other> = []
+    // The lines on screen before or now, in order.
+    let k = s.docs[i].layout.line_at(std.num.max(0.0, 0.0 - y0))
+    let g: u64 = 0
+    let joined = false
+    loop {
+        while k < n && s.docs[i].layout.lines[k].away { k += 1 }
+        let here = if k < n && s.docs[i].layout.tops[k] + y0 < h { k } else { n }
+        let line = if g < b.seen.len() { std.num.min(here, b.seen[g].line) } else { here }
+        if line >= n { break }
+        let seen: Option<u64> = if g < b.seen.len() && b.seen[g].line == line { .Some(g) } else { .None }
+        let leaves = s.docs[i].layout.lines[line].away
+        let whole = if seen is .Some(m) { !b.away[line] && b.seen[m].alpha > 0.99 } else { !b.away[line] }
+        if !leaves && whole {
+            kept.push(Kept { line, a: b.tops[line], b: s.docs[i].layout.tops[line] + y0, h: s.docs[i].layout.lines[line].h, joined })
+            joined = true
+        } else {
+            others.push(Other { line, leaves, seen, after: kept.len() })
+            joined = false
+        }
+        if line == k { k += 1 }
+        if seen is .Some(_) { g += 1 }
+    }
+    if kept.is_empty() { return .None }
+    // Far lines come from, or go to, just past the page, as one block and in no more time than near ones.
+    let far = h * 2.0
+    for j in 0..kept.len() {
+        let (a, z) = (kept[j].a, kept[j].b)
+        if a > far { kept[j].a = if j > 0 { std.num.max(far, kept[j - 1].a + z - kept[j - 1].b) } else { far } }
+        if z > far { kept[j].b = if j > 0 { std.num.max(far, kept[j - 1].b + a - kept[j - 1].a) } else { far } }
+    }
+    let tallest: f32 = 0.0
+    for t in kept { tallest = std.num.max(tallest, t.h) }
+    // The same for every line, so that they stay in order.
+    let top = 0.0 - h - tallest
+    for back in 0..kept.len() {
+        let j = kept.len() - 1 - back
+        let (a, z) = (kept[j].a, kept[j].b)
+        let below = j + 1 < kept.len()
+        if a < top { kept[j].a = if below { std.num.min(top, kept[j + 1].a - (kept[j + 1].b - z)) } else { top } }
+        if z < top { kept[j].b = if below { std.num.min(top, kept[j + 1].b - (kept[j + 1].a - a)) } else { top } }
+    }
+    let q = Slide { doc: b.doc, at_ns: s.now_ns, rev: b.rev, scroll: s.docs[i].scroll, height: s.docs[i].layout.height(), width: s.docs[i].layout.width, gone: Layout { width: s.docs[i].layout.width, size: s.docs[i].layout.size }, gone_text: core.buffer.Buffer.from_text("") }
+    // How many strips the first lines of `kept` make up.
+    let strips_at: Vec<u64> = [0]
+    for t in kept {
+        let place = s.docs[i].layout.tops[t.line] + y0
+        let (start, end) = (t.a - place, t.b - place)
+        let m = q.strips.len()
+        if t.joined && m > 0 && (q.strips[m - 1].start - start).abs() < 0.5 && (q.strips[m - 1].end - end).abs() < 0.5 {
+            q.strips[m - 1].to = t.line + 1
+        } else { q.strips.push(Strip { from: t.line, to: t.line + 1, start, end }) }
+        strips_at.push(q.strips.len())
+    }
+    let text = ""
+    for o in others {
+        let after = strips_at[o.after]
+        // Between two strips, lines go with the one above.
+        let by = q.strips[if after > 0 { after - 1 } else { 0 }]
+        let place = s.docs[i].layout.tops[o.line] + y0
+        let alpha: f32 = if o.seen is .Some(m) { b.seen[m].alpha } else { 0.0 }
+        let start: f32 = if o.leaves { 0.0 } else if o.seen is .Some(m) { b.seen[m].y - place } else { by.start - by.end }
+        let end = if o.leaves { by.end - by.start } else { 0.0 }
+        let m = q.fades.len()
+        let same = m > 0 && q.fades[m - 1].leaves == o.leaves && q.fades[m - 1].after == after && (q.fades[m - 1].start - start).abs() < 0.5 && (q.fades[m - 1].alpha - alpha).abs() < 0.01
+        let at = if o.leaves { q.gone.lines.len() } else { o.line }
+        if !same {
+            // An empty line keeps the blocks of two groups apart.
+            if o.leaves && at > 0 {
+                q.gone.lines.push(LineBox { h: 0.0, kind: s.docs[i].layout.lines[o.line].kind, away: true })
+                q.gone.tops.push(q.gone.tops[at - 1] + q.gone.lines[at - 1].h)
+                q.gone_at.push(o.line)
+                text.push("\n")
+                at += 1
+            }
+            q.fades.push(Fade { from: at, to: at, leaves: o.leaves, start, end, alpha, after })
+        }
+        let last = q.fades.len() - 1
+        q.fades[last].to = at + 1
+        if o.leaves && o.seen is .Some(m) {
+            q.gone.lines.push(b.seen[m].look.clone())
+            // The line with the drawing may not have been on screen, so each line that shows it has it.
+            if b.seen[m].framed is .Some(f) { q.gone.framed.push(Framed { from: at, to: at + 1, ..f }) }
+            q.gone.tops.push(b.seen[m].y)
+            q.gone_at.push(o.line)
+            text.push(b.seen[m].text)
+            text.push("\n")
+        }
+    }
+    let m = q.gone.lines.len()
+    if m > 0 { q.gone.tops.push(q.gone.tops[m - 1] + q.gone.lines[m - 1].h) }
+    q.gone_text = core.buffer.Buffer.from_text(text)
+    let moves = for t in q.strips { if (t.start - t.end).abs() >= 0.5 { break true } } else { !q.fades.is_empty() }
+    if moves { .Some(move q) } else { .None }
+}
+
+// ---- Lines that trade places
+
+/// Where lines were on the page before blocks moved: `tops` from its top, and `sides` from the text column.
+pub struct Shown { doc: u64, rev: u64, pub tops: Vec<f32>, pub sides: Vec<f32> }
+
+/// Where the lines of the note in use show now; `.None` if nothing is to move.
+pub fn State.shown_now(mut s: State) -> Option<Shown> {
+    s.before_slide()
+    let .Some(b) = std.mem.replace(mut s.before, .None) else { return .None }
+    let lay = s.docs[s.cur].layout
+    .Some(Shown { doc: b.doc, rev: b.rev, tops: b.tops.clone(), sides: [l.inset for l in lay.lines] })
+}
+
+/// For the lines of the note as it is at `rev`, of which line `i` was `from[i]`.
+pub fn Shown.after(o: Shown, from: Vec<u64>, rev: u64) -> Shown {
+    let nan: f32 = 0.0 / 0.0
+    Shown { doc: o.doc, rev, tops: [if n < o.tops.len() { o.tops[n] } else { nan } for n in from], sides: [if n < o.sides.len() { o.sides[n] } else { nan } for n in from] }
+}
+
+/// `edited` after lines `first..=last` traded places with the line below them, or above. They slide from where
+/// `shown` has them.
+pub fn State.edited_places(mut s: State, move shown: Option<Shown>, change: Option<core.buffer.Change>, first: u64, last: u64, down: bool) needs { ui.WindowHost } {
+    if change is .None { return }
+    s.edited(change)
+    let .Some(q) = shown else { return }
+    let from = [k for k in 0..s.docs[s.cur].buf.line_count()]
+    for k in first..last + 1 { if down { from[k + 1] = k } else { from[k - 1] = k } }
+    if down { from[first] = last + 1 } else { from[last] = first - 1 }
+    s.shown = .Some(q.after(from, s.docs[s.cur].buf.rev))
+}
+
+/// Moves the selected lines past the one below them, or above.
+pub fn State.shift_lines(mut s: State, down: bool) needs { ui.WindowHost } {
+    let shown = s.shown_now()
+    let sel = s.docs[s.cur].buf.sel
+    let (lo, hi) = if sel.head < sel.anchor { (sel.head, sel.anchor) } else { (sel.anchor, sel.head) }
+    let last = if hi.line > lo.line && hi.col == 0 { hi.line - 1 } else { hi.line }
+    let done = s.docs[s.cur].buf.move_lines(down)
+    s.edited_places(move shown, done, lo.line, last, down)
+}
+
+/// The movement from there to where the lines are now.
+priv fn State.slide_moved(s: State, i: u64, b: Shown) -> Option<Slide> {
+    let h = s.page_h(s.docs[i].pane)
+    let lay = s.docs[i].layout
+    let y0 = PAGE_TOP - s.docs[i].scroll
+    let strips: Vec<Strip> = []
+    for n in 0..std.num.min(lay.lines.len(), b.tops.len()) {
+        if lay.lines[n].away { continue }
+        let y = lay.tops[n] + y0
+        let tall = lay.lines[n].h
+        let new = b.tops[n].is_nan()
+        let was = if new { y } else { b.tops[n] }
+        if (y >= h || y + tall <= 0.0) && (was >= h || was + tall <= 0.0) { continue }
+        let m = strips.len()
+        let joined = m > 0 && for k in strips[m - 1].to..n { if !lay.lines[k].away { break false } } else { true }
+        // An empty line that is new goes with the one above.
+        if new { if joined { strips[m - 1].to = n + 1 } else { strips.push(Strip { from: n, to: n + 1 }) }; continue }
+        let start = was - y
+        let side = if lay.lines[n].kind.block is .Blank { 0.0 } else { b.sides[n] - lay.lines[n].inset }
+        if joined && (strips[m - 1].start - start).abs() < 0.5 && ((strips[m - 1].side - side).abs() < 0.5 || lay.lines[n].kind.block is .Blank) { strips[m - 1].to = n + 1 }
+        else { strips.push(Strip { from: n, to: n + 1, start, side }) }
+    }
+    // What comes from far away, or goes there, does so from just past the page.
+    for k in 0..strips.len() {
+        let a = lay.tops[strips[k].from] + y0
+        let z = lay.tops[strips[k].to] + y0
+        let start = strips[k].start
+        if a + start > h { strips[k].start = h - a } else if z + start < 0.0 { strips[k].start = 0.0 - z }
+        if a > h { strips[k].end = h - a } else if z < 0.0 { strips[k].end = 0.0 - z }
+    }
+    let moves = for t in strips { if (t.start - t.end).abs() >= 0.5 || t.side.abs() >= 0.5 { break true } } else { false }
+    if !moves { return .None }
+    .Some(Slide { doc: b.doc, at_ns: s.now_ns, rev: b.rev, scroll: s.docs[i].scroll, height: lay.height(), width: lay.width, strips, gone: Layout { width: lay.width, size: lay.size }, gone_text: core.buffer.Buffer.from_text("") })
+}
+
+// ---- Drawing
+
+/// How far the movement of tab `d` is: 1 when there is none. A spring needs a frame at 0 before it can
+/// go to 1, so the next one always waits there.
+pub fn slide_spring(s: State, d: u64, mut v: ui.View<Msg>) -> f32 {
+    let _ = v.spring("slide${s.slide_no + 1}", 0.0, motion.SWIFT)
+    if !s.slides(d) { return 1.0 }
+    let p = v.spring("slide${s.slide_no}", 1.0, motion.SWIFT)
+    if p > 0.998 { 1.0 } else { std.num.max(0.0, p) }
+}
+
+/// The lines that come and go, each group cut off where the lines above and below it are by now.
+pub fn draw_fades(s: State, p: Palette, d: u64, q: Slide, at: f32, x0: f32, y0: f32, mut v: ui.View<Msg>) {
+    let h = s.page_h(s.docs[d].pane)
+    for k in 0..q.fades.len() {
+        let o = q.fades[k]
+        let top: f32 = 0.0
+        let bottom = h
+        if o.after > 0 { let t = q.strips[o.after - 1]; top = std.num.max(0.0, y0 + s.docs[d].layout.tops[t.to] + t.shift(at)) }
+        if o.after < q.strips.len() { let t = q.strips[o.after]; bottom = std.num.min(h, y0 + s.docs[d].layout.tops[t.from] + t.shift(at)) }
+        if bottom - top < 1.0 { continue }
+        let hold = v.style(ui.Style { pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0, specified: true } })
+        v.col_at("fade", k, ui.Box { w: .Fill, h: .Hug, style: hold }) { mut v =>
+            let cut = v.style(ui.Style { clip_children: true, opacity: o.shows(at) })
+            v.stack("cut", ui.Box { w: .Fill, h: .Fixed { pt: bottom - top }, style: cut }) { mut v =>
+                v.stack("lines", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    if o.leaves { draw_lines(s, p, q.gone, q.gone_text, o, x0, o.shift(at) - top, bottom - top, mut v) }
+                    else { draw_lines(s, p, s.docs[d].layout, s.docs[d].buf, o, x0, y0 + o.shift(at) - top, bottom - top, mut v) }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_lines(s: State, p: Palette, lay: Layout, b: core.buffer.Buffer, o: Fade, x0: f32, y0: f32, bottom: f32, mut v: ui.View<Msg>) {
+    paint_blocks(p, lay, o.from, o.to, false, x0, y0, mut v)
+    for n in o.from..o.to { if !lay.lines[n].away { paint_back(s, p, lay, n, x0, y0, mut v) } }
+    for n in o.from..o.to {
+        if lay.lines[n].away { continue }
+        paint_line(s, p, lay, b, n, x0, y0, mut v)
+        paint_embeds(s, p, lay, n, x0, y0, mut v)
+    }
+    for n in o.from..o.to {
+        draw_pictures(s, lay, "", n, x0, y0, mut v)
+        draw_callout_icon(s, p, lay, "", n, x0, y0, mut v)
+        draw_drawing(s, p, lay, "", n, x0, y0, bottom, mut v)
+        draw_embedded(s, p, lay, "", n, x0, y0, bottom, mut v)
+    }
+}

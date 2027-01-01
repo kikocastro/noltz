@@ -1,0 +1,238 @@
+/// Every command once: its name, its shortcut if it has one, and whether it needs an open note. The key
+/// bindings, the command palette and the shortcut sheet are all built from `COMMANDS`.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum Cmd {
+    QuickOpen, Palette, SearchAll, FindInNote, FindNext, FindPrev, Outline, NewNote, OpenToday, InsertTemplate, Settings, OpenVault, Save, CloseTab, ReopenTab
+    NextTab, PrevTab, Tab(u8), CloseOthers, CloseRight, CloseLeft, CloseAll, CopyPath, CopyLink, ShowInFinder, RevealNote, FollowNote, GoBack, GoForward, FollowLink
+    SplitRight, SplitDown, TabRight, TabDown, NextPane, PrevPane, MoveTab, ToggleProps, StartProps, EditProps, AddProp
+    ToggleSidebar, StickyHeadings, ToggleContents, ToggleLinks, FocusMode, ToggleTheme, SystemTheme, ZoomIn, ZoomOut, ZoomReset, WidthMore, WidthLess, WidthReset, PageFont(Font), Shortcuts
+    Undo, Redo, Bold, Italic, Strike, Highlight, InlineCode, InsertLink, Heading(u8), ToggleTask, ToggleBullet, ToggleOrdered, ToggleQuote, CodeBlock, PastePlain
+    RenameNote, MoveNote, TrashNote, UndoFile, Capture, KeepBoth, TakeDisk
+    /// What it does to the cells of the selection.
+    Table(core.table.Op), FitColumns
+    ReadOnly, ReadMode, Unseen
+    Indent, Outdent, LineUp, LineDown, DuplicateLine, DeleteLine, SelectLine
+    ToggleFold, FoldHere, UnfoldHere, FoldAll, UnfoldAll
+    /// Put the keyboard in a list beside the page, or in a menu.
+    GoFiles, GoAside, ShowMenu
+    DuplicateNote, OpenBeside, Enlarge, Graph, Worktrees, CopiedPath, Changes, DiffNote, Timeline, ResumeReview, BufferDiff
+    ShowMarkdown, CodeLanguage
+    Home, Pin, ClearHistory, FolderOverview
+    OnlyFolder, FolderAbove, AllFolders
+    SwitchSpace, NewSpace, RenameSpace, DuplicateSpace, DeleteSpace
+}
+
+@derive(Copy)
+pub struct Bind { pub ch: u32 = 0, pub named: Option<ui.KeyIn> = .None, pub mods: ui.Mods = ui.Mods {} }
+
+/// `also`: other words for what it does, which find it in the palette.
+pub struct Entry { pub cmd: Cmd, pub name: str, pub keys: str, pub note: bool, pub also: str = "" }
+
+pub const COMMANDS: [Entry; 154] = [
+    Entry { cmd: .QuickOpen, name: "Open quickly", keys: "⌘O", note: false, also: "find file go to note switch jump" },
+    Entry { cmd: .Palette, name: "Command palette", keys: "⌘P", note: false },
+    Entry { cmd: .SearchAll, name: "Search all notes", keys: "⇧⌘F", note: false, also: "find text everywhere grep vault" },
+    Entry { cmd: .FindInNote, name: "Find in note", keys: "⌘F", note: true, also: "search text page" },
+    Entry { cmd: .FindNext, name: "Find next", keys: "⌘G", note: true },
+    Entry { cmd: .FindPrev, name: "Find previous", keys: "⇧⌘G", note: true },
+    Entry { cmd: .Outline, name: "Go to heading", keys: "⌥⌘O", note: true, also: "jump section table of contents" },
+    Entry { cmd: .Changes, name: "Review changes", keys: "⌃⌘R", note: false, also: "git queue worktrees branch staged" },
+    Entry { cmd: .DiffNote, name: "Review changes to this note", keys: "⌃⌘D", note: true, also: "git diff compare HEAD" },
+    Entry { cmd: .Timeline, name: "Note history", keys: "⌃⌘Y", note: true, also: "git revisions timeline" },
+    Entry { cmd: .ResumeReview, name: "Resume review", keys: "", note: false, also: "git changes" },
+    Entry { cmd: .BufferDiff, name: "Compare unsaved note with disk", keys: "", note: true, also: "git buffer diff" },
+    Entry { cmd: .Worktrees, name: "Worktrees and changed files", keys: "⌃⌘G", note: false, also: "git draft branch status review compare" },
+    Entry { cmd: .CopiedPath, name: "Open copied path", keys: "", note: false, also: "clipboard absolute markdown draft file worktree" },
+    Entry { cmd: .Graph, name: "Graph of notes and links", keys: "⌥⌘G", note: false, also: "network map neighbours neighbors backlinks connections whole vault" },
+    Entry { cmd: .NewNote, name: "New note", keys: "⌘N", note: false, also: "create add file page" },
+    Entry { cmd: .OpenToday, name: "Open today's note", keys: "⌘J", note: false, also: "daily journal diary date" },
+    Entry { cmd: .Capture, name: "Quick Capture", keys: "⌃⌥⌘N", note: false, also: "quick capture entry inbox journal daily jot" },
+    Entry { cmd: .InsertTemplate, name: "Insert template", keys: "⇧⌘I", note: true, also: "snippet" },
+    Entry { cmd: .Settings, name: "Daily note settings", keys: "⌘,", note: false, also: "preferences options configure journal template folder" },
+    Entry { cmd: .OpenVault, name: "Open folder as vault", keys: "⇧⌘O", note: false, also: "switch change directory" },
+    Entry { cmd: .SwitchSpace, name: "Switch workspace", keys: "⌃⌘O", note: false, also: "context project change folder vault" },
+    Entry { cmd: .RenameNote, name: "Rename note", keys: "⇧⌘R", note: true, also: "title file name" },
+    Entry { cmd: .MoveNote, name: "Move note to folder", keys: "⇧⌘M", note: true, also: "file directory" },
+    Entry { cmd: .TrashNote, name: "Move note to Trash", keys: "⇧⌘⌫", note: true, also: "delete remove bin" },
+    Entry { cmd: .UndoFile, name: "Undo rename, move, Trash or tick", keys: "⌥⌘Z", note: false, also: "put back restore delete bin file" },
+    Entry { cmd: .KeepBoth, name: "Conflict: keep both versions", keys: "", note: true, also: "changed on disk another program copy resolve" },
+    Entry { cmd: .TakeDisk, name: "Conflict: compare with the version on disk", keys: "", note: true, also: "changed another program theirs reload resolve" },
+    Entry { cmd: .DuplicateNote, name: "Duplicate note", keys: "", note: true, also: "copy file clone" },
+    Entry { cmd: .OpenBeside, name: "Open note in split", keys: "", note: true, also: "beside side by side pane" },
+    Entry { cmd: .Save, name: "Save now", keys: "⌘S", note: true, also: "write disk" },
+    Entry { cmd: .CloseTab, name: "Close tab", keys: "⌘W", note: false, also: "pane" },
+    Entry { cmd: .CloseOthers, name: "Close other tabs", keys: "⌥⌘W", note: true },
+    Entry { cmd: .CloseRight, name: "Close tabs to the right", keys: "⌃⌘→", note: true },
+    Entry { cmd: .CloseLeft, name: "Close tabs to the left", keys: "⌃⌘←", note: true },
+    Entry { cmd: .CloseAll, name: "Close all tabs", keys: "⇧⌘W", note: true },
+    Entry { cmd: .CopyPath, name: "Copy path of note", keys: "⌥⇧⌘C", note: true, also: "file location" },
+    Entry { cmd: .CopyLink, name: "Copy link to note", keys: "⌥⇧⌘L", note: true, also: "url reference" },
+    Entry { cmd: .ShowInFinder, name: "Show note in Finder", keys: "⌥⇧⌘R", note: true, also: "reveal open folder" },
+    Entry { cmd: .RevealNote, name: "Show note in file list", keys: "⇧⌘J", note: true, also: "sidebar locate" },
+    Entry { cmd: .FollowNote, name: "Turn following the current note in the file list on or off", keys: "", note: false, also: "sidebar auto reveal" },
+    Entry { cmd: .ReadOnly, name: "Turn read-only mode on or off", keys: "⌥⌘R", note: false, also: "lock protect view edit" },
+    Entry { cmd: .ReadMode, name: "Read or edit this note", keys: "⌘R", note: true, also: "reading mode view preview switch" },
+    Entry { cmd: .Unseen, name: "List files that are not shown", keys: "⌥⌘U", note: false, also: "hidden skipped missing" },
+    Entry { cmd: .ReopenTab, name: "Reopen closed tab", keys: "⇧⌘T", note: false, also: "undo close restore" },
+    Entry { cmd: .NextTab, name: "Next tab", keys: "⇧⌘]", note: false },
+    Entry { cmd: .PrevTab, name: "Previous tab", keys: "⇧⌘[", note: false },
+    Entry { cmd: .Tab(1), name: "Go to tab 1", keys: "⌘1", note: false },
+    Entry { cmd: .Tab(2), name: "Go to tab 2", keys: "⌘2", note: false },
+    Entry { cmd: .Tab(3), name: "Go to tab 3", keys: "⌘3", note: false },
+    Entry { cmd: .Tab(4), name: "Go to tab 4", keys: "⌘4", note: false },
+    Entry { cmd: .Tab(5), name: "Go to tab 5", keys: "⌘5", note: false },
+    Entry { cmd: .Tab(9), name: "Go to last tab", keys: "⌘9", note: false },
+    Entry { cmd: .SplitRight, name: "Split right", keys: "⌥⌘\\", note: false, also: "pane column side by side vertical" },
+    Entry { cmd: .SplitDown, name: "Split down", keys: "⌥⌘-", note: false, also: "pane row horizontal" },
+    Entry { cmd: .NextPane, name: "Next pane", keys: "⌥⌘→", note: false, also: "split focus" },
+    Entry { cmd: .PrevPane, name: "Previous pane", keys: "⌥⌘←", note: false, also: "split focus" },
+    Entry { cmd: .TabRight, name: "Move tab to a split on the right", keys: "⌃⌥⌘→", note: true, also: "pane column side by side" },
+    Entry { cmd: .TabDown, name: "Move tab to a split below", keys: "⌃⌥⌘↓", note: true, also: "pane row horizontal" },
+    Entry { cmd: .MoveTab, name: "Move tab to next pane", keys: "⌥⌘M", note: true, also: "split" },
+    Entry { cmd: .GoBack, name: "Go back", keys: "⌘[", note: false, also: "history previous note" },
+    Entry { cmd: .GoForward, name: "Go forward", keys: "⌘]", note: false, also: "history next note" },
+    Entry { cmd: .FollowLink, name: "Follow link under caret", keys: "⌘↩", note: true, also: "open url" },
+    Entry { cmd: .GoFiles, name: "Go to file list", keys: "⇧⌘E", note: false, also: "keyboard focus sidebar explorer files tree" },
+    Entry { cmd: .OnlyFolder, name: "Show only this folder in file list", keys: "⌃⌘E", note: false, also: "focus root zoom into hoist isolate sidebar tree directory subfolder" },
+    Entry { cmd: .FolderAbove, name: "Show the folder above in file list", keys: "⌃⌘↑", note: false, also: "up parent root zoom out sidebar tree directory" },
+    Entry { cmd: .AllFolders, name: "Show all folders in file list", keys: "⌃⌥⌘E", note: false, also: "whole vault root zoom out unfocus reset sidebar tree directory" },
+    Entry { cmd: .GoAside, name: "Go to side panel", keys: "⌥⌘E", note: false, also: "keyboard focus contents backlinks" },
+    Entry { cmd: .ShowMenu, name: "Show menu for what is selected", keys: "⌥⌘↩", note: false, also: "context right click actions" },
+    Entry { cmd: .Enlarge, name: "Open drawing larger", keys: "⇧⌘↩", note: true, also: "diagram mermaid mindmap causalmap map tasks list zoom whole window full screen" },
+    Entry { cmd: .ToggleSidebar, name: "Toggle file list", keys: "⌘\\", note: false, also: "show hide sidebar files tree" },
+    Entry { cmd: .StickyHeadings, name: "Toggle sticky headings", keys: "", note: false, also: "headers scroll section pin" },
+    Entry { cmd: .ToggleContents, name: "Toggle table of contents", keys: "⇧⌘C", note: false, also: "show hide outline headings side panel" },
+    Entry { cmd: .ToggleLinks, name: "Toggle backlinks", keys: "⇧⌘B", note: false, also: "show hide references mentions side panel" },
+    Entry { cmd: .ToggleProps, name: "Fold or unfold properties", keys: "⇧⌘P", note: true, also: "frontmatter metadata yaml show hide" },
+    Entry { cmd: .StartProps, name: "Start properties open or folded", keys: "⌃⌘P", note: false, also: "frontmatter metadata yaml default all notes always collapse contract expand show hide" },
+    Entry { cmd: .EditProps, name: "Edit properties", keys: "⌥⌘P", note: true, also: "frontmatter metadata yaml tags" },
+    Entry { cmd: .AddProp, name: "Add property", keys: "⇧⌘A", note: true, also: "frontmatter metadata yaml tag date" },
+    Entry { cmd: .ToggleFold, name: "Fold or unfold section or list item", keys: "⌥⌘F", note: true, also: "toggle expand contract collapse show hide heading" },
+    Entry { cmd: .FoldHere, name: "Fold section or list item", keys: "⌥⌘[", note: true, also: "collapse hide" },
+    Entry { cmd: .UnfoldHere, name: "Unfold section or list item", keys: "⌥⌘]", note: true, also: "expand show" },
+    Entry { cmd: .FoldAll, name: "Fold all", keys: "⌃⌘[", note: true, also: "collapse" },
+    Entry { cmd: .UnfoldAll, name: "Unfold all", keys: "⌃⌘]", note: true, also: "expand" },
+    Entry { cmd: .FocusMode, name: "Toggle focus mode", keys: "⇧⌘D", note: false, also: "zen distraction free writing full" },
+    Entry { cmd: .ToggleTheme, name: "Switch light or dark theme", keys: "⇧⌘L", note: false, also: "night day appearance colour color mode black white" },
+    Entry { cmd: .SystemTheme, name: "Follow system light or dark", keys: "⌥⌘L", note: false, also: "automatic theme appearance colour color mode" },
+    Entry { cmd: .ZoomIn, name: "Bigger text", keys: "⌘=", note: false, also: "zoom font size larger increase" },
+    Entry { cmd: .ZoomOut, name: "Smaller text", keys: "⌘-", note: false, also: "zoom font size decrease" },
+    Entry { cmd: .ZoomReset, name: "Reset text size", keys: "⌘0", note: false, also: "zoom font default" },
+    Entry { cmd: .WidthMore, name: "Wider page", keys: "⌃⌘=", note: false, also: "line length margins" },
+    Entry { cmd: .WidthLess, name: "Narrower page", keys: "⌃⌘-", note: false, also: "line length margins" },
+    Entry { cmd: .WidthReset, name: "Reset page width", keys: "⌃⌘0", note: false, also: "line length margins automatic" },
+    Entry { cmd: .PageFont(.Sans), name: "Page font: sans", keys: "", note: false, also: "typeface helvetica" },
+    Entry { cmd: .PageFont(.Serif), name: "Page font: serif", keys: "", note: false, also: "typeface book" },
+    Entry { cmd: .PageFont(.Mono), name: "Page font: mono", keys: "", note: false, also: "typeface code monospace typewriter" },
+    Entry { cmd: .Shortcuts, name: "Keyboard shortcuts", keys: "⌘/", note: false, also: "help hotkeys bindings cheat sheet" },
+    Entry { cmd: .Undo, name: "Undo", keys: "⌘Z", note: true },
+    Entry { cmd: .Redo, name: "Redo", keys: "⇧⌘Z", note: true },
+    Entry { cmd: .PastePlain, name: "Paste as plain text", keys: "⇧⌘V", note: true, also: "without formatting" },
+    Entry { cmd: .Bold, name: "Bold", keys: "⌘B", note: true, also: "strong" },
+    Entry { cmd: .Italic, name: "Italic", keys: "⌘I", note: true, also: "emphasis" },
+    Entry { cmd: .Strike, name: "Strikethrough", keys: "⇧⌘X", note: true, also: "cross out delete" },
+    Entry { cmd: .Highlight, name: "Highlight", keys: "⇧⌘H", note: true, also: "mark background" },
+    Entry { cmd: .InlineCode, name: "Inline code", keys: "⌘E", note: true, also: "monospace" },
+    Entry { cmd: .InsertLink, name: "Add or edit link", keys: "⌘K", note: true, also: "url address hyperlink" },
+    Entry { cmd: .Heading(1), name: "Heading 1", keys: "⌥⌘1", note: true, also: "title h1" },
+    Entry { cmd: .Heading(2), name: "Heading 2", keys: "⌥⌘2", note: true, also: "title h2" },
+    Entry { cmd: .Heading(3), name: "Heading 3", keys: "⌥⌘3", note: true, also: "title h3" },
+    Entry { cmd: .Heading(4), name: "Heading 4", keys: "⌥⌘4", note: true, also: "title h4" },
+    Entry { cmd: .Heading(0), name: "Remove heading", keys: "⌥⌘0", note: true, also: "plain text paragraph" },
+    Entry { cmd: .ToggleTask, name: "Toggle task", keys: "⌘L", note: true, also: "check box checkbox todo done tick complete" },
+    Entry { cmd: .ToggleBullet, name: "Toggle bullet list", keys: "⇧⌘8", note: true, also: "unordered points" },
+    Entry { cmd: .ToggleOrdered, name: "Toggle numbered list", keys: "⇧⌘7", note: true, also: "ordered" },
+    Entry { cmd: .ToggleQuote, name: "Toggle quote", keys: "⇧⌘9", note: true, also: "blockquote citation" },
+    Entry { cmd: .CodeBlock, name: "Code block", keys: "⌥⌘C", note: true, also: "fence snippet" },
+    Entry { cmd: .CodeLanguage, name: "Change the language of code", keys: "⌃⌘L", note: true, also: "syntax highlight fence block" },
+    Entry { cmd: .ShowMarkdown, name: "Show Markdown", keys: "⌃⌘M", note: false, also: "source syntax marks hide raw live preview" },
+    Entry { cmd: .Indent, name: "Indent", keys: "⌘'", note: true, also: "nest right" },
+    Entry { cmd: .Outdent, name: "Outdent", keys: "⌘;", note: true, also: "unindent left" },
+    Entry { cmd: .LineUp, name: "Move line up", keys: "⌥↑", note: true, also: "reorder" },
+    Entry { cmd: .LineDown, name: "Move line down", keys: "⌥↓", note: true, also: "reorder" },
+    Entry { cmd: .DuplicateLine, name: "Duplicate line", keys: "⌘D", note: true, also: "copy repeat" },
+    Entry { cmd: .DeleteLine, name: "Delete line", keys: "⇧⌘K", note: true, also: "remove" },
+    Entry { cmd: .SelectLine, name: "Select line", keys: "⇧⌘S", note: true },
+    Entry { cmd: .NewSpace, name: "New workspace", keys: "", note: false, also: "create add context project" },
+    Entry { cmd: .RenameSpace, name: "Rename workspace", keys: "", note: false, also: "name context project" },
+    Entry { cmd: .DuplicateSpace, name: "Duplicate workspace", keys: "", note: false, also: "copy clone context project" },
+    Entry { cmd: .DeleteSpace, name: "Delete workspace", keys: "", note: false, also: "remove context project" },
+    Entry { cmd: .FitColumns, name: "Table: fit columns to text", keys: "", note: true, also: "reset width resize auto" },
+    Entry { cmd: .Table(.RowAbove), name: "Table: insert row above", keys: "", note: true },
+    Entry { cmd: .Table(.RowBelow), name: "Table: insert row below", keys: "", note: true },
+    Entry { cmd: .Table(.RowUp), name: "Table: move row up", keys: "", note: true },
+    Entry { cmd: .Table(.RowDown), name: "Table: move row down", keys: "", note: true },
+    Entry { cmd: .Table(.RowTwice), name: "Table: duplicate row", keys: "", note: true },
+    Entry { cmd: .Table(.RowClear), name: "Table: clear row", keys: "", note: true },
+    Entry { cmd: .Table(.RowDelete), name: "Table: delete row", keys: "", note: true },
+    Entry { cmd: .Table(.ColumnBefore), name: "Table: insert column left", keys: "", note: true },
+    Entry { cmd: .Table(.ColumnAfter), name: "Table: insert column right", keys: "", note: true },
+    Entry { cmd: .Table(.ColumnLeft), name: "Table: move column left", keys: "", note: true },
+    Entry { cmd: .Table(.ColumnRight), name: "Table: move column right", keys: "", note: true },
+    Entry { cmd: .Table(.ColumnTwice), name: "Table: duplicate column", keys: "", note: true },
+    Entry { cmd: .Table(.ColumnClear), name: "Table: clear column", keys: "", note: true },
+    Entry { cmd: .Table(.ColumnDelete), name: "Table: delete column", keys: "", note: true },
+    Entry { cmd: .Table(.Align(.Left)), name: "Table: align column left", keys: "", note: true },
+    Entry { cmd: .Table(.Align(.Center)), name: "Table: align column centre", keys: "", note: true },
+    Entry { cmd: .Table(.Align(.Right)), name: "Table: align column right", keys: "", note: true },
+    Entry { cmd: .Table(.Align(.None)), name: "Table: no column alignment", keys: "", note: true },
+    Entry { cmd: .Table(.Sort { down: false }), name: "Table: sort by column, ascending", keys: "", note: true },
+    Entry { cmd: .Table(.Sort { down: true }), name: "Table: sort by column, descending", keys: "", note: true },
+    Entry { cmd: .Home, name: "Home", keys: "⌃⌘H", note: false, also: "start history recent places pins" },
+    Entry { cmd: .Pin, name: "Pin or unpin note or folder", keys: "⌃⌘B", note: false, also: "bookmark favorite sidebar" },
+    Entry { cmd: .ClearHistory, name: "Clear recent places and history", keys: "", note: false },
+    Entry { cmd: .FolderOverview, name: "Open folder overview", keys: "", note: false, also: "index readme" },
+    Entry { cmd: .Table(.Delete), name: "Delete table", keys: "", note: true },
+]
+
+/// Whether it works on the text at the caret.
+pub fn Cmd.is_typing(c: Cmd) -> bool {
+    match c {
+        .Bold | .Italic | .Strike | .Highlight | .InlineCode | .InsertLink | .Heading(_) | .ToggleTask | .ToggleBullet => true
+        .ToggleOrdered | .ToggleQuote | .CodeBlock => true
+        .Indent | .Outdent | .LineUp | .LineDown | .DuplicateLine | .DeleteLine | .SelectLine | .FollowLink | .PastePlain => true
+        .Table(_) => true
+        _ => false
+    }
+}
+
+/// Reads `keys` ("⇧⌘F") into the chord the window listens for.
+pub fn parse_keys(keys: str) -> Bind {
+    let out = Bind {}
+    for c in keys.chars() {
+        let u: u32 = c
+        match u {
+            '⌘' => out.mods.cmd = true
+            '⇧' => out.mods.shift = true
+            '⌥' => out.mods.opt = true
+            '⌃' => out.mods.ctrl = true
+            '↩' => out.named = .Some(.Enter)
+            '⌫' => out.named = .Some(.Backspace)
+            '←' => out.named = .Some(.Left)
+            '→' => out.named = .Some(.Right)
+            '↑' => out.named = .Some(.Up)
+            '↓' => out.named = .Some(.Down)
+            _ => out.ch = if u >= 'A' && u <= 'Z' { u + 32 } else { u }
+        }
+    }
+    out
+}
+
+pub fn Bind.key(b: Bind) -> ui.KeyIn {
+    match b.named { .Some(k) => k, .None => .Char { ch: b.ch } }
+}
+
+test "shortcuts parse" {
+    let b = parse_keys("⇧⌘F")
+    assert b.mods.cmd && b.mods.shift && !b.mods.opt
+    assert b.ch == 102
+    assert parse_keys("⌥↑").named == .Some(.Up)
+}
+
+test "no two commands share a shortcut" {
+    for i in 0..COMMANDS.len() {
+        for j in i + 1..COMMANDS.len() { assert COMMANDS[i].keys.is_empty() || COMMANDS[i].keys != COMMANDS[j].keys }
+    }
+}

@@ -1,0 +1,666 @@
+/// Fenced blocks that show a drawing instead of their source: ```` ```mermaid ````. This file knows
+/// nothing about what is drawn. A kind of drawing is a `Drawer`, chosen by the language of the fence,
+/// and answers what the `match`es under "The kinds" ask. Mermaid's answers are in `diagrams.blood`.
+/// A `tasks` block waits for `State.look_up_tasks`, in `tasks_list.blood`, since its answer is in other notes.
+/// A mind map also moves and takes clicks, so `mindmap.blood` and `mindmap_draw.blood` do more for it.
+///
+/// A block is a `Framed` in the layout, and each of its lines has a `Role`. Away from the caret the
+/// opening fence is as high as the drawing and the lines below it have no height. With the caret
+/// inside, or if the text can't be drawn, the lines show the source and the closing fence makes room
+/// for the drawing, or the reason, below it. The `Drawing` always belongs to the opening fence, so it
+/// moves with the block, and is made when the first line of the block is laid out near the screen.
+namespace app
+
+// ---- The kinds
+
+@derive(Copy, Eq)
+pub enum Drawer { Mermaid, Mindmap, Causal, Tasks }
+
+/// Mind maps and causal maps, which are the same but for how their settings are read.
+pub fn Drawer.is_map(d: Drawer) -> bool { d is .Mindmap | .Causal }
+
+/// What a drawer made: all it needs to paint, with its colours in it.
+pub enum Art { Mermaid(mermaid.Scene), Mindmap(core.mindmap.Config), Tasks(TaskList) }
+
+/// What a drawing is made from, and all it depends on. `width` is the room on the page, `room` that with
+/// the margins, and `size` that of the text beside it.
+@derive(Eq)
+pub struct Brief { pub drawer: Drawer, pub text: str, pub width: f32, pub room: f32, pub size: f32, pub dark: bool }
+
+/// Why there is no drawing, in a few words. `fault`: the text is wrong, rather than beyond us.
+pub struct Undrawn { pub why: str, pub fault: bool = true }
+
+/// The drawer for the block that `line` opens.
+priv fn drawer_of(line: str) -> Option<Drawer> {
+    match fence_language(line) { "mermaid" => .Some(.Mermaid), "mindmap" => .Some(.Mindmap), "causalmap" => .Some(.Causal), "tasks" => .Some(.Tasks), _ => .None }
+}
+
+/// Runs while a page is laid out, so it must be quick or refuse. It has the first word on limits.
+priv fn make_art(b: Brief, mut r: Ruler) -> Art needs { ui.WindowHost } fails { Undrawn } {
+    match b.drawer { .Mermaid => .Mermaid(draw_mermaid(b, mut r)?), .Mindmap | .Causal => .Mindmap(read_map_block(b.drawer, b.text)?), .Tasks => fail Undrawn { why: "" } }
+}
+
+/// How big it is on a page with text of `size`, before it is shrunk to fit.
+pub fn Art.extent(a: Art, size: f32) -> ui.Size {
+    match a {
+        .Mermaid(m) => { let k = mermaid_scale(size); ui.Size { w: m.width * k, h: m.height * k } }
+        .Mindmap(c) => map_size(c, PAGE_MAX_W, PAGE_MAX_W)
+        .Tasks(t) => ui.Size { w: t.w, h: t.h }
+    }
+}
+
+/// Fills the box that is open in `v`, `at` big. Only what is between `top` and `bottom` shows.
+priv fn paint_art(a: Art, at: ui.Size, top: f32, bottom: f32, mut v: ui.View<Msg>) {
+    match a { .Mermaid(m) => paint_mermaid(m, at, top, bottom, mut v), .Mindmap(_) | .Tasks(_) => {} }
+}
+
+priv fn Art.svg(a: Art, dark: bool) -> str { match a { .Mermaid(m) => mermaid_svg(m, dark), .Mindmap(_) | .Tasks(_) => "" } }
+
+/// For VoiceOver.
+priv fn Art.name(a: Art) -> str { match a { .Mermaid(_) => "Diagram", .Mindmap(c) => map_name(c), .Tasks(t) => t.count.clone() } }
+
+// ---- In the layout
+
+@derive(Copy, Eq)
+pub enum Role {
+    Plain
+    /// The opening fence, as high as the drawing, and the lines below it, which take no room.
+    Shown, Hidden
+    /// Shows its text. `Foot` is the closing fence, with the drawing or the reason below it.
+    Source, Foot
+}
+
+/// A block with a drawer, on lines `from..to` with both fences. A block that is not closed has none.
+@derive(Copy)
+pub struct Framed { pub from: u64, pub to: u64, pub drawer: Drawer, pub inside: bool = false, pub failed: bool = false }
+
+pub struct Drawing {
+    /// What was last tried.
+    pub brief: Brief
+    /// The last that could be made, which may be from an earlier text.
+    pub art: Option<Art> = .None
+    /// The text that `art` was made from.
+    pub made: str = ""
+    /// The `MapView` of a mind map.
+    pub map: u64 = 0
+    /// Why `brief` can't be drawn; empty if `art` is up to date.
+    pub why: str = ""
+    pub fault: bool = false
+    /// On the page.
+    pub w: f32 = 0.0, pub h: f32 = 0.0
+    priv stale: bool = false
+    /// The index that a list of tasks was made from; 0 asks for a new list.
+    pub no: u64 = 0
+}
+
+/// Room above and below a drawing.
+priv const ART_PAD: f32 = 8.0
+priv const REASON_H: f32 = 1.7
+/// Longer blocks are not even read.
+priv const MOST_SOURCE: u64 = 20_000
+/// Longer ones are drawn again only once typing rests; the others follow each key.
+priv const HURRY_BYTES: u64 = 1_500
+
+/// Finds blocks while the lines of a note are scanned in order.
+pub struct Framer { priv open: Option<(u64, Drawer)> = .None, priv found: Vec<Framed> = [] }
+
+/// `kind` is line `i`, and `carry` what follows from it.
+pub fn Framer.see(mut f: Framer, i: u64, line: str, kind: core.md.Line, carry: core.md.Carry) {
+    if !(kind.block is .Fence) { return }
+    if carry is .Fence { .. } {
+        f.open = if drawer_of(line) is .Some(d) { .Some((i, d)) } else { .None }
+    } else if std.mem.replace(mut f.open, .None) is .Some(o) {
+        f.found.push(Framed { from: o.0, to: i + 1, drawer: o.1 })
+    }
+}
+
+/// A historical page must never resolve a query or map against the current vault.
+fn Layout.review_drawings(mut l: Layout) {
+    let f = Framer {}
+    for frame in l.framed { if frame.drawer is .Mermaid { f.found.push(frame) } }
+    l.frame(move f, (0, 0))
+}
+
+/// Takes the blocks found by a scan. `touched` are the lines that changed. `restack` must follow.
+pub fn Layout.frame(mut l: Layout, move f: Framer, touched: (u64, u64)) {
+    if f.found.is_empty() && l.framed.is_empty() { return }
+    l.framed = move f.found
+    let k: u64 = 0
+    for i in 0..l.lines.len() {
+        while k < l.framed.len() && l.framed[k].to <= i { k += 1 }
+        let own = k < l.framed.len() && l.framed[k].from <= i
+        if own && l.framed[k].from == i {
+            l.framed[k].inside = l.caret_in(l.framed[k])
+            l.framed[k].failed = !l.lines[i].drawing.is_empty() && !l.lines[i].drawing[0].why.is_empty()
+            if touched.0 < l.framed[k].to && touched.1 > i { l.doubt_drawing(k) }
+        } else {
+            l.lines[i].drawing.clear()
+        }
+        let role = if own { l.framed[k].role(i) } else { Role.Plain }
+        if l.lines[i].role == role { continue }
+        let was = l.lines[i].role
+        l.lines[i].role = role
+        l.lines[i].ready = false
+        if l.lines[i].away { continue }
+        if role is .Hidden { l.lines[i].h = 0.0 }
+        if role is .Shown && l.lines[i].rows.is_empty() { l.lines[i].h = (l.framed[k].to - i).to_f32() * l.size * LEADING }
+        if was is .Hidden { l.lines[i].h = l.size * LEADING }
+    }
+}
+
+priv fn Framed.role(f: Framed, i: u64) -> Role {
+    if f.inside || f.failed { if i + 1 == f.to { .Foot } else { .Source } } else if i == f.from { .Shown } else { .Hidden }
+}
+
+priv fn Layout.caret_in(l: Layout, f: Framed) -> bool { l.source_from < f.to && l.source_to > f.from }
+
+/// The block that line `i` is in.
+pub fn Layout.framed_at(l: Layout, i: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = l.framed.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.framed[mid].to <= i { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < l.framed.len() && l.framed[lo].from <= i { .Some(lo) } else { .None }
+}
+
+/// Lays out the lines of block `k` again as its state now asks. Their heights stay as they are until
+/// then, so that whoever lays them out knows how far the page moves.
+pub fn Layout.set_roles(mut l: Layout, k: u64) {
+    let f = l.framed[k]
+    for i in f.from..f.to {
+        if l.lines[i].role == f.role(i) { continue }
+        l.lines[i].role = f.role(i)
+        l.lines[i].ready = false
+    }
+    // The drawing below the source depends on whether the caret is inside.
+    l.lines[f.to - 1].ready = false
+}
+
+/// Opens the block that the caret went into and closes the one it left.
+pub fn Layout.follow_caret(mut l: Layout) {
+    for k in 0..l.framed.len() {
+        let inside = l.caret_in(l.framed[k])
+        if l.framed[k].inside == inside { continue }
+        l.framed[k].inside = inside
+        l.set_roles(k)
+        l.turned = true
+    }
+}
+
+/// Has the drawing of block `k` checked against its text when it is next laid out.
+pub fn Layout.doubt_drawing(mut l: Layout, k: u64) {
+    let f = l.framed[k]
+    if !l.lines[f.from].drawing.is_empty() { l.lines[f.from].drawing[0].stale = true }
+    l.lines[f.from].ready = false
+    l.lines[f.to - 1].ready = false
+}
+
+/// Has every drawing made again when it is next near the screen.
+pub fn Layout.doubt_drawings(mut l: Layout) { for k in 0..l.framed.len() { l.doubt_drawing(k) } }
+
+/// Whether it shows a drawing, or an embed in it does.
+pub fn Layout.draws(l: Layout) -> bool {
+    if !l.framed.is_empty() { return true }
+    for i in 0..l.lines.len() { for e in l.lines[i].embeds { if e.layout.draws() { return true } } }
+    false
+}
+
+/// Draws for the dark theme or the light one.
+pub fn Layout.recolour(mut l: Layout, dark: bool) {
+    if l.dark == dark { return }
+    l.dark = dark
+    l.doubt_drawings()
+    for i in 0..l.lines.len() {
+        for k in 0..l.lines[i].embeds.len() {
+            if l.lines[i].embeds[k].layout.draws() { l.lines[i].embeds[k].stale = true; l.lines[i].ready = false }
+        }
+    }
+}
+
+/// Says whether typing has rested, which long blocks wait for.
+pub fn Layout.rest(mut l: Layout, rested: bool) {
+    l.rested = rested
+    if !rested || !l.late { return }
+    l.late = false
+    for k in 0..l.framed.len() {
+        let from = l.framed[k].from
+        if !l.lines[from].drawing.is_empty() && l.lines[from].drawing[0].stale { l.doubt_drawing(k) }
+    }
+}
+
+/// Makes the drawing of the block that line `i` is in, unless there is one for its text, width and
+/// theme. This can change the roles of its lines.
+pub fn Layout.renew(mut l: Layout, b: core.buffer.Buffer, i: u64, mut r: Ruler) needs { ui.WindowHost } {
+    let .Some(k) = l.framed_at(i) else { return }
+    let f = l.framed[k]
+    if l.lines[f.from].away { return }
+    if f.drawer is .Tasks { return l.ask_tasks(b, k) }
+    let brief = Brief { drawer: f.drawer, text: "", width: l.width, room: l.room, size: l.size, dark: l.dark }
+    if !l.lines[f.from].drawing.is_empty() {
+        let was = l.lines[f.from].drawing[0].brief
+        let same = was.width == l.width && (was.room == l.room || !f.drawer.is_map()) && was.size == l.size && was.dark == l.dark
+        if same && !l.lines[f.from].drawing[0].stale { return }
+        brief.text = source_of(b, f)
+        if same && was.text == brief.text { l.lines[f.from].drawing[0].stale = false; return }
+        if same && !l.rested && brief.text.len() > HURRY_BYTES { l.late = true; return }
+    } else {
+        brief.text = source_of(b, f)
+        l.lines[f.from].drawing.push(Drawing { brief: brief.clone() })
+    }
+    l.lines[f.from].drawing[0].make(brief, mut r)
+    l.framed[k].failed = !l.lines[f.from].drawing[0].why.is_empty()
+    l.set_roles(k)
+}
+
+/// The text between the fences, or as much of it as shows that it is too long.
+priv fn source_of(b: core.buffer.Buffer, f: Framed) -> str {
+    let out = ""
+    for n in f.from + 1..f.to - 1 {
+        out.push(b.line(n))
+        out.push("\n")
+        if out.len() > MOST_SOURCE { break }
+    }
+    out
+}
+
+/// Draws `b`, or keeps the last drawing and says why not.
+priv fn Drawing.make(mut d: Drawing, move b: Brief, mut r: Ruler) needs { ui.WindowHost } {
+    d.stale = false
+    d.why = ""
+    d.fault = false
+    let made = if b.text.len() > MOST_SOURCE {
+        Result<Art, Undrawn>.Err(Undrawn { why: "This is too long to draw", fault: false })
+    } else if b.text.trim().is_empty() {
+        Result<Art, Undrawn>.Err(Undrawn { why: "There is nothing to draw yet", fault: false })
+    } else { try make_art(b, mut r) }
+    match move made {
+        .Ok(a) => { d.art = .Some(move a); d.made = b.text.clone() }
+        .Err(e) => { d.why = e.why.clone(); d.fault = e.fault }
+    }
+    if d.art is .Some(a) {
+        let size = a.extent(b.size)
+        let k = std.num.min(1.0, b.width / std.num.max(1.0, size.w))
+        d.w = size.w * k
+        d.h = size.h * k
+        if a is .Mindmap(c) { let q = map_size(c, b.width, b.room); d.w = q.w; d.h = q.h }
+    }
+    d.brief = move b
+}
+
+/// Gives line `i`, just laid out, the room that its role asks for.
+pub fn Layout.fit_drawing(mut l: Layout, i: u64) {
+    let role = l.lines[i].role
+    if role is .Plain | .Source { return }
+    let .Some(k) = l.framed_at(i) else { return }
+    if role is .Foot {
+        l.lines[i].foot = l.lines[i].h
+        if l.framed[k].failed { l.lines[i].add_room(l.size * REASON_H * l.lines[l.framed[k].from].drawing[0].why.count("\n").to_f32() + l.size * REASON_H) }
+    }
+    if l.drawing_on(i) is .Some(d) { l.lines[i].add_room(l.lines[d].drawing[0].h + ART_PAD * 2.0) }
+    // The caret needs a row to pass through.
+    if l.lines[i].rows.is_empty() { l.lines[i].rows.push(Row { y: 0.0, h: 0.0, first: 0, end: 0 }) }
+}
+
+/// A row without text, `h` high. The caret steps over it.
+priv fn LineBox.add_room(mut out: LineBox, h: f32) {
+    let n = out.segs.len().to_u32()
+    out.rows.push(Row { y: out.h, h, first: n, end: n, pic: true })
+    out.h += h
+}
+
+/// The line whose `drawing` shows on line `i`.
+pub fn Layout.drawing_on(l: Layout, i: u64) -> Option<u64> {
+    let role = l.lines[i].role
+    if l.lines[i].away || !(role is .Shown | .Foot) { return .None }
+    let .Some(k) = l.framed_at(i) else { return .None }
+    let f = l.framed[k]
+    if l.lines[f.from].drawing.is_empty() || l.lines[f.from].drawing[0].art is .None { return .None }
+    // The last good one stays while someone works on the text.
+    if f.failed && !f.inside { .None } else { .Some(f.from) }
+}
+
+/// Gives a map another size than its text asks for, for as long as that text and the page stay as they are.
+pub fn Layout.size_drawing(mut l: Layout, map: u64, w: f32, h: f32) {
+    for f in l.framed.clone() {
+        if l.lines[f.from].drawing.is_empty() || l.lines[f.from].drawing[0].map != map { continue }
+        l.lines[f.from].drawing[0].w = w
+        l.lines[f.from].drawing[0].h = h
+        l.lines[f.from].ready = false
+        l.lines[f.to - 1].ready = false
+    }
+}
+
+/// Whether line `i` is in the block of a mind map or a causal map.
+pub fn Layout.is_map(l: Layout, i: u64) -> bool { l.framed_at(i) is .Some(k) && l.framed[k].drawer.is_map() }
+
+/// Tells maps how wide the pane is, which they may fill.
+pub fn Layout.set_room(mut l: Layout, room: f32) {
+    if l.room == room { return }
+    l.room = room
+    for k in 0..l.framed.len() { if l.framed[k].drawer.is_map() { l.doubt_drawing(k) } }
+}
+
+/// Where the drawing on line `i` is, from the text column and the line's top.
+pub fn Layout.drawing_box(l: Layout, i: u64) -> Option<ui.Rect> {
+    let .Some(d) = l.drawing_on(i) else { return .None }
+    let w = l.lines[d].drawing[0].w
+    let h = l.lines[d].drawing[0].h
+    .Some(ui.Rect { x: (l.width - w) / 2.0, y: l.lines[i].h - h - ART_PAD, w, h })
+}
+
+/// How much of line `i` has the background of code.
+pub fn Layout.panel_h(l: Layout, i: u64) -> f32 {
+    match l.lines[i].role { .Plain | .Source => l.lines[i].h, .Foot => l.lines[i].foot, .Shown | .Hidden => 0.0 }
+}
+
+// ---- Clicks
+
+priv const PEN: f32 = 26.0
+
+/// Where a click on a closed block goes to its source: the top right corner of the room it takes.
+priv fn Layout.pen(l: Layout, i: u64) -> Option<ui.Rect> {
+    if !(l.lines[i].role is .Shown) || l.drawing_on(i) is .None { return .None }
+    // A map has a button of its own.
+    if l.is_map(i) { return .None }
+    if l.is_tasks(i) { return .Some(ui.Rect { x: l.width - PEN - 4.0, y: ART_PAD + 3.0, w: PEN, h: PEN }) }
+    .Some(ui.Rect { x: l.width - PEN, y: ART_PAD / 2.0, w: PEN, h: PEN })
+}
+
+pub fn holds(q: ui.Rect, x: f32, y: f32) -> bool { x >= q.x && x < q.x + q.w && y >= q.y && y < q.y + q.h }
+
+/// A click at a point of line `line`, from the text column and the line's top. True if it was on a
+/// drawing: then it opens larger, or its source is shown.
+pub fn State.press_drawing(mut s: State, line: u64, x: f32, y: f32) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let i = s.cur
+    if !s.docs[i].reading && s.docs[i].layout.pen(line) is .Some(q) && holds(q, x, y) { s.edit_drawing(line); s.want_page = true; return true }
+    let .Some(at) = s.docs[i].layout.drawing_box(line) else { return false }
+    if !holds(at, x, y) { return false }
+    if s.docs[i].layout.is_tasks(line) { s.press_task(line, x - at.x, y - at.y); return true }
+    s.enlarge(line)
+}
+
+/// Opens the drawing of the block that line `line` is in. False if there is none.
+pub fn State.enlarge(mut s: State, line: u64) -> bool needs { ui.WindowHost } {
+    let i = s.cur
+    // While its source shows, the drawing is on the last line of the block.
+    let last = if s.docs[i].layout.framed_at(line) is .Some(k) { s.docs[i].layout.framed[k].to - 1 } else { line }
+    let .Some(from) = s.docs[i].layout.drawing_on(if s.docs[i].layout.drawing_on(line) is .Some(_) { line } else { last }) else { return false }
+    if s.docs[i].layout.is_tasks(from) { return s.open_task_list(from) }
+    let .Some(art) = s.docs[i].layout.lines[from].drawing[0].art.clone() else { return false }
+    let map = s.docs[i].layout.lines[from].drawing[0].map
+    if s.map_at(map) is .Some(m) { s.maps[m].open_wide() }
+    s.viewer = .Some(Viewer { doc: s.docs[i].id, line: from, map, art: move art, brief: s.docs[i].layout.lines[from].drawing[0].brief.clone() })
+    s.show_panel(.Drawing)
+    true
+}
+
+/// Puts the caret in the source of the block that opens on `line`.
+pub fn State.edit_drawing(mut s: State, line: u64) needs { ui.WindowHost } {
+    let i = s.cur
+    if s.docs[i].reading { return s.say(READING, true) }
+    s.docs[i].buf.set_caret(core.buffer.Pos { line: line + 1, col: 0 }, false)
+    s.reveal(false)
+}
+
+// ---- The larger view
+
+/// A drawing over the whole window. It holds a copy, so nothing that happens to the note matters.
+pub struct Viewer {
+    pub doc: u64, pub line: u64
+    pub art: Art
+    pub brief: Brief
+    /// The `MapView`, which it does not hold a copy of.
+    pub map: u64 = 0
+    /// How far it is moved, if it is larger than the window.
+    pub x: f32 = 0.0, pub y: f32 = 0.0
+    priv grab: Option<(f32, f32)> = .None
+    /// The button of the bar that ⇥ went to, in `BAR`.
+    pub mark: Option<u64> = .None
+}
+
+/// A button of the bar: `key` names its box, and `keys` press it.
+priv struct BarButton { key: str, name: str, keys: str, msg: ViewerMsg }
+
+const BAR: [BarButton; 4] = [
+    BarButton { key: "edit", name: "Edit source", keys: "↩", msg: .Edit }, BarButton { key: "svg", name: "Copy SVG", keys: "⇧⌘C", msg: .CopySvg }
+    BarButton { key: "image", name: "Copy image", keys: "⌘C", msg: .CopyImage }, BarButton { key: "close", name: "Close", keys: "esc", msg: .Close }
+]
+
+@derive(Copy)
+pub enum ViewerMsg { Grab { x: f32, y: f32 }, Drag { x: f32, y: f32 }, Let, Pan { dx: f32, dy: f32 }, CopyImage, CopySvg, Edit, Close
+    /// Marks the next button of the bar, or the one before.
+    Step(bool)
+    /// Presses the marked button, which is the first until ⇥ moves the mark.
+    Press
+}
+
+pub fn viewer_id() -> ui.Id { ui.key("root").child("viewer") }
+
+priv const VIEW_PAD: f32 = 28.0
+priv const VIEW_BAR: f32 = 52.0
+
+/// Its size: as large as the window allows, up to twice that of the page, and never below that.
+pub fn State.viewer_size(s: State, v: Viewer) -> ui.Size {
+    let one = v.art.extent(s.zoom)
+    let fit = std.num.min((s.win_w - VIEW_PAD * 2.0) / std.num.max(1.0, one.w), (s.win_h - VIEW_BAR - VIEW_PAD) / std.num.max(1.0, one.h))
+    let k = std.num.clamp(fit, 1.0, 2.0)
+    ui.Size { w: one.w * k, h: one.h * k }
+}
+
+/// How far it can be moved.
+priv fn State.viewer_reach(s: State, v: Viewer) -> (f32, f32) {
+    let size = s.viewer_size(v)
+    (std.num.max(0.0, size.w - s.win_w + VIEW_PAD * 2.0), std.num.max(0.0, size.h - s.win_h + VIEW_BAR + VIEW_PAD))
+}
+
+pub fn State.viewer_msg(mut s: State, move m: ViewerMsg) needs { ui.WindowHost, ui.desktop.Host } {
+    let .Some(v) = std.mem.replace(mut s.viewer, .None) else { return }
+    if m is .Press { m = BAR[v.mark ?? 0].msg }
+    let dx: f32 = 0.0
+    let dy: f32 = 0.0
+    match m {
+        .Grab { x, y } => { v.grab = .Some((x, y)); v.mark = .None }
+        .Step(on) => v.mark = .Some(if v.mark is .Some(k) { (k + (if on { 1 } else { BAR.len() - 1 })) % BAR.len() } else if on { 0 } else { BAR.len() - 1 })
+        .Press => {}
+        .Close => { s.panel = .None; return }
+        .Drag { x, y } => if v.grab is .Some(g) { dx = g.0 - x; dy = g.1 - y; v.grab = .Some((x, y)) }
+        .Let => v.grab = .None
+        .Pan { dx: a, dy: b } => { dx = a; dy = b }
+        .CopySvg => s.copy_art(v.art, v.brief, true)
+        .CopyImage => s.copy_art(v.art, v.brief, false)
+        .Edit => {
+            s.panel = .None
+            for i in 0..s.docs.len() {
+                // Unless the note changed on disk meanwhile and the block is gone.
+                if s.docs[i].id == v.doc && i == s.cur && s.docs[i].layout.framed_at(v.line) is .Some(_) { s.edit_drawing(v.line) }
+            }
+            return
+        }
+    }
+    let (w, h) = s.viewer_reach(v)
+    v.x = std.num.clamp(v.x + dx, 0.0, w)
+    v.y = std.num.clamp(v.y + dy, 0.0, h)
+    s.viewer = .Some(move v)
+}
+
+/// Copies a drawing as SVG, or as an image.
+pub fn State.copy_art(mut s: State, a: Art, b: Brief, svg: bool) needs { ui.WindowHost, ui.desktop.Host } {
+    let done = if svg { s.put_clipboard(a.svg(b.dark)) } else { art_png(a, s.zoom, b.dark) is .Some(png) && (try ui.desktop.clipboard_write_png(png)).is_ok() }
+    let what = if svg { "SVG" } else { "an image" }
+    s.say(if done { "Copied as $what" } else { "Could not copy as $what" }, !done)
+}
+
+/// Lets go of a closed view, and follows the theme.
+pub fn State.settle_viewer(mut s: State) needs { ui.WindowHost } {
+    if !(s.panel is .Drawing) { s.viewer = .None; return }
+    let dark = s.is_dark()
+    if s.viewer is .Some(v) && v.map != 0 {
+        // The tab it came from can be gone, and the map with it.
+        if s.map_at(v.map) is .None { s.panel = .None; s.viewer = .None }
+        return
+    }
+    if s.viewer is .Some(v) && v.brief.dark != dark {
+        let brief = Brief { dark, ..v.brief.clone() }
+        if (try make_art(brief, mut s.ruler)).ok() is .Some(art) { s.viewer = .Some(Viewer { doc: v.doc, line: v.line, art: art.clone(), brief: move brief, x: v.x, y: v.y, mark: v.mark }) }
+    }
+}
+
+priv fn viewer_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, .. } => if button is .Left { .Send(.Viewer(.Grab { x: e.x, y: e.y })) } else { .Take }
+        .Move => .Send(.Viewer(.Drag { x: e.x, y: e.y }))
+        .Up { .. } | .Cancel => .Send(.Viewer(.Let))
+        .Wheel { dx, dy, .. } => .Send(.Viewer(.Pan { dx, dy }))
+        .Text { .. } | .Composing { .. } => .Take
+        .Key { key, .. } => match key {
+            .Escape => .Send(.Dismiss)
+            .Left => .Send(.Viewer(.Pan { dx: -60.0, dy: 0.0 })), .Right => .Send(.Viewer(.Pan { dx: 60.0, dy: 0.0 }))
+            .Up => .Send(.Viewer(.Pan { dx: 0.0, dy: -60.0 })), .Down => .Send(.Viewer(.Pan { dx: 0.0, dy: 60.0 }))
+            .Tab => .Send(.Viewer(.Step(!e.mods.shift)))
+            .Enter | .Space => if e.mods.cmd || e.mods.opt || e.mods.ctrl { .Pass } else { .Send(.Viewer(.Press)) }
+            _ => if e.mods.cmd { .Pass } else { .Take }
+        }
+        _ => .Pass
+    }
+}
+
+pub fn draw_viewer(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(d) = s.viewer else { return }
+    if s.map_at(d.map) is .Some(m) { return draw_wide_map(s, p, m, mut v) }
+    let size = s.viewer_size(d)
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.bg), fade_enter: true, fade_exit: true, clip_children: true })
+    v.stack("viewer", ui.Box { h: .Fill, style: shade }) { mut v =>
+        // The overlay hides the keys declared behind it.
+        capture_key(mut v)
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Viewer(.CopyImage))
+        v.key(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }, .Viewer(.CopySvg))
+        let room_w = s.win_w - VIEW_PAD * 2.0
+        let room_h = s.win_h - VIEW_BAR - VIEW_PAD
+        let left = VIEW_PAD + std.num.max(0.0, (room_w - size.w) / 2.0) - d.x
+        let top = VIEW_BAR + std.num.max(0.0, (room_h - size.h) / 2.0) - d.y
+        place_art(d.art, "art", 0, ui.Rect { x: left, y: top, w: size.w, h: size.h }, s.win_h, 1.0, mut v)
+        let bar = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets { left: VIEW_PAD, top: 0.0, right: VIEW_PAD, bottom: 0.0, specified: true } })
+        v.row("bar", ui.Box { h: .Fixed { pt: VIEW_BAR }, gap: 8.0, align: .Center, style: bar }) { mut v =>
+            v.space()
+            for k in 0..BAR.len() {
+                let b = BAR[k]
+                ringed_button(p, b.key, b.name, d.mark == .Some(k), .Viewer(b.msg), mut v)
+                tip(mut v, s, b.name, b.keys)
+            }
+        }
+    }
+    v.describe_label(d.art.name())
+    v.on_input { move e => viewer_input(move e) }
+}
+
+// ---- Painting
+
+/// The drawing and the reason on line `n`. `key` sets them apart from others on the page, and is
+/// empty for the page itself. `bottom` is where what can be seen ends.
+pub fn draw_drawing(s: State, p: Palette, lay: Layout, key: str, n: u64, x0: f32, y0: f32, bottom: f32, mut v: ui.View<Msg>) {
+    let role = lay.lines[n].role
+    if lay.lines[n].away || !(role is .Shown | .Foot) { return }
+    let .Some(k) = lay.framed_at(n) else { return }
+    let f = lay.framed[k]
+    let y = y0 + lay.tops[n]
+    let failed = role is .Foot && f.failed
+    if failed && !lay.lines[f.from].drawing.is_empty() {
+        let hold = v.style(ui.Style { pad: ui.Insets { left: x0 + lay.size * INSET, top: y + lay.lines[n].foot + lay.size * 0.3, right: 0.0, bottom: 0.0, specified: true } })
+        v.col_at("${key}why", n, ui.Box { w: .Fixed { pt: x0 + lay.width }, h: .Hug, style: hold }) { mut v =>
+            label(mut v, "t", lay.lines[f.from].drawing[0].why, lay.size * CAPTION, ui.FACE_REGULAR, if lay.lines[f.from].drawing[0].fault { p.bad } else { p.muted })
+        }
+    }
+    let .Some(q) = lay.drawing_box(n) else { return }
+    let .Some(art) = lay.lines[f.from].drawing[0].art else { return }
+    if art is .Mindmap(_) {
+        if s.map_at(lay.lines[f.from].drawing[0].map) is .Some(m) { place_map(s, p, m, "${key}map", n, ui.Rect { x: x0 + q.x, y: y + q.y, w: q.w, h: q.h }, bottom, key.is_empty(), if failed { 0.45 } else { 1.0 }, mut v) }
+        return
+    }
+    // One that is behind the text looks it.
+    if art is .Tasks(t) { return place_tasks(s, p, t, "${key}tasks", n, ui.Rect { x: x0 + q.x, y: y + q.y, w: q.w, h: q.h }, bottom, mut v) }
+    place_art(art, "${key}art", n, ui.Rect { x: x0 + q.x, y: y + q.y, w: q.w, h: q.h }, bottom, if failed { 0.45 } else { 1.0 }, mut v)
+}
+
+/// The button on line `n` of tab `d` that goes to the source of a diagram.
+pub fn draw_pen(s: State, p: Palette, d: u64, n: u64, x0: f32, y0: f32, mut v: ui.View<Msg>) {
+    if s.docs[d].reading { return }
+    let .Some(c) = s.docs[d].layout.pen(n) else { return }
+    let hold = v.style(ui.Style { pad: ui.Insets { left: x0 + c.x, top: y0 + s.docs[d].layout.tops[n] + c.y, right: 0.0, bottom: 0.0, specified: true } })
+    v.col_at("pen", n, ui.Box { w: .Hug, h: .Hug, style: hold }) { mut v =>
+        let chip = v.style(ui.Style { bg: .Some(p.bg), hover_bg: .Some(p.hover), radius: ROW_RADIUS })
+        v.stack("b", ui.Box { w: .Fixed { pt: c.w }, h: .Fixed { pt: c.h }, align: .Center, justify: .Center, style: chip }) { mut v =>
+            v.system_symbol("i", "chevron.left.forwardslash.chevron.right", c.w, 11.0, 2, .Color { color: p.faint })
+        }
+        v.describe_label("Edit source")
+        // The same press as on the page there.
+        on_press_named(mut v, s, .Press { pane: s.docs[d].pane, x: x0 + c.x + 1.0, y: y0 + s.docs[d].layout.tops[n] + c.y + 1.0, clicks: 1, extend: false, follow: false }, "Edit source", "")
+    }
+}
+
+priv fn place_art(a: Art, key: str, n: u64, at: ui.Rect, bottom: f32, opacity: f32, mut v: ui.View<Msg>) {
+    if at.y > bottom || at.y + at.h < 0.0 { return }
+    let hold = held(at, opacity, mut v)
+    v.row_at(key, n, hold) { mut v =>
+        v.stack("d", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h } }) { mut v =>
+            paint_art(a, ui.Size { w: at.w, h: at.h }, 0.0 - at.y, bottom - at.y, mut v)
+        }
+        v.describe_label(a.name())
+    }
+}
+
+// ---- As an image
+
+/// An `Art`, or a whole map, which has its cards in a `MapView`.
+priv enum Printed { Art(Art), Map(MapView) }
+
+priv struct Print { what: Printed, size: ui.Size, k: f32, dark: bool }
+
+priv fn draw_print(q: Print, mut v: ui.View<Msg>) {
+    let p = if q.dark { Palette.dark() } else { Palette.light() }
+    let st = v.style(ui.Style { bg: .Some(p.bg) })
+    v.stack("print", ui.Box { h: .Fill, style: st }) { mut v =>
+        match q.what {
+            .Art(a) => paint_art(a, q.size, 0.0, q.size.h, mut v)
+            .Map(m) => paint_map(m, p, Lens { x: 0.0, y: 0.0, k: q.k, w: q.size.w, h: q.size.h, top: 0.0, bottom: q.size.h }, 1.0, mut v)
+        }
+    }
+}
+
+/// No side of a copied image is longer, in points; there are two pixels to a point.
+priv const MOST_SIDE: f32 = 4000.0
+
+/// A PNG on the background of the theme, drawn as on the page but in a window of its own that never shows.
+priv fn art_png(a: Art, size: f32, dark: bool) -> Option<Vec<u8>> needs { ui.WindowHost } { print_png(.Art(a.clone()), a.extent(size), dark) }
+
+/// All that a map shows now, also what is out of sight, without what the mouse did to it.
+/// `.None` too if it is so large that nothing in the picture could be read.
+fn map_png(m: MapView, dark: bool) -> Option<Vec<u8>> needs { ui.WindowHost } {
+    let q = m.clone()
+    q.hover = .None
+    q.chosen = ""
+    q.shuffle = .None
+    q.light()
+    let size = ui.Size { w: q.placed.right.to_f32() + map_margin(q), h: q.placed.bottom.to_f32() + 28.0 }
+    if std.num.max(size.w, size.h) > MOST_SIDE * 4.0 { return .None }
+    print_png(.Map(move q), size, dark)
+}
+
+/// The last month of a chart has its name to the right of its line.
+fn map_margin(m: MapView) -> f32 { if m.chart is .Some(_) { 90.0 } else { 40.0 } }
+
+priv fn print_png(move what: Printed, one: ui.Size, dark: bool) -> Option<Vec<u8>> needs { ui.WindowHost } {
+    let k = std.num.min(1.0, MOST_SIDE / std.num.max(1.0, std.num.max(one.w, one.h)))
+    let to = ui.Size { w: std.f32.ceil(std.num.max(1.0, one.w * k)), h: std.f32.ceil(std.num.max(1.0, one.h * k)) }
+    let sh = ui.Window.open(to.w, to.h, "copy", if dark { .Dark } else { .Light }, .Headless { scale: .Retina2x })
+    if !sh.is_open() { return .None }
+    defer sh.close()
+    let _ = add_fonts(mut sh)
+    let w = ui.Scene.open<Msg>(1024, to.w, to.h)
+    w.prefer(.Instant)
+    let kind = w.step_host_with(Print { what: move what, size: to, k, dark }, mut sh, draw_print)
+    let _ = sh.present_offscreen(mut w, kind, false)
+    png_of(mut sh)
+}

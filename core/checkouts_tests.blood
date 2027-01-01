@@ -1,0 +1,32 @@
+namespace core.checkouts
+
+test "worktree records support whitespace, detached revisions and locked roots but skip prunable trees" {
+    let all = trees("worktree /root with\nspace\0HEAD 1234567890\0branch refs/heads/a/b\0locked reason\0\0worktree /missing\0HEAD 456\0prunable stale\0\0worktree /last\0HEAD abcdef1234\0detached\0\0")
+    assert all.len() == 2 && all[0].branch == "a/b" && all[0].root == "/root with\nspace" && all[1].branch == "abcdef12"
+    assert committed("M\0a\0A\0x y\0D\0z\0") == [("a", core.git.Mark.Modified), ("x y", .Added), ("z", .Deleted)]
+}
+
+test "worktree mappings keep both subfolders and nested repositories in scope" {
+    assert counterpart("/v", "/v/a", "b.md") == .Some("a/b.md")
+    assert counterpart("/v/a", "/v", "a/b.md") == .Some("b.md")
+    assert counterpart("/v/a", "/v", "b.md") is .None
+    for p in ["/va/a", "/v/../b", "/v/a/./b", "/v//b", "/v/"] { assert within("/v", p) is .None }
+}
+
+test "worktree comparison retains both exact texts including trailing newlines" {
+    let c = compare("A\nold\nC\nD\n", "A\nnew\nC\nD\n")
+    assert c.added == 1 && c.removed == 1 && c.edits == [Edit.Kept, .Removed, .Added, .Kept, .Kept, .Kept]
+    for x in ["", "é", "x\r\n", "a\na\nb", "z\nz\na\nb\nz\n"] {
+        for y in ["", "é", "x\n", "a\nb\na", "z\na\nb\nz\nz\n"] {
+            let d = compare(x, y)
+            assert std.text.join([d.lines[k].clone() for k in 0..d.lines.len() if d.edits[k] != .Added], "\n") == x
+            assert std.text.join([d.lines[k].clone() for k in 0..d.lines.len() if d.edits[k] != .Removed], "\n") == y
+        }
+    }
+}
+
+test "checkout comparison retains a large common middle even after distant edits" {
+    let middle = std.text.repeat("A common line\n", 12_000)
+    let d = compare("Old\n${middle}Before", "New\n${middle}After")
+    assert d.removed == 2 && d.added == 2 && d.lines.len() == 12_004
+}

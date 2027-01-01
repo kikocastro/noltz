@@ -1,0 +1,571 @@
+/// The keyboard everywhere but in the text: lists, panels, commands, and where it goes when they close.
+namespace app
+
+/// Where the keyboard is, by name.
+fn Rig.where_keys(r: Rig) -> str {
+    let f = r.w.focused()
+    if f.is_none() { return "none" }
+    if r.a.s.has_doc() && f == r.a.s.page_id() { return "page" }
+    if f == Beside.Files.id() { return "files" }
+    if f == Beside.Links.id() { return "aside" }
+    if f == field_id() { return "query" }
+    if f == context_id() { return "menu" }
+    if f == viewer_id() { return "viewer" }
+    if !r.a.s.has_doc() && f == r.a.s.rest_id() { return "empty" }
+    "lost"
+}
+
+/// Two notes open, `One.md` in front.
+fn Rig.two(mut r: Rig) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.a.s.open_note("Two.md", .None)
+    r.a.s.open_note("One.md", .None)
+    r.send_tick()
+}
+
+fn Rig.big(mut r: Rig, ch: u32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } { r.key(.Char { ch }, ui.Mods { cmd: true, shift: true }) }
+fn Rig.opt(mut r: Rig, ch: u32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } { r.key(.Char { ch }, ui.Mods { cmd: true, opt: true }) }
+fn Rig.plain(mut r: Rig, key: ui.KeyIn) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } { r.key(key, ui.Mods {}) }
+
+/// The mouse at rest over a point.
+fn Rig.rest(mut r: Rig, x: f32, y: f32) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    r.send(.Move { x, y })
+    r.frames(40)
+}
+
+test "the keyboard is never nowhere" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.send_tick()
+        // With no note open, the file list has it.
+        assert r.where_keys() == "files"
+        r.cmd('o')
+        assert r.where_keys() == "query"
+        r.plain(.Escape)
+        assert r.where_keys() == "files"
+        // Without the list, the empty pane does, and typing there looks for a note.
+        r.cmd('\\')
+        assert r.where_keys() == "empty"
+        r.type("two")
+        assert r.a.s.panel is .Files && r.a.s.query == "two" && r.where_keys() == "query"
+        r.plain(.Enter)
+        assert r.where_keys() == "page" && r.a.s.docs[0].path == "Two.md"
+        r.cmd('w')
+        assert !r.a.s.has_doc() && r.where_keys() == "empty"
+        r.cmd('\\')
+        r.two()
+        assert r.where_keys() == "page"
+        r.apply(.Run(.CloseAll))
+        r.frames(2)
+        assert r.where_keys() == "files"
+        r.sh.close()
+    }
+}
+
+test "every command gives the keyboard back" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        std.sys.write_text("${r.dir}/One.md", "# One\n\nHello **world** and [[Two]].\n\n- [ ] a task\n\n| a | b |\n|---|---|\n| c | d |\n\n## More\n\ntext\n")?
+        r.a.s.disk_changed()
+        r.two()
+        for e in COMMANDS {
+            if e.cmd is .OpenVault | .CloseTab | .CloseAll | .CloseOthers | .CloseLeft | .SplitRight | .SplitDown | .TabRight | .TabDown | .MoveTab | .OpenBeside | .DuplicateNote { continue }
+            r.apply(.Run(e.cmd))
+            r.frames(2)
+            let on = r.where_keys()
+            if on == "none" { assert "${e.name}: $on" == "" }
+            for _ in 0..3u64 { r.plain(.Escape) }
+            r.apply(.KeepPage)
+            r.frames(1)
+            assert "after ${e.name}: ${r.where_keys()}" == "after ${e.name}: page"
+            r.a.s.picked = .None
+        }
+        r.sh.close()
+    }
+}
+
+test "the file list works from the keyboard" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.big('e')
+        assert r.where_keys() == "files" && r.a.s.tree_pick == "One.md"
+        // The caret of the page is not in the way, and typing is not in the note.
+        let was = r.text()
+        r.plain(.Up)
+        assert r.a.s.tree_pick == "Pasta/"
+        r.plain(.Right)
+        assert r.a.s.open_folders.contains("Pasta/") && r.a.s.tree_pick == "Pasta/"
+        r.plain(.Right)
+        assert r.a.s.tree_pick == "Pasta/Ação.md"
+        r.plain(.Left)
+        assert r.a.s.tree_pick == "Pasta/"
+        r.plain(.Left)
+        assert r.a.s.open_folders.is_empty()
+        r.plain(.Enter)
+        assert r.a.s.open_folders.contains("Pasta/") && r.where_keys() == "files"
+        // Round the ends.
+        r.plain(.Up)
+        assert r.a.s.tree_pick == "Two.md"
+        r.plain(.Down)
+        assert r.a.s.tree_pick == "Pasta/"
+        r.plain(.End)
+        assert r.a.s.tree_pick == "Two.md"
+        r.plain(.Home)
+        r.plain(.Down)
+        r.plain(.Backspace)
+        r.cmd('b')
+        assert r.text() == was && r.a.s.toast.contains("Esc goes back") && r.where_keys() == "files"
+        // Escape goes back to the caret, where typing goes on.
+        let head = r.head()
+        r.plain(.Escape)
+        assert r.where_keys() == "page" && r.head() == head
+        r.big('e')
+        r.plain(.Home)
+        r.plain(.Down)
+        r.plain(.Enter)
+        assert r.a.s.docs[r.a.s.cur].path == "Pasta/Ação.md" && r.where_keys() == "page"
+        // The same keys leave the list, and hiding it gives the keyboard back.
+        r.big('e')
+        r.big('e')
+        assert r.where_keys() == "page"
+        r.big('e')
+        r.cmd('\\')
+        assert r.where_keys() == "page" && r.a.s.beside is .None
+        r.big('e')
+        assert r.a.s.sidebar && r.where_keys() == "files"
+        r.sh.close()
+    }
+}
+
+test "typing in the file list starts a search" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.big('e')
+        r.type("a")
+        assert r.a.s.panel is .Files && r.a.s.query == "a" && r.where_keys() == "query"
+        r.type("ç")
+        assert r.a.s.query == "aç" && r.a.s.items[0].label == "Ação"
+        // Escape goes back to the list it came from.
+        r.plain(.Escape)
+        assert r.a.s.panel is .None && r.where_keys() == "files"
+        // Letters that come before the panel has the keyboard are not lost.
+        r.apply(.List(.Type("t")))
+        r.apply(.List(.Type("w")))
+        assert r.a.s.query == "tw"
+        r.plain(.Enter)
+        assert r.a.s.docs[r.a.s.cur].path == "Two.md" && r.where_keys() == "page"
+        // After a click on a folder too.
+        r.click(100.0, TREE_TOP + 14.0)
+        assert r.where_keys() == "files" && r.a.s.tree_pick == "Pasta/"
+        r.type("on")
+        assert r.a.s.query == "on" && r.text() == "Second note\n"
+        r.sh.close()
+    }
+}
+
+test "contents and backlinks work from the keyboard" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        std.sys.write_text("${r.dir}/Two.md", "# A\n\ntext\n\n## B\n\ntext\n\n# Ç\n\nend\n")?
+        r.a.s.disk_changed()
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        r.opt('e')
+        assert r.a.s.aside && r.a.s.aside_tab is .Contents && r.where_keys() == "aside"
+        assert r.a.s.row_in(.Contents) == .Some(0)
+        r.plain(.Down)
+        assert r.a.s.row_in(.Contents) == .Some(1)
+        r.plain(.Left)
+        assert r.a.s.row_in(.Contents) == .Some(0)
+        r.plain(.Left)
+        assert r.a.s.contents.rows.len() == 2
+        r.plain(.Right)
+        assert r.a.s.contents.rows.len() == 3
+        r.plain(.End)
+        r.plain(.Enter)
+        assert r.head().line == 8 && r.where_keys() == "page"
+        r.opt('e')
+        r.type("b")
+        assert r.a.s.panel is .Outline && r.a.s.items.len() == 1
+        r.plain(.Escape)
+        assert r.where_keys() == "aside"
+        r.plain(.Escape)
+        r.big('b')
+        assert r.a.s.aside_tab is .Links && r.where_keys() == "page"
+        r.opt('e')
+        assert r.where_keys() == "aside" && r.a.s.row_in(.Links) == .Some(0) && r.a.s.link_rows.len() == 1
+        r.type("hello")
+        assert r.a.s.panel is .Links && r.a.s.items.len() == 1
+        r.plain(.Escape)
+        r.plain(.Enter)
+        assert r.a.s.docs[r.a.s.cur].path == "One.md" && r.head().line == 2 && r.where_keys() == "page"
+        r.sh.close()
+    }
+}
+
+test "escape goes back one step, to where it was" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.cmd('o')
+        r.type("tw")
+        assert r.a.s.items[0].label == "Two"
+        // The palette is about the note that was picked.
+        r.cmd('p')
+        assert r.a.s.panel is .Commands && r.a.s.palette_hint() == "Run a command on “Two”"
+        r.type("rename")
+        r.plain(.Enter)
+        assert r.a.s.panel is .Rename && r.a.s.subject == "Two.md"
+        r.plain(.Escape)
+        assert r.a.s.panel is .Commands && r.a.s.query == "rename" && r.a.s.items[r.a.s.pick].label == "Rename note"
+        r.plain(.Escape)
+        assert r.a.s.panel is .Files && r.a.s.query == "tw" && r.where_keys() == "query"
+        r.plain(.Escape)
+        assert r.a.s.panel is .None && r.where_keys() == "page"
+        // Going round in a circle is no longer way back.
+        r.cmd('o')
+        r.cmd('p')
+        r.cmd('o')
+        r.plain(.Escape)
+        assert r.a.s.panel is .None
+        // A click beside the card closes it all.
+        r.cmd('o')
+        r.cmd('p')
+        r.click(30.0, 400.0)
+        assert r.a.s.panel is .None && r.a.s.steps.is_empty() && r.where_keys() == "page"
+        r.sh.close()
+    }
+}
+
+test "panels open one another, and keep the keyboard" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.cmd('o')
+        r.big('f')
+        assert r.a.s.panel is .Search && r.where_keys() == "query"
+        r.cmd('n')
+        assert r.a.s.panel is .NewNote
+        r.cmd('/')
+        assert r.a.s.panel is .Shortcuts && r.where_keys() == "query"
+        r.plain(.Escape)
+        assert r.a.s.panel is .NewNote && r.where_keys() == "query"
+        r.cmd('n')
+        assert r.a.s.panel is .None
+        // A row that does nothing, and the card between rows.
+        r.cmd(',')
+        r.click(500.0, 88.0 + 52.0 + 44.0 + 20.0)
+        assert r.a.s.panel is .Settings && r.where_keys() == "query"
+        r.plain(.Escape)
+        r.cmd('o')
+        let n = r.a.s.items.len()
+        r.click(r.a.s.win_w / 2.0 + 20.0, r.a.s.discovery_top() + 130.0)
+        assert r.a.s.panel is .Files && r.where_keys() == "query"
+        r.plain(.PageDown)
+        assert r.a.s.pick == n - 1
+        r.plain(.PageUp)
+        assert r.a.s.pick == 0
+        r.sh.close()
+    }
+}
+
+/// Where the columns of the sheet begin.
+priv fn sheet_y(r: Rig) -> f32 {
+    let q = r.w.rect_of(ui.key("root").child("shade").child("card").child("sheet").child("in").child("cols")) ?? ui.Rect { x: 0.0, y: -999.0, w: 0.0, h: 0.0 }
+    q.y
+}
+
+test "the shortcut sheet scrolls, and typing in it finds a command there" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        let was = r.text()
+        r.a.s.win_h = 400.0
+        r.cmd('/')
+        r.frames(40)
+        let top = sheet_y(r)
+        r.plain(.Down)
+        assert r.a.s.pick_scroll == 40.0
+        r.plain(.End)
+        assert r.a.s.pick_scroll == r.a.s.sheet_h() - r.a.s.sheet_room()
+        r.frames(2)
+        assert sheet_y(r) == top - r.a.s.pick_scroll
+        r.plain(.Home)
+        assert r.a.s.pick_scroll == 0.0
+        // Letters that come before the field has the keyboard are not lost.
+        r.apply(.List(.Type("da")))
+        r.type("rk")
+        assert r.a.s.panel is .Shortcuts && r.a.s.query == "dark" && r.a.s.items[0].label == "Switch light or dark theme"
+        assert r.a.s.items[0].keys == "⇧⌘L" && r.text() == was
+        r.sh.close()
+    }
+}
+
+test "commands are about the note that is picked" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.big('e')
+        r.plain(.Down)
+        assert r.a.s.tree_pick == "Two.md"
+        r.cmd('p')
+        assert r.a.s.palette_hint() == "Run a command on “Two”"
+        // What changes the text of the page is not offered.
+        r.type("bold")
+        for i in r.a.s.items { assert i.label != "Bold" }
+        r.plain(.Escape)
+        r.big('r')
+        assert r.a.s.panel is .Rename && r.a.s.subject == "Two.md"
+        r.type("é")
+        r.plain(.Enter)
+        assert r.a.s.panel is .Review
+        r.plain(.Enter)
+        assert std.sys.Fs.exists("${r.dir}/Twoé.md")? && r.a.s.tree_pick == "Twoé.md"
+        // The keyboard is still in the list, for the next one.
+        assert r.where_keys() == "files" && r.a.s.docs[r.a.s.cur].path == "One.md"
+        r.key(.Backspace, ui.Mods { cmd: true, shift: true })
+        assert r.a.s.panel is .Trash && r.a.s.subject == "Twoé.md"
+        r.plain(.Enter)
+        assert !(std.sys.Fs.exists("${r.dir}/Twoé.md")?) && r.where_keys() == "files" && r.a.s.tree_pick == "One.md"
+        // A new one goes where the picked one is.
+        r.plain(.Home)
+        r.big('r')
+        assert r.a.s.panel is .None && r.a.s.toast.contains("folder")
+        r.cmd('n')
+        assert r.a.s.panel is .NewNote && r.a.s.query == "Pasta/"
+        r.plain(.Escape)
+        // From a result of a search, with the field's own keys out of the way.
+        r.big('f')
+        r.type("hello")
+        r.key(.Backspace, ui.Mods { cmd: true, shift: true })
+        assert r.a.s.panel is .Trash && r.a.s.subject == "One.md"
+        r.plain(.Escape)
+        assert r.a.s.panel is .Search && r.a.s.query == "hello"
+        r.sh.close()
+    }
+}
+
+test "read-only mode refuses commands on a picked note" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.a.s.set_read_only(true)
+        r.big('e')
+        r.plain(.Down)
+        for c in [Cmd.RenameNote, .MoveNote, .TrashNote, .DuplicateNote, .NewNote] {
+            r.apply(.Run(c))
+            assert r.a.s.panel is .None && r.a.s.toast == READ_ONLY
+            r.a.s.toast = ""
+        }
+        r.apply(.Run(.CopyPath))
+        assert r.a.s.held_text is .Some(p) && p.ends_with("/Two.md")
+        assert r.where_keys() == "files" && r.a.s.vault.notes.len() == 3
+        r.sh.close()
+    }
+}
+
+test "the menu for what is selected opens from the keyboard" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.key(.Enter, ui.Mods { cmd: true, opt: true })
+        assert r.where_keys() == "menu" && r.a.s.context is .Some(c) && c.thing is .Page && c.pick is .Some(_)
+        r.plain(.Escape)
+        assert r.where_keys() == "page"
+        // Over a selection it is about that, and leaves it alone.
+        r.a.s.docs[r.a.s.cur].buf.set_caret(core.buffer.Pos { line: 2, col: 0 }, false)
+        r.a.s.docs[r.a.s.cur].buf.set_caret(core.buffer.Pos { line: 2, col: 5 }, true)
+        r.send_tick()
+        r.key(.Enter, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.docs[r.a.s.cur].buf.selected_text() == "Hello" && r.a.s.context is .Some(c) && CHOICES[c.rows[0].choice].menu is .Words
+        r.plain(.Escape)
+        r.big('e')
+        r.plain(.Down)
+        r.key(.Enter, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.context is .Some(c) && c.thing == .Note("Two.md")
+        r.type("ren")
+        r.plain(.Enter)
+        assert r.a.s.panel is .Rename && r.a.s.subject == "Two.md"
+        r.plain(.Escape)
+        assert r.where_keys() == "files"
+        // Over blocks.
+        r.plain(.Escape)
+        r.plain(.Escape)
+        r.plain(.Escape)
+        assert r.a.s.picked is .Some(_)
+        r.key(.Enter, ui.Mods { cmd: true, opt: true })
+        assert r.a.s.context is .Some(c) && c.thing is .Block(_)
+        r.sh.close()
+    }
+}
+
+test "recent commands come first, and are remembered" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.cmd('p')
+        r.type("dark")
+        r.plain(.Enter)
+        assert r.a.s.panel is .None && r.a.s.look is .Light && r.where_keys() == "page"
+        r.cmd('p')
+        assert r.a.s.items[0].label == "Switch light or dark theme" && r.a.s.items[0].keys == "⇧⌘L"
+        r.plain(.Escape)
+        // A shortcut does not count.
+        r.cmd('=')
+        assert r.a.s.recent.len() == 1 && r.a.s.session().recent.len() == 1
+        let back = Session.decode(r.a.s.session().encode())
+        assert back.recent[0] == "Switch light or dark theme" && command_named(back.recent[0]) == .Some(.ToggleTheme)
+        r.sh.close()
+    }
+}
+
+test "find goes both ways, says where it is, and never uses old matches" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note("ação one\nação two\nação três\n")?
+        r.cmd('g')
+        assert r.a.s.panel is .Find
+        r.type("acao")
+        r.plain(.Down)
+        assert r.a.s.found_at() == .Some(1)
+        r.plain(.Down)
+        r.plain(.Enter)
+        assert r.a.s.found_at() == .Some(3)
+        r.plain(.Up)
+        r.key(.Enter, ui.Mods { shift: true })
+        assert r.a.s.found_at() == .Some(1)
+        r.plain(.Escape)
+        assert r.where_keys() == "page"
+        // The first match is gone, and the others moved.
+        r.a.s.docs[r.a.s.cur].buf.set_caret(core.buffer.Pos { line: 0, col: 0 }, false)
+        r.apply(.Insert("xx "))
+        r.a.s.docs[r.a.s.cur].buf.set_caret(core.buffer.Pos { line: 0, col: 0 }, false)
+        r.cmd('g')
+        assert r.a.s.docs[r.a.s.cur].buf.selected_text() == "ação" && r.head() == (core.buffer.Pos { line: 0, col: 9 })
+        r.apply(.SelectAll)
+        r.apply(.Insert("nothing"))
+        r.cmd('g')
+        assert r.a.s.toast == "“acao” is not in this note" && r.text() == "nothing"
+        r.sh.close()
+    }
+}
+
+test "cutting keeps what the clipboard did not take" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.with_note("one\n\n| a | b |\n|---|---|\n| c | d |\n")?
+        let was = r.text()
+        r.a.s.held_shut = true
+        r.a.s.docs[r.a.s.cur].buf.set_caret(core.buffer.Pos { line: 0, col: 0 }, false)
+        r.a.s.docs[r.a.s.cur].buf.set_caret(core.buffer.Pos { line: 0, col: 3 }, true)
+        r.cmd('x')
+        assert r.text() == was && r.a.s.toast.starts_with("Not cut") && r.a.s.toast_bad
+        r.a.s.docs[r.a.s.cur].buf.set_caret(core.buffer.Pos { line: 0, col: 0 }, false)
+        r.send_tick()
+        r.a.s.toast = ""
+        r.plain(.Escape)
+        assert r.a.s.picked is .Some(_)
+        r.cmd('x')
+        assert r.text() == was && r.a.s.toast.starts_with("Not cut") && r.a.s.picked is .Some(_)
+        r.a.s.toast = ""
+        r.cmd('c')
+        assert r.a.s.toast.starts_with("Not copied")
+        r.a.s.held_shut = false
+        r.cmd('x')
+        assert r.a.s.held_text == .Some("one") && !r.text().contains("one")
+        r.sh.close()
+    }
+}
+
+test "a button shows its name and shortcut once the mouse rests on it" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.click(SIDEBAR_W - 6.0, 14.0)
+        assert r.where_keys() == "page"
+        let y = r.a.s.win_h - 20.0
+        r.send(.Move { x: 100.0, y })
+        r.frames(5)
+        assert r.a.s.tip is .Some(q) && !q.shown && q.name == "Open folder as vault"
+        r.frames(40)
+        assert r.a.s.tip is .Some(q2) && q2.shown && q2.keys == "⇧⌘O"
+        // It takes no clicks and no keys, and the first key puts it away.
+        assert r.where_keys() == "page"
+        r.type("x")
+        assert r.a.s.tip is .None && r.text().contains("x")
+        // Off the button it goes, and the next one shows at once.
+        r.rest(101.0, y)
+        r.send(.Move { x: 100.0, y: 400.0 })
+        r.frames(1)
+        assert r.a.s.tip is .None
+        r.send(.Move { x: 100.0, y })
+        r.frames(1)
+        assert r.a.s.tip is .Some(q3) && q3.shown
+        r.sh.close()
+    }
+}
+
+test "commands that can do nothing say so" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Two.md", .None)
+        r.send_tick()
+        for (c, text) in [(Cmd.GoBack, "go back"), (.GoForward, "go forward"), (.ReopenTab, "no closed tab"), (.Tab(4), "1 tab"), (.NextPane, "only one pane"), (.FollowLink, "no link"), (.Undo, "Nothing to undo"), (.Redo, "Nothing to redo"), (.Enlarge, "drawing first"), (.OpenBeside, "only note"), (.KeepBoth, "no conflict"), (.TakeDisk, "no conflict")] {
+            r.a.s.toast = ""
+            r.apply(.Run(c))
+            if !r.a.s.toast.contains(text) { assert "${c.name()}: ${r.a.s.toast}" == "" }
+        }
+        assert r.text() == "Second note\n"
+        r.sh.close()
+    }
+}
+
+test "ticking a task shows it, without holding anything up" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.two()
+        r.a.s.docs[r.a.s.cur].buf.set_caret(core.buffer.Pos { line: 4, col: 3 }, false)
+        r.cmd('l')
+        assert r.text().contains("- [x] a task") && r.a.s.ticked_no == 1
+        r.cmd('l')
+        assert r.text().contains("- [ ] a task") && r.a.s.ticked_no == 1
+        r.type("z")
+        assert r.text().contains("z")
+        r.sh.close()
+    }
+}

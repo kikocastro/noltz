@@ -1,0 +1,1579 @@
+/// The folder of notes: reading and saving files, links between notes, and search.
+///
+/// Everything the queries need (text, a copy without case or accents, links) stays in memory, so only `open`,
+/// `read`, `save`, `create`, `find_or_create`, `plan_move`, `apply_move`, `recover`, `add_picture`,
+/// `import_picture` and `refresh` touch the disk. What changes it needs a `Pen`, and there is none in a read-only vault.
+namespace core.vault
+
+/// One note. `path` is relative to the vault, with `/` separators. `title` is the file name
+/// without `.md`. A negative (pre-1970) time is stored as 0.
+pub struct Note {
+    pub path: str
+    pub title: str
+    pub mtime_ns: u64
+    priv revision: (Option<std.sys.FileId>, i64)
+    pub size: u64
+    /// Folded `path` without `.md`: what links are matched against.
+    priv key: str
+    priv text: str
+    /// `title` and `text` after `plain`: what searches scan.
+    priv plain_title: str
+    priv plain: Vec<u8>
+    /// Whether every byte offset in `plain` is also the offset in `text`.
+    priv aligned: bool
+    priv links: Vec<Link>
+}
+
+/// Identifies the bytes read from disk by their size and BLAKE3 hash. The time is left out on
+/// purpose: a file that was only touched still holds what the editor read, so it's no conflict.
+@derive(Copy, Eq, Show)
+pub struct Stamp {
+    pub size: u64
+    pub hash: [u8; 32]
+}
+
+/// One matching line. `start..end` is the match in `text`, on character boundaries. A note whose
+/// title holds words that its text doesn't may answer its first line with an empty range.
+pub struct Hit {
+    pub note: u32
+    pub line: u32
+    pub text: str
+    pub start: u32
+    pub end: u32
+    /// Every word of the query is in the note's title.
+    pub in_title: bool = false
+}
+
+/// A line of note `note` that links here.
+pub struct Backlink {
+    pub note: u32
+    pub line: u32
+    pub text: str
+}
+
+/// `Conflict`: the disk doesn't hold what the caller thinks it does. `Io`: a message to show.
+/// The note on disk is as it was after either.
+@derive(Eq, Show)
+pub enum SaveError {
+    Conflict
+    Io(str)
+}
+
+/// Why a file in the vault is not shown as a note.
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    NotText, BadName, Link, FolderLink, TooBig, NotFile, Unreadable
+    /// A temporary file of a save that never finished, as in a crash. It may hold the only copy of an
+    /// edit; `Vault.recover` turns it into a note.
+    Unfinished
+}
+
+/// A file or folder that is not shown. `path` is relative to the vault; a folder's ends in `/`.
+@derive(Eq, Show)
+pub struct Skipped { pub path: str, pub why: Reason }
+
+pub fn Reason.text(r: Reason) -> str {
+    match r {
+        .NotText => "Not UTF-8 text", .BadName => "Name is not UTF-8", .Link => "Symbolic link"
+        .FolderLink => "Link to a folder", .TooBig => "Too big", .NotFile => "Not a file"
+        .Unreadable => "Cannot be read", .Unfinished => "From an interrupted save"
+    }
+}
+
+/// Note ids index `notes`, which is sorted by path. Adding or removing a note shifts the ids after
+/// it, so ids held across `create`, `refresh` or a `save` to a new path must be looked up again.
+pub struct Vault {
+    /// Incremented whenever a path or the meaning of a numeric note id may change.
+    pub generation: u64 = 0
+    pub root: str
+    pub notes: Vec<Note>
+    /// What the vault can't show, by path. Symbolic links are never followed, so nothing outside the
+    /// folder is read and no folder is walked twice.
+    pub skipped: Vec<Skipped>
+    /// Nothing in the folder is written, created, moved or removed while this is on.
+    pub read_only: bool = false
+    /// Paths of the image files, sorted. Only these can be shown in a page, so nothing outside the
+    /// vault is ever read for one.
+    pub pictures: Vec<str> = []
+    /// The folders that the last `apply_move` had to make, inner ones first.
+    pub made: Vec<Made> = []
+    /// Folded file name -> indexes into `pictures`.
+    priv picture_names: Map<str, Vec<u32>> = Map.new<str, Vec<u32>>()
+    /// `root` with symbolic links resolved.
+    priv dir: str
+    /// Folded title -> ids of the notes called that.
+    priv by_name: Map<str, Vec<u32>>
+    /// Folded last segment of a link -> every link that ends in it.
+    priv refs: Map<str, Vec<Ref>>
+}
+
+/// How a link is written: `[[name]]`, `[text](name)` or `[text](<name>)`.
+@derive(Copy, Eq)
+priv enum Form { Wiki, Plain, Angle }
+
+/// A link out of a note. `key` is the folded target without alias, heading or `.md`.
+priv struct Link {
+    key: str
+    line: u32
+    /// Where the line starts in the note's text.
+    at: u32
+    /// The name as written, without alias or heading, is `start..end` of the note's text.
+    start: u32
+    end: u32
+    form: Form
+}
+
+/// Link `link` of note `note`.
+@derive(Copy, Eq)
+priv struct Ref {
+    note: u32
+    link: u32
+}
+
+/// One link a move would rewrite: `before` becomes `after` on line `line` of the note at `path`.
+pub struct LinkEdit {
+    pub path: str
+    pub line: u32
+    pub before: str
+    pub after: str
+}
+
+/// A folder that Noltz made, and which one that was, in case another gets its name.
+pub struct Made { path: str, id: std.sys.FileId }
+
+/// What moving a note would do. Nothing is written until `apply_move`.
+pub struct MovePlan {
+    pub from: str
+    pub to: str
+    pub links: Vec<LinkEdit>
+    /// What the moved note held.
+    priv text: str
+    priv seen: Stamp
+    priv rewrites: Vec<Rewrite>
+}
+
+/// The new text of the note at `path`, made from the bytes `seen`.
+priv struct Rewrite {
+    path: str
+    text: str
+    /// What it held.
+    before: str
+    seen: Stamp
+}
+
+/// A note that is about to be taken away, so that the same file can be told from any other later.
+pub struct Mark {
+    pub path: str
+    priv id: std.sys.FileId
+    priv seen: Stamp
+}
+
+/// Leave to change the vault. Only `Vault.pen` makes one, and every function here that writes notes
+/// takes one, so nothing can forget to ask.
+priv struct Pen { dir: str }
+
+/// A note file found on disk.
+priv struct Found {
+    path: str
+    st: std.sys.Stat
+}
+
+/// Keeps offsets well inside `u32`.
+priv const MAX_NOTE: u64 = 268_435_456
+
+/// The folder, at the top of the vault, that `Vault.add_picture` puts images in.
+pub const ATTACHMENTS: str = "attachments"
+/// The biggest image a page shows.
+priv const MAX_PICTURE: u64 = 67_108_864
+
+/// Reads every note under `root`. Fails only if the folder itself can't be listed; files that
+/// can't be read are named in `skipped`.
+pub fn Vault.open(root: str) -> Vault needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v = Vault {
+        root: root.clone()
+        notes: []
+        skipped: []
+        dir: std.sys.Fs.resolve(root)?
+        by_name: Map.new()
+        refs: Map.new()
+    }
+    let _ = v.refresh()?
+    v
+}
+
+/// The text of the note at `path` as it is on disk now, and the stamp to pass to `save`.
+/// Text that isn't UTF-8 fails with `Invalid`.
+pub fn Vault.read(v: Vault, path: str) -> (str, Stamp) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_inside(path) { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    refuse_links(v.dir, path)?
+    let bytes = std.sys.Fs.read("${v.dir}/$path")?
+    let stamp = stamp_of(bytes)
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    (text, stamp)
+}
+
+priv fn Vault.pen(v: Vault) -> Pen fails { SaveError } {
+    if v.read_only { fail .Io("read-only mode is on") }
+    Pen { dir: v.dir.clone() }
+}
+
+/// Replaces the note at `path` with `text`, all or nothing, and returns the stamp for the next save.
+///
+/// With `seen`, the file must still hold exactly those bytes; if it changed or is gone this fails
+/// `Conflict`. With `.None` nothing may exist at `path`. A refused or failed save leaves the note
+/// on disk as it was. File permissions are kept, and a read-only file is refused.
+///
+/// The text is written and flushed to a hidden temporary file in the same folder, which then changes
+/// places with the note in one step. What came out is read and compared before it is removed: if another
+/// program wrote at the last moment, the two change places again and this fails `Conflict`. After a crash
+/// in between, the version that is not in the note is in the temporary file, listed in `skipped`.
+///
+/// What remains: a program that opened the note before the swap, without emptying it, and writes to it
+/// only after what came out was compared, writes to a file that is gone. Disks that can't swap (exFAT,
+/// some network drives) take the note away, compare it, and publish the new one only if the name is
+/// still free, so there the note is missing for a moment. A new note is published by a hard link,
+/// which refuses to replace (or by exclusive creation where links aren't supported).
+pub fn Vault.save(mut v: Vault, path: str, text: str, seen: Option<Stamp>) -> Stamp
+    needs { std.sys.Fs } fails { SaveError } {
+    if !is_note_path(path) { fail .Io("Not a note path inside the vault: $path") }
+    if text.len() > MAX_NOTE { fail .Io("Too big to save: $path") }
+    let pen = v.pen()?
+    let rel = v.known_spelling(path)
+    let st = try { write_note(pen, rel, text, seen)? } catch {
+        SaveError.Conflict => fail .Conflict
+        SaveError.Io(m) => fail .Io(m.clone())
+        std.sys.IoError { kind, path: at } => fail .Io("${kind.message()}: $at")
+    }
+    v.put(make_note(rel, text.clone(), st))
+    stamp_of(text)
+}
+
+/// Creates an empty note, and the folders above it, and returns its id. Fails `Conflict` if
+/// anything is already there. Ids after the new note shift by one.
+pub fn Vault.create(mut v: Vault, path: str) -> u32 needs { std.sys.Fs } fails { SaveError } {
+    let _ = v.save(path, "", .None)?
+    let .Some(id) = v.find(path) else { fail .Io("Created, but not indexed: $path") }
+    id
+}
+
+/// The note at `path`, created with `text` if nothing is there; what is there is never changed.
+/// Returns its path, with folders spelled as on disk, and whether it was created.
+pub fn Vault.find_or_create(mut v: Vault, path: str, text: str) -> (str, bool) needs { std.sys.Fs } fails { SaveError } {
+    if !is_note_path(path) { fail .Io("Not a note path inside the vault: $path") }
+    let (at, there) = try {
+        refuse_links(v.dir, path)?
+        let at = v.known_spelling("${folder_on_disk(v.dir, folder(path))?}${last_segment(path)}")
+        let there = std.sys.Fs.exists(v.disk_path(at))?
+        (at, there)
+    } catch {
+        std.sys.IoError { kind, path: at } => fail .Io("${kind.message()}: $at")
+    }
+    if there { return (at, false) }
+    let _ = v.save(at, text, .None) catch {
+        // Another program made it just now.
+        SaveError.Conflict => return (at, false)
+        SaveError.Io(m) => fail .Io(m.clone())
+    }
+    (at, true)
+}
+
+/// Works out what giving the note at `from` the path `to` would change, without writing anything.
+///
+/// Every link that meant some note still means it afterwards: links to the moved note, links inside
+/// it that are relative to its folder, and links elsewhere that its new name would capture. A link
+/// is rewritten only if it has to be, and keeps its style (bare name, path or relative path, with or
+/// without `.md`), alias and heading. Relative Markdown links to other files, such as pictures, are
+/// kept working too.
+///
+/// Links are read from disk, but which notes hold them comes from the index, so `refresh` first.
+/// Fails `Conflict` if something else is already at `to`.
+pub fn Vault.plan_move(v: Vault, from: str, to: str) -> MovePlan needs { std.sys.Fs } fails { SaveError } {
+    let _ = v.pen()?
+    if !is_note_path(to) { fail .Io("Not a note path inside the vault: $to") }
+    let .Some(id) = v.find(from) else { fail .Io("No such note: $from") }
+    try { v.plan(id, from, to)? } catch {
+        SaveError.Conflict => fail .Conflict
+        SaveError.Io(m) => fail .Io(m.clone())
+        std.sys.IoError { kind, path: at } => fail .Io("${kind.message()}: $at")
+    }
+}
+
+/// Claim a free destination without a check-then-replace race.
+pub service ExclusiveMove {
+    fn move_new(from: str, to: str) fails { SaveError, std.sys.IoError }
+}
+
+pub layer PublishMove: ExclusiveMove needs { std.sys.Fs } {
+    fn move_new(from: str, to: str) fails { SaveError, std.sys.IoError } {
+        // The portable fallback needs an ordinary rename for a single
+        // directory entry whose spelling changes on a case-insensitive disk.
+        if link_key(from) == link_key(to) && is_same_file(from, to) { std.sys.Fs.rename(from, to)? }
+        else { publish_all(from, to)? }
+    }
+}
+
+/// Moves the note and rewrites the links in `plan`. Returns the paths of notes whose links could not
+/// be updated; their text is as it was.
+///
+/// Fails `Conflict`, with nothing written, if any of the notes changed since the plan was made or
+/// something now is at `plan.to`. The note is moved before any link is written, so a crash in between
+/// loses no text. Ids may shift.
+pub fn Vault.apply_move(mut v: Vault, plan: MovePlan) -> Vec<str> needs { std.sys.Fs } fails { SaveError } {
+    provide { PublishMove } { v.apply_move_with(plan)? }
+}
+
+pub fn Vault.apply_move_with(mut v: Vault, plan: MovePlan) -> Vec<str> needs { std.sys.Fs, ExclusiveMove } fails { SaveError } {
+    let pen = v.pen()?
+    let .Some(id) = v.find(plan.from) else { fail .Conflict }
+    v.made = []
+    let (st, made) = try { move_file(pen, plan)? } catch {
+        SaveError.Conflict => fail .Conflict
+        SaveError.Io(m) => fail .Io(m.clone())
+        std.sys.IoError { kind, path: at } => fail .Io("${kind.message()}: $at")
+    }
+    v.made = move made
+    // What was just checked on disk, which the index may not have caught up with.
+    let text = plan.text.clone()
+    // `id` was just found, so there is no failure to handle.
+    let _ = (try v.notes.remove(id.to_u64())).ok()
+    v.put(make_note(plan.to, move text, st))
+    let left: Vec<str> = []
+    for r in plan.rewrites {
+        let path = if r.path == plan.from { plan.to.clone() } else { r.path.clone() }
+        if (try v.save(path, r.text, .Some(r.seen))).is_err() { left.push(move path) }
+    }
+    left
+}
+
+/// Removes the folders in `made` that are still the same ones and empty, for when the move that made them is
+/// undone. The system refuses to remove a folder with anything in it, hidden files too, so nothing is ever lost.
+pub fn Vault.remove_made(v: Vault, made: Vec<Made>) needs { std.sys.Fs } {
+    let .Ok(pen) = try v.pen() else { return }
+    for m in made {
+        let at = "${pen.dir}/${m.path}"
+        if (try refuse_links(pen.dir, m.path)).is_err() { continue }
+        let same = (try std.sys.Fs.lstat(at)).ok() is .Some(st) && st.kind is .Dir && st.file_id() == .Some(m.id)
+        if same && (try std.sys.Fs.remove(at)).is_ok() { sync_folder("${pen.dir}/${folder(m.path)}") }
+    }
+}
+
+/// Works out the way back from the move `done`, as `plan_move` does. A note that still holds what `done`
+/// wrote gets its old text again, byte for byte, unless one of its links would now lead elsewhere.
+pub fn Vault.plan_back(v: Vault, done: MovePlan) -> MovePlan needs { std.sys.Fs } fails { SaveError } {
+    let plan = v.plan_move(done.to, done.from)?
+    let .Some(id) = v.find(done.to) else { fail .Io("No such note: ${done.to}") }
+    let after = v.with_moved(id, plan.to)
+    for r in done.rewrites { v.give_back(after, done, r, mut plan) }
+    plan
+}
+
+/// Puts the text that `r` replaced in `plan`, if the note still holds what `done` wrote and its links allow it.
+priv fn Vault.give_back(v: Vault, after: Vault, done: MovePlan, r: Rewrite, mut plan: MovePlan) needs { std.sys.Fs } {
+    let path = if r.path == done.from { done.to.clone() } else { r.path.clone() }
+    let got = (try v.read(path)).ok()
+    let .Some((now, stamp)) = move got else { return }
+    if now != r.text { return }
+    let at: Option<u64> = .None
+    for k in 0..plan.rewrites.len() { if plan.rewrites[k].path == path { at = .Some(k) } }
+    let planned = if at is .Some(k) { plan.rewrites[k].text.clone() } else { now.clone() }
+    let there: view str = if path == done.to { plan.to } else { path }
+    if planned == r.before || !after.same_links(planned, r.before, there) { return }
+    plan.links.retain { e => e.path != path }
+    let (old, new) = (links_in(now), links_in(r.before))
+    for k in 0..std.num.min(old.len(), new.len()) {
+        let (a, b) = (name_of(now, old[k]), name_of(r.before, new[k]))
+        if a != b { plan.links.push(LinkEdit { path: path.clone(), line: old[k].line, before: a, after: b }) }
+    }
+    let fresh = Rewrite { path: path.clone(), text: r.before.clone(), before: now, seen: stamp }
+    if at is .Some(k) { plan.rewrites[k] = move fresh } else { plan.rewrites.push(move fresh) }
+}
+
+/// Whether the links of `a` and `b`, both texts of the note at `path`, lead to the same places one by one.
+priv fn Vault.same_links(v: Vault, a: str, b: str, path: str) -> bool {
+    let (x, y) = (links_in(a), links_in(b))
+    if x.len() != y.len() { return false }
+    let here = fold_str(folder(path).to_owned())
+    for i in 0..x.len() {
+        let (p, q) = (v.resolve_key(x[i].key, here), v.resolve_key(y[i].key, here))
+        if p != q { return false }
+        if p is .None && name_of(a, x[i]) != name_of(b, y[i]) && join_dots(here, x[i].key) != join_dots(here, y[i].key) { return false }
+    }
+    true
+}
+
+priv fn links_in(text: str) -> Vec<Link> {
+    let out: Vec<Link> = []
+    scan_links(text, mut out)
+    out
+}
+
+priv fn name_of(text: str, l: Link) -> str { text[l.start.to_u64()..l.end.to_u64()].clone() }
+
+/// Remembers which file the note at `path` is, before it is handed to the system to take away.
+pub fn Vault.mark(v: Vault, path: str) -> Mark needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (_, seen) = v.read(path)?
+    let .Some(id) = std.sys.Fs.lstat(v.disk_path(path))?.file_id() else { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    Mark { path: path.clone(), id, seen }
+}
+
+/// Whether the file at `at`, anywhere on this Mac, is the marked one.
+pub fn Mark.is_at(m: Mark, at: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(at)).ok() is .Some(st) { st.kind is .File && st.file_id() == .Some(m.id) } else { false }
+}
+
+/// Moves the marked file from `at` back to its path. It is a note again after the next `refresh`.
+///
+/// Fails `Conflict` if anything has that name now, and `Io` if the file at `at` is another one or was
+/// changed; in both cases nothing is moved.
+pub fn Vault.bring_back(v: Vault, m: Mark, at: str) needs { std.sys.Fs } fails { SaveError } {
+    let pen = v.pen()?
+    if !is_note_path(m.path) { fail .Io("Not a note path inside the vault: ${m.path}") }
+    let full = "${pen.dir}/${m.path}"
+    try {
+        refuse_links(pen.dir, m.path)?
+        let _ = std.sys.Fs.lstat(at)?
+        if !m.is_at(at) || !holds(at, m.seen) { fail SaveError.Io("the file there is not the one that was moved, or was changed") }
+        if std.sys.Fs.exists(full)? { fail SaveError.Conflict }
+        std.sys.Fs.make_dir_all("${pen.dir}/${folder(m.path)}")?
+        take_name(at, full)?
+        sync_folder("${pen.dir}/${folder(m.path)}")
+    } catch {
+        SaveError.Conflict => fail .Conflict
+        SaveError.Io(why) => fail .Io(why.clone())
+        std.sys.IoError { kind: .NotFound, .. } => fail .Io("it is no longer there")
+        std.sys.IoError { kind, path } => fail .Io("${kind.message()}: $path")
+    }
+}
+
+/// Moves the file `from` to `to`, only if that name is free. The file itself moves, not a copy.
+priv fn take_name(from: str, to: str) needs { std.sys.Fs } fails { SaveError, std.sys.IoError } {
+    let linked = (try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))).err()
+    let .Some(e) = linked else { return remove_quiet(from) }
+    if e.kind is .Exists { fail SaveError.Conflict }
+    // No hard links here. An empty file holds the name, which nobody else can take then.
+    let fd = std.sys.Fs.open(to, .CreateNew) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail SaveError.Conflict
+        _ => ?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.rename(from, to) catch {
+        e => {
+            if holds(to, stamp_of([])) { remove_quiet(to) }
+            fail e
+        }
+    }
+}
+
+/// Where the note at `path` is on disk, for handing to the system.
+pub fn Vault.disk_path(v: Vault, path: str) -> str { "${v.dir}/$path" }
+
+/// The same, for whoever is about to write that file or take it away. Fails in a read-only vault.
+pub fn Vault.path_to_change(v: Vault, path: str) -> str fails { SaveError } {
+    let pen = v.pen()?
+    "${pen.dir}/$path"
+}
+
+/// Gives a file listed as `Unfinished` a visible name in its folder, and returns its new path. It is a
+/// note after the next `refresh`.
+pub fn Vault.recover(v: Vault, path: str) -> str needs { std.sys.Fs } fails { SaveError } {
+    let pen = v.pen()?
+    if !is_inside(path) || !is_temp(last_segment(path)) { fail .Io("Not an unfinished save: $path") }
+    try {
+        refuse_links(pen.dir, path)?
+        let to = make_visible("${pen.dir}/$path", "${pen.dir}/${folder(path)}Recovered note")?
+        to[pen.dir.len() + 1..].clone()
+    } catch {
+        std.sys.IoError { kind, path: at } => fail .Io("${kind.message()}: $at")
+    }
+}
+
+priv fn Note.matches(n: Note, st: std.sys.Stat) -> bool {
+    n.revision == (st.file_id(), st.changed.ns) && n.mtime_ns == mtime_of(st) && n.size == st.len
+}
+
+/// A precise file event is useful even on filesystems with coarse timestamps. Only existing,
+/// indexed notes qualify. Missing files, directory changes and partial batches require a walk.
+/// Stage the whole batch before changing the index so no update disappears on fallback.
+pub fn Vault.refresh_paths(mut v: Vault, files: Vec<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if files.is_empty() || files.len() > 64 { return v.refresh()? }
+    let prefix = "${v.dir}/"
+    let batch: Vec<Note> = []
+    let room: u64 = 8_388_608
+    for full in files {
+        if !full.starts_with(prefix) { return v.refresh()? }
+        let path = full[prefix.len()..].clone()
+        let .Some(id) = v.find(path) else { return v.refresh()? }
+        let .Some(st) = (try std.sys.Fs.lstat(full)).ok() else { return v.refresh()? }
+        if !(st.kind is .File) || st.len > room { return v.refresh()? }
+        room -= st.len
+        let .Some((text, _)) = (try v.read(path)).ok() else { return v.refresh()? }
+        if v.notes[id.to_u64()].text == text { continue }
+        batch.push(make_note(path, move text, st))
+    }
+    let changed = !batch.is_empty()
+    for item in move batch { v.put(move item) }
+    changed
+}
+
+/// Direct destinations only, in the order they occur on the overview page.
+pub fn Vault.outgoing(v: Vault, note: u32, limit: u64) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    if note.to_u64() >= v.notes.len() { return ids }
+    let n = v.notes[note.to_u64()]
+    for l in n.links {
+        if ids.len() >= limit { break }
+        if v.resolve_key(l.key, n.key) is .Some(id) && id != note && !ids.contains(id) { ids.push(id) }
+    }
+    ids
+}
+
+/// Picks up notes added, changed or removed by other programs. Returns whether `notes`, `skipped` or
+/// `pictures` changed; if so, ids may have too. Reuse only files with matching identity, change time, modification time and size.
+pub fn Vault.refresh(mut v: Vault) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let skipped: Vec<Skipped> = []
+    let pictures: Vec<str> = []
+    let found = walk(v.dir, mut skipped, mut pictures)?
+    let old = std.mem.replace(mut v.notes, Vec.with_capacity<Note>(found.len()))
+    let changed = false
+    let kept: u64 = 0
+    let i: u64 = 0
+    for f in found {
+        while i < old.len() && old[i].path < f.path { i += 1 }
+        if i < old.len() && old[i].path == f.path && old[i].matches(f.st) {
+            v.notes.push(std.mem.replace(mut old[i], blank_note(f.path)))
+            kept += 1
+            continue
+        }
+        match (try load(v.dir, f)) {
+            .Ok(text) => {
+                if i < old.len() && old[i].path == f.path && old[i].text == text && old[i].mtime_ns == mtime_of(f.st) {
+                    old[i].revision = (f.st.file_id(), f.st.changed.ns)
+                    v.notes.push(std.mem.replace(mut old[i], blank_note(f.path)))
+                    kept += 1
+                    continue
+                }
+                v.notes.push(make_note(f.path, text.clone(), f.st))
+                changed = true
+            }
+            .Err(why) => skipped.push(Skipped { path: f.path.clone(), why })
+        }
+    }
+    if kept != old.len() { changed = true }
+    skipped.sort_by { a, b => a.path.cmp(b.path) }
+    if changed { v.reindex() }
+    if skipped != v.skipped {
+        v.skipped = move skipped
+        changed = true
+    }
+    if pictures != v.pictures {
+        v.index_pictures(move pictures)
+        changed = true
+    }
+    changed
+}
+
+/// Takes `pictures`, which is sorted, as the images there are.
+priv fn Vault.index_pictures(mut v: Vault, move pictures: Vec<str>) {
+    v.picture_names = Map.new()
+    for k in 0..pictures.len() { v.picture_names.push_entry(fold_str(last_segment(pictures[k]).to_owned()), k.to_u32()) }
+    v.pictures = move pictures
+}
+
+/// Saves `bytes` as a new image called `name` in the `ATTACHMENTS` folder, and returns its path. Never
+/// overwrites: a taken name gets a number, also when another program takes it at the last moment.
+/// Characters that would end a link, and dots that would hide the file, are left out of the name.
+/// Fails if the folder is a symbolic link, which could lead out of the vault.
+pub fn Vault.add_picture(mut v: Vault, name: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { SaveError } {
+    let pen = v.pen()?
+    if !is_picture(name) { fail .Io("not an image Noltz can show") }
+    if bytes.is_empty() { fail .Io("the image is empty") }
+    if bytes.len() > MAX_PICTURE { fail .Io("the image is bigger than 64 MB") }
+    let path = try { write_picture(pen, picture_name(name), bytes)? } catch {
+        SaveError.Conflict => fail .Conflict
+        SaveError.Io(m) => fail .Io(m.clone())
+        std.sys.IoError { kind, path: at } => fail .Io("${kind.message()}: $at")
+    }
+    let all = v.pictures.clone()
+    all.push(path.clone())
+    all.sort()
+    v.index_pictures(move all)
+    path
+}
+
+/// The image file at `file`, anywhere on disk, as an image of the vault: its own path if it is one
+/// already, else that of a copy made by `add_picture`.
+pub fn Vault.import_picture(mut v: Vault, file: str) -> str needs { std.sys.Fs } fails { SaveError } {
+    let _ = v.pen()?
+    if !is_picture(file) { fail .Io("not an image Noltz can show") }
+    let bytes = try {
+        let real = std.sys.Fs.resolve(file)?
+        if real.starts_with("${v.dir}/") {
+            let rel = real[v.dir.len() + 1..].clone()
+            for p in v.pictures { if p == rel { return rel } }
+        }
+        let st = std.sys.Fs.lstat(real)?
+        if !(st.kind is .File) { fail SaveError.Io("not a file") }
+        if st.len > MAX_PICTURE { fail SaveError.Io("the image is bigger than 64 MB") }
+        std.sys.Fs.read(real)?
+    } catch {
+        SaveError.Conflict => fail .Conflict
+        SaveError.Io(m) => fail .Io(m.clone())
+        std.sys.IoError { kind, .. } => fail .Io(kind.message())
+    }
+    v.add_picture(last_segment(file).to_owned(), bytes)?
+}
+
+/// The Markdown that shows the image at `path` in the note at `from`: `![[name]]`, with folders only if
+/// the name alone would mean another image.
+pub fn Vault.embed(v: Vault, path: str, from: str) -> str {
+    for t in [last_segment(path).to_owned(), path.clone(), "/$path"] {
+        if fits_wiki(t) && v.picture(t, from) == .Some(path.clone()) { return "![[$t]]" }
+    }
+    "![](${escaped("/$path", .Plain)})"
+}
+
+/// A link that means `note` wherever in the vault it is written: `[[Title]]`, with folders if other notes
+/// share the title. `heading` starts with `#`, or is empty.
+pub fn Vault.link_to(v: Vault, note: u32, heading: str) -> str {
+    if note.to_u64() >= v.notes.len() { return "" }
+    let title = v.notes[note.to_u64()].title.clone()
+    let path = v.notes[note.to_u64()].path.clone()
+    // A path without folders is read as a title, unless it starts at the root.
+    let full = if path.contains("/") { strip_md(path).to_owned() } else { "/${strip_md(path)}" }
+    let alone = v.by_name.get_view_str(last_segment(v.notes[note.to_u64()].key)) is .Some(ids) && ids.len() == 1
+    for t in [title.clone(), full] {
+        if fits_wiki(t) && (alone || t != title) && v.resolve(t, "") == .Some(note) { return "[[$t$heading]]" }
+    }
+    let shown = title.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    let part = if heading.is_empty() { "" } else { "#${escaped(heading[1..].clone(), .Plain)}" }
+    "[$shown](${escaped("/$path", .Plain)}$part)"
+}
+
+/// The id of the note at exactly `path`.
+pub fn Vault.find(v: Vault, path: str) -> Option<u32> {
+    let i = v.slot(path)
+    if i < v.notes.len() && v.notes[i].path == path { .Some(i.to_u32()) } else { .None }
+}
+
+/// The note a link means, as Obsidian reads it. `target` is the inside of `[[..]]` or the
+/// destination of `[..](..)`; `from` is the path of the note holding the link.
+///
+/// Case is ignored, and so are `|alias`, `#heading` and `.md`. The target may be a title, or the
+/// end of a path. When several notes match, a full path wins, then a note in the same folder as
+/// `from`, then the shortest path. `./` and `../` start from the folder of `from`, `/` from the
+/// root. A target that is only a heading means `from` itself.
+pub fn Vault.resolve(v: Vault, target: str, from: str) -> Option<u32> {
+    let name = link_name(target)
+    if name.is_empty() { return if target.contains("#") { v.find(from) } else { .None } }
+    let base = fold_str(from)
+    if v.resolve_key(link_key(name), base) is .Some(id) { return .Some(id) }
+    if !name.contains("%") { return .None }
+    v.resolve_key(link_key(percent_decoded(name)), base)
+}
+
+/// The path of the image file that `![[target]]` or `![](target)` means in the note at `from`.
+///
+/// Case is ignored. A target is looked for from the folder of `from`, then from the root, then as a
+/// file name or the end of a path anywhere, the shortest path first. `./` and `../` only mean the
+/// folder of `from`, and `/` only the root. Web addresses and paths that leave the vault mean nothing.
+pub fn Vault.picture(v: Vault, target: str, from: str) -> Option<str> {
+    let name = link_name(target)
+    if name.is_empty() || name.contains("://") { return .None }
+    if v.picture_at(fold_str(name), fold_str(folder(from).to_owned())) is .Some(p) { return .Some(p) }
+    if !name.contains("%") { return .None }
+    v.picture_at(fold_str(percent_decoded(name)), fold_str(folder(from).to_owned()))
+}
+
+priv fn Vault.picture_at(v: Vault, key: str, here: str) -> Option<str> {
+    let .Some(ids) = v.picture_names.get_view_str(last_segment(key)) else { return .None }
+    let near = join_dots(here, key)
+    let only_near = key.starts_with("/") || key.starts_with("./") || key.starts_with("../")
+    let best: Option<u32> = .None
+    let best_rank: u64 = 0
+    for id in ids {
+        let path = fold_str(v.pictures[id.to_u64()])
+        let is_near = near == .Some(path.clone())
+        if !is_near && (only_near || !ends_with_path(path, key)) { continue }
+        let away: u64 = if is_near { 0 } else if path == key { 1 } else { 2 }
+        let rank = (away << 40) + path.len()
+        if best.is_none() || rank < best_rank {
+            best = .Some(id)
+            best_rank = rank
+        }
+    }
+    let .Some(id) = best else { return .None }
+    .Some(v.pictures[id.to_u64()].clone())
+}
+
+/// Up to `most` bytes from the start of the image at `path` in the vault folder `dir` (see
+/// `Vault.folder`). Takes no `Vault`, so that another thread can call it. Refuses symbolic links,
+/// which could lead out of the vault, and anything that is not an image file by name.
+pub fn read_picture(dir: str, path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = picture_stamp(dir, path)?
+    let fd = std.sys.Fs.open("$dir/$path", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, most, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The time and size of that image, to notice when another program changes it.
+pub fn picture_stamp(dir: str, path: str) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_inside(path) || !is_picture(path) { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    refuse_links(dir, path)?
+    let st = std.sys.Fs.lstat("$dir/$path")?
+    if !(st.kind is .File) { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    (mtime_of(st), st.len)
+}
+
+/// What the note holds, as last read from disk. Reads nothing now.
+pub fn Vault.text(v: Vault, note: u32) -> str {
+    if note.to_u64() < v.notes.len() { v.notes[note.to_u64()].text.clone() } else { "" }
+}
+
+/// The vault's folder on disk, with symbolic links resolved.
+pub fn Vault.folder(v: Vault) -> str { v.dir.clone() }
+
+/// The lines that link to `note`, by path and then line; a line with several links counts once.
+pub fn Vault.backlinks(v: Vault, note: u32) -> Vec<Backlink> {
+    let out: Vec<Backlink> = []
+    if note >= v.notes.len() { return out }
+    let .Some(found) = v.refs.get_view_str(last_segment(v.notes[note.to_u64()].key)) else { return out }
+    let refs: Vec<Ref> = []
+    for r in found {
+        let n = v.notes[r.note.to_u64()].key
+        if v.resolve_key(v.notes[r.note.to_u64()].links[r.link.to_u64()].key, n) == .Some(note) { refs.push(r) }
+    }
+    refs.sort_by { a, b => if a.note == b.note { a.link.cmp(b.link) } else { a.note.cmp(b.note) } }
+    for r in refs {
+        let line = v.notes[r.note.to_u64()].links[r.link.to_u64()].line
+        let at = v.notes[r.note.to_u64()].links[r.link.to_u64()].at.to_u64()
+        let n = out.len()
+        if n > 0 && out[n - 1].note == r.note && out[n - 1].line == line { continue }
+        out.push(Backlink { note: r.note, line, text: line_at(v.notes[r.note.to_u64()].text, at) })
+    }
+    out
+}
+
+/// Which note links to which: a pair for each two notes, however many links there are between them and
+/// whichever way they point, the lower id first. Links to no note, and from a note to itself, are left out.
+pub fn Vault.links(v: Vault) -> Vec<(u32, u32)> {
+    let all: Vec<u64> = []
+    for i in 0..v.notes.len() {
+        for l in v.notes[i].links {
+            if v.resolve_key(l.key, v.notes[i].key) is .Some(to) && to.to_u64() != i {
+                all.push(std.num.min(i, to.to_u64()) << 32 | std.num.max(i, to.to_u64()))
+            }
+        }
+    }
+    all.sort()
+    all.dedup()
+    [((p >> 32).to_u32(), (p & 0xffff_ffff).to_u32()) for p in all]
+}
+
+/// Notes holding every word of `query`, ignoring case and accents, as at most `limit` lines.
+///
+/// Notes with every word in the title come first (the exact title, then titles starting with the
+/// query, then the rest, shorter first), then notes with some words in the title, then by path.
+/// Each note gets an equal share of `limit`, at least one line, and shows the lines with the most
+/// words first.
+pub fn Vault.search(v: Vault, query: str, limit: u64) -> Vec<Hit> {
+    let page = v.search_in(query, limit, SearchArea {})
+    move page.hits
+}
+
+/// Applies folder boundaries before ranking or limiting hits. Opening a larger page must not
+/// quietly replace a hit with a different note when the number of rows per note increases.
+pub fn Vault.search_in(v: Vault, query: str, limit: u64, area: SearchArea) -> SearchResults {
+    let whole = bare(query.trim())
+    let words = words_of(whole)
+    let hits: Vec<Hit> = []
+    if words.is_empty() || limit == 0 { return SearchResults {} }
+
+    let full: Vec<(u64, u32)> = []
+    let some: Vec<u32> = []
+    let rest: Vec<u32> = []
+    for i in 0..v.notes.len() {
+        if !area.includes(v.notes[i].path) { continue }
+        let title: view str = v.notes[i].plain_title
+        let n: u64 = 0
+        for w in words { if title.contains(w) { n += 1 } }
+        if n == words.len() {
+            let rank: u64 = if title == whole { 0 } else if title.starts_with(whole) { 1 } else { 2 }
+            full.push(((rank << 32) + title.len(), i.to_u32()))
+        } else if n > 0 {
+            some.push(i.to_u32())
+        } else {
+            rest.push(i.to_u32())
+        }
+    }
+    full.sort_by { a, b => a.0.cmp(b.0) }
+    let in_title = full.len()
+    let picked: Vec<u32> = []
+    for f in full { picked.push(f.1) }
+    for id in some {
+        if picked.len() > limit { break }
+        if has_words(v.notes[id.to_u64()], words) { picked.push(id) }
+    }
+    for id in rest {
+        if picked.len() > limit { break }
+        if has_words(v.notes[id.to_u64()], words) { picked.push(id) }
+    }
+    if picked.is_empty() { return SearchResults {} }
+    let more = picked.len() > limit
+
+    let share = std.num.max(limit / picked.len(), 1)
+    for i in 0..picked.len() {
+        if hits.len() >= limit { break }
+        let room = std.num.min(share, limit - hits.len())
+        if push_hits(v.notes[picked[i].to_u64()], picked[i], words, room, i < in_title, mut hits) { more = true }
+    }
+    SearchResults { hits: move hits, more }
+}
+
+// ---- moving ----
+
+priv fn Vault.plan(v: Vault, id: u32, from: str, wanted: str) -> MovePlan
+    needs { std.sys.Fs } fails { SaveError, std.sys.IoError } {
+    refuse_links(v.dir, wanted)?
+    let to = "${folder_on_disk(v.dir, folder(wanted))?}${last_segment(wanted)}"
+    let full = v.disk_path(to)
+    // On a disk that ignores case, `a.md` is already there when it is renamed to `A.md`.
+    if std.sys.Fs.exists(full)? && !(link_key(from) == link_key(to) && is_same_file(v.disk_path(from), full)) {
+        fail SaveError.Conflict
+    }
+    let (text, seen) = v.read(from)?
+    let after = v.with_moved(id, to)
+    let plan = MovePlan { from: from.clone(), to: to.clone(), links: [], text, seen, rewrites: [] }
+    for i in v.linking_to_names(id, last_segment(link_key(to))) {
+        let path = v.notes[i.to_u64()].path.clone()
+        let (text, stamp) = v.read(path)?
+        let links: Vec<Link> = []
+        scan_links(text, mut links)
+        let out = ""
+        let done: u64 = 0
+        for l in links {
+            let name: view str = text[l.start.to_u64()..l.end.to_u64()]
+            let .Some(new) = v.respell(after, id, i, l, name, to)? else { continue }
+            out.push(text[done..l.start.to_u64()])
+            out.push(new)
+            done = l.end.to_u64()
+            plan.links.push(LinkEdit { path: path.clone(), line: l.line, before: name.to_owned(), after: new })
+        }
+        if done == 0 { continue }
+        out.push(text[done..])
+        plan.rewrites.push(Rewrite { path, text: out, before: text, seen: stamp })
+    }
+    plan
+}
+
+/// The notes a move can affect, in order: `id` itself, and those with a link ending in its name or in
+/// `new_name` (folded).
+priv fn Vault.linking_to_names(v: Vault, id: u32, new_name: str) -> Vec<u32> {
+    let out: Vec<u32> = [id]
+    for name in [last_segment(v.notes[id.to_u64()].key).to_owned(), new_name.clone()] {
+        let .Some(refs) = v.refs.get_view_str(name) else { continue }
+        for r in refs { out.push(r.note) }
+    }
+    out.sort()
+    let once: Vec<u32> = []
+    for n in out { if once.is_empty() || once[once.len() - 1] != n { once.push(n) } }
+    once
+}
+
+/// An index of the same notes with `id` at `to`, for resolving links only: it holds no text.
+priv fn Vault.with_moved(v: Vault, id: u32, to: str) -> Vault {
+    let a = Vault { root: "", notes: [], skipped: [], dir: "", by_name: Map.new(), refs: Map.new() }
+    for i in 0..v.notes.len() {
+        let n = blank_note(if i == id.to_u64() { to } else { v.notes[i].path })
+        n.key = if i == id.to_u64() { link_key(to) } else { v.notes[i].key.clone() }
+        a.notes.push(move n)
+    }
+    a.notes.sort_by { x, y => x.path.cmp(y.path) }
+    a.reindex()
+    a
+}
+
+/// What link `l` of note `at`, written `name`, must become when `id` moves to `to`; `.None` to leave it.
+priv fn Vault.respell(v: Vault, after: Vault, id: u32, at: u32, l: Link, name: str, to: str) -> Option<str>
+    needs { std.sys.Fs } fails { SaveError, std.sys.IoError } {
+    let here = v.notes[at.to_u64()].path.clone()
+    let there = if at == id { to.clone() } else { here.clone() }
+    let here_key = fold_str(folder(here).to_owned())
+    let there_key = fold_str(folder(there).to_owned())
+    let plain = if l.form is .Wiki { name.clone() } else { percent_decoded(name) }
+    let .Some(target) = v.resolve_key(l.key, here_key) else {
+        if l.form is .Wiki || here_key == there_key || plain.starts_with("/") { return .None }
+        // Not a note: a picture or another file, found from the folder the note is leaving.
+        let .Some(file) = join_dots(folder(here).to_owned(), plain) else { return .None }
+        if !is_inside(file) || !std.sys.Fs.exists(v.disk_path(file))? { return .None }
+        return .Some(escaped(relative(folder(there).to_owned(), file), l.form))
+    }
+    let want = if target == id { to.clone() } else { v.notes[target.to_u64()].path.clone() }
+    let want_key = link_key(want)
+    // A Markdown link that is also right as a plain relative path stays so, for other programs.
+    let literal = !(l.form is .Wiki) && join_dots(here_key, l.key) == .Some(v.notes[target.to_u64()].key.clone())
+    let still_literal = !literal || join_dots(there_key, l.key) == .Some(want_key.clone())
+    if still_literal && after.means(l.key, there_key, want) { return .None }
+
+    let full = if strip_md(plain).len() < plain.len() { want.clone() } else { strip_md(want).to_owned() }
+    let tries: Vec<str> = []
+    if plain.starts_with("/") {
+        tries.push("/$full")
+    } else if literal || plain.starts_with("./") || plain.starts_with("../") {
+        let r = relative(folder(there).to_owned(), full)
+        if !plain.starts_with("./") || r.starts_with("../") { tries.push(r.clone()) }
+        tries.push("./$r")
+    } else if !plain.contains("/") {
+        tries.push(last_segment(full).to_owned())
+    }
+    tries.push(full.clone())
+    tries.push("/$full")
+    // With `.md`, for a title that itself ends in `.md`.
+    tries.push("/$want")
+    for t in tries {
+        if l.form is .Wiki && !fits_wiki(t) { continue }
+        if after.means(link_key(t), there_key, want) { return .Some(escaped(t, l.form)) }
+    }
+    fail SaveError.Io("A link in $here cannot be written with that name")
+}
+
+/// Whether link key `key`, in a note in folder `from`, leads to the note at `want`.
+priv fn Vault.means(v: Vault, key: str, from: str, want: str) -> bool {
+    if v.resolve_key(key, from) is .Some(i) { v.notes[i.to_u64()].path == want } else { false }
+}
+
+/// `path` as seen from the folder `from`, both relative to the vault.
+priv fn relative(from: str, path: str) -> str { std.path.relative("/$from", "/$path") }
+
+/// Whether `[[name]]` would be read back as `name`.
+priv fn fits_wiki(name: str) -> bool {
+    for c in ["|", "#", "[", "]", "`", "\\", "\n", "\r"] { if name.contains(c) { return false } }
+    name.trim() == name
+}
+
+/// `name` with whatever would end or change a link of this form percent-escaped.
+priv fn escaped(name: str, form: Form) -> str {
+    if form is .Wiki { return name.clone() }
+    let b: [u8] = name
+    let out = ""
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        let bad = match c {
+            ' ' => form is .Plain
+            '(' | ')' | '<' | '>' | '[' | ']' | '#' | '?' | '|' | '%' | '\\' | '`' | '"' => true
+            _ => c < 32
+        }
+        if !bad { continue }
+        out.push(name[from..i])
+        std.enc.push_percent_bytes(mut out, b[i..i + 1], .Component)
+        from = i + 1
+    }
+    out.push(name[from..])
+    out
+}
+
+/// Renames the file, if every note in `plan` still holds what was planned for.
+priv fn move_file(pen: Pen, plan: MovePlan) -> (std.sys.Stat, Vec<Made>) needs { std.sys.Fs, ExclusiveMove } fails { SaveError, std.sys.IoError } {
+    let dir = pen.dir.clone()
+    refuse_links(dir, plan.from)?
+    refuse_links(dir, plan.to)?
+    let from = "$dir/${plan.from}"
+    let to = "$dir/${plan.to}"
+    check_unchanged(from, plan.seen)?
+    for r in plan.rewrites { check_unchanged("$dir/${r.path}", r.seen)? }
+    let made = make_folders(dir, folder(plan.to))?
+    if std.sys.Fs.exists(to)? {
+        // A case-only rename on a case-insensitive volume names this same file.
+        if !(link_key(plan.from) == link_key(plan.to) && is_same_file(from, to)) { fail SaveError.Conflict }
+    }
+    ExclusiveMove.move_new(from, to)?
+    sync_folder("$dir/${folder(plan.to)}")
+    sync_folder("$dir/${folder(plan.from)}")
+    (std.sys.Fs.lstat(to)?, made)
+}
+
+/// Makes the folders of `path` (`a/b/`) that are missing. Returns those that were, inner ones first.
+priv fn make_folders(dir: str, path: str) -> Vec<Made> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Made> = []
+    let b: [u8] = path
+    for i in 0..b.len() {
+        if b[i] != '/' { continue }
+        let at = "$dir/${path[..i]}"
+        std.sys.Fs.create_dir(at) catch {
+            std.sys.IoError { kind: .Exists, .. } => continue
+            _ => ?
+        }
+        if std.sys.Fs.lstat(at)?.file_id() is .Some(id) { out.push(Made { path: path[..i].clone(), id }) }
+    }
+    out.reverse()
+    out
+}
+
+/// `path` (`a/b/`) spelled as the folders on disk are, so that on a disk that ignores case a note
+/// moved to `projects/` is indexed under the `Projects/` it lands in.
+priv fn folder_on_disk(dir: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        let name = part.clone()
+        if std.sys.Fs.exists("$dir/$out$part")? {
+            let entries = std.sys.Fs.list("$dir/$out")?
+            let exact = false
+            for e in entries { if e.name == part { exact = true } }
+            for e in entries {
+                if !exact && fold_str(e.name) == fold_str(part) && is_same_file("$dir/$out${e.name}", "$dir/$out$part") { name = e.name.clone() }
+            }
+        }
+        out.push(name)
+        out.push("/")
+    }
+    out
+}
+
+// ---- paths ----
+
+/// Whether `name` is one `temp_name` gives.
+priv fn is_temp(name: str) -> bool { name.starts_with(".noltz-") && name.ends_with(".tmp") }
+
+priv fn is_hidden(name: str) -> bool { name.starts_with(".") || name == "node_modules" }
+
+priv fn is_md(name: str) -> bool { strip_md(name).len() < name.len() }
+
+/// Whether `path` is named like an image that Noltz can show.
+pub fn is_picture(path: str) -> bool {
+    let b: [u8] = path
+    let dot = std.bytes.rfind_byte(b, '.') ?? b.len()
+    if b.len() - dot > 5 || b.len() - dot < 4 { return false }
+    let ending: str = std.text.ascii_lower_str(path[dot + 1..].clone())
+    match ending {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => true
+        _ => false
+    }
+}
+
+/// `path` without a final `.md`, in any case.
+priv fn strip_md(path: str) -> view str {
+    let b: [u8] = path
+    let n = b.len()
+    if n > 3 && b[n - 3] == '.' && (b[n - 2] | 32) == 'm' && (b[n - 1] | 32) == 'd' { return path[..n - 3] }
+    path
+}
+
+/// Whether `path` is relative and stays inside the folder it's joined to.
+priv fn is_inside(path: str) -> bool {
+    if path.is_empty() || path.contains("\0") { return false }
+    for s in path.split("/") { if s.is_empty() || s == "." || s == ".." { return false } }
+    true
+}
+
+/// Whether `path` is one that `open` would index.
+pub fn is_note_path(path: str) -> bool {
+    if !is_inside(path) || !is_md(path) { return false }
+    for s in path.split("/") { if is_hidden(s) { return false } }
+    true
+}
+
+priv fn last_segment_at(path: str) -> u64 {
+    let b: [u8] = path
+    if std.bytes.rfind_byte(b, '/') is .Some(i) { i + 1 } else { 0 }
+}
+
+priv fn last_segment(path: str) -> view str { path[last_segment_at(path)..] }
+
+/// The folder part of `path`, with its `/`; empty at the root.
+priv fn folder(path: str) -> view str { path[..last_segment_at(path)] }
+
+/// Whether `path` is `tail` or ends in `/tail`.
+priv fn ends_with_path(path: str, tail: str) -> bool {
+    if !path.ends_with(tail) { return false }
+    let n = path.len() - tail.len()
+    n == 0 || path.byte(n - 1) == '/'
+}
+
+/// `key`, which starts with `/`, `./` or `../`, as a full path seen from `here` (`a/b/`).
+/// `.None` if it leaves the vault.
+priv fn join_dots(here: str, key: str) -> Option<str> {
+    let parts: Vec<str> = []
+    let whole = if key.starts_with("/") { key.clone() } else { "$here$key" }
+    for s in whole.split("/") {
+        if s.is_empty() || s == "." { continue }
+        if s == ".." {
+            if parts.is_empty() { return .None }
+            parts.truncate(parts.len() - 1)
+        } else {
+            parts.push(s.clone())
+        }
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+// ---- links ----
+
+/// The part of a link target that names a note: no `|alias` (`\|` in tables), no `#heading`.
+priv fn link_name(target: str) -> str {
+    let b: [u8] = target
+    let end = std.bytes.find_byte2(b, 0, b.len(), '|', '#')
+    if end > 0 && end < b.len() && b[end] == '|' && b[end - 1] == '\\' { end -= 1 }
+    target[..end].trim()
+}
+
+priv fn link_key(name: str) -> str { fold_str(strip_md(name).to_owned()) }
+
+priv fn percent_decoded(s: str) -> str {
+    let out = ""
+    let _ = std.enc.push_percent_decode(mut out, s) catch { std.Malformed { .. } => return s.clone() }
+    out
+}
+
+/// Finds the `[[wikilinks]]` and `[text](note.md)` links in `text`, outside code.
+priv fn scan_links(text: str, mut out: Vec<Link>) {
+    let b: [u8] = text
+    let n = b.len()
+    let at: u64 = 0
+    let line: u32 = 0
+    let fence: u64 = 0          // length of the open fence, 0 outside one
+    let fence_ch: u8 = 0
+    let fence_quoted = false
+    while at < n {
+        let end = std.bytes.find_byte(b, at, n, '\n')
+        let i = at
+        let quoted = false
+        while i < end && (b[i] == ' ' || b[i] == '\t' || b[i] == '>') {
+            if b[i] == '>' { quoted = true }
+            i += 1
+        }
+        // A fence opened in a quote ends with the quote.
+        if fence > 0 && fence_quoted && !quoted { fence = 0 }
+        if fence == 0 { i = skip_list_marker(b, i, end) }
+        let run = run_length(b, i, end)
+        if fence > 0 {
+            if run >= fence && b[i] == fence_ch && is_blank(b, i + run, end) { fence = 0 }
+        } else if run >= 3 && (b[i] == '~' || std.bytes.find_byte(b, i + run, end, '`') == end) {
+            fence = run
+            fence_ch = b[i]
+            fence_quoted = quoted
+        } else {
+            scan_line_links(text, i, end, Link { key: "", line, at: at.to_u32(), start: 0, end: 0, form: .Wiki }, mut out)
+        }
+        at = end + 1
+        line += 1
+    }
+}
+
+/// How many of the same '`' or `~` start at `i`.
+priv fn run_length(b: [u8], i: u64, end: u64) -> u64 {
+    if i >= end || (b[i] != '`' && b[i] != '~') { return 0 }
+    let j = i + 1
+    while j < end && b[j] == b[i] { j += 1 }
+    j - i
+}
+
+priv fn is_blank(b: [u8], from: u64, end: u64) -> bool {
+    for i in from..end { if b[i] != ' ' && b[i] != '\t' && b[i] != '\r' { return false } }
+    true
+}
+
+/// Past `- `, `* `, `+ `, `1. ` or `1) ` at `i`, since a list item can open a fence.
+priv fn skip_list_marker(b: [u8], i: u64, end: u64) -> u64 {
+    let j = i
+    while j < end && b[j] >= '0' && b[j] <= '9' { j += 1 }
+    let is_marker = if j > i { j < end && (b[j] == '.' || b[j] == ')') } else {
+        j < end && (b[j] == '-' || b[j] == '*' || b[j] == '+')
+    }
+    if !is_marker || j + 1 >= end || b[j + 1] != ' ' { return i }
+    j += 2
+    while j < end && b[j] == ' ' { j += 1 }
+    j
+}
+
+/// The links in one line. Looks for where links close, which keeps the work linear even on a line
+/// full of stray brackets.
+priv fn scan_line_links(text: str, from: u64, end: u64, place: Link, mut out: Vec<Link>) {
+    let b: [u8] = text
+    let start = from            // where the `[[` of the next wikilink may be
+    let opened = false          // whether a `[` was seen in `from..checked`
+    let checked = from
+    let last_paren: Option<u64> = .None
+    let i = from
+    loop {
+        i = std.bytes.find_byte3(b, i, end, ']', '`', '\\')
+        if i >= end { return }
+        if b[i] == '\\' {
+            if i + 1 < end && b[i + 1] == '[' { start = i + 2 }
+            i = std.num.min(i + 2, end)
+            continue
+        }
+        if b[i] == '`' {
+            i = skip_code(b, i, end)
+            if b[i - 1] == '`' { start = i }
+            continue
+        }
+        let next: u8 = if i + 1 < end { b[i + 1] } else { 0 }
+        if next == ']' {
+            if std.bytes.rfind(b[start..i], b"[[") is .Some(open) {
+                push_link(text, start + open + 2, i, .Wiki, place, mut out)
+            }
+            i += 2
+            start = i
+            continue
+        }
+        if next != '(' {
+            i += 1
+            continue
+        }
+        if !opened {
+            opened = std.bytes.find_byte(b, checked, i, '[') < i
+            checked = i
+        }
+        let (a, z) = link_target(b, i + 2, end)
+        if last_paren.is_none() { last_paren = std.bytes.rfind_byte(b[..end], ')') }
+        if opened && z > a && last_paren is .Some(p) && p >= z {
+            let dest: view str = text[a..z]
+            if !dest.contains("://") { push_link(text, a, z, if b[a - 1] == '<' { .Angle } else { .Plain }, place, mut out) }
+        }
+        i = std.num.max(z, i + 2)
+    }
+}
+
+/// Adds the link whose target is `text[a..z]`, unless it names nothing.
+priv fn push_link(text: str, a: u64, z: u64, form: Form, place: Link, mut out: Vec<Link>) {
+    let name = link_name(text[a..z])
+    if name.is_empty() { return }
+    // Only blanks come before the name, so its first occurrence is where it starts.
+    let start = a + (text[a..z].find(name) ?? 0)
+    let end = start + name.len()
+    let key = link_key(if form is .Wiki { name } else { percent_decoded(name) })
+    out.push(Link { key, line: place.line, at: place.at, start: start.to_u32(), end: end.to_u32(), form })
+}
+
+/// Past the code span opening at `i`, or past its backticks if nothing closes it.
+priv fn skip_code(b: [u8], i: u64, end: u64) -> u64 {
+    let open = run_length(b, i, end)
+    let j = i + open
+    loop {
+        j = std.bytes.find_byte(b, j, end, '`')
+        if j >= end { return i + open }
+        let run = run_length(b, j, end)
+        j += run
+        if run == open { return j }
+    }
+}
+
+/// The destination in `(dest "title")` or `(<dest>)`, from just after the `(`.
+priv fn link_target(b: [u8], from: u64, end: u64) -> (u64, u64) {
+    let i = from
+    while i < end && b[i] == ' ' { i += 1 }
+    if i < end && b[i] == '<' { return (i + 1, std.bytes.find_byte2(b, i + 1, end, '>', '<')) }
+    let j = i
+    let depth: u64 = 0
+    while j < end && b[j] != ' ' {
+        if b[j] == '(' { depth += 1 }
+        if b[j] == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        j += 1
+    }
+    (i, j)
+}
+
+// ---- text ----
+
+/// The line starting at `at`, without its line ending.
+priv fn line_at(text: str, at: u64) -> str {
+    let b: [u8] = text
+    let end = std.bytes.find_byte(b, at, b.len(), '\n')
+    if end > at && b[end - 1] == '\r' { end -= 1 }
+    text[at..end].clone()
+}
+
+/// Text made comparable: lower case, and letters written as base + combining accent (as macOS file
+/// names can be) joined into one. `aligned` says no character changed its length in bytes.
+priv struct Folded {
+    bytes: Vec<u8>
+    aligned: bool
+}
+
+priv fn fold(s: str) -> Folded {
+    let src: [u8] = s
+    let n = src.len()
+    let out: Vec<u8> = src.to_vec()
+    let i: u64 = 0
+    {
+        let d: [u8] = out.items.slice_mut(0, n)
+        while i + 16 <= n {
+            std.simd.u8x16.store_slice(std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load_slice(src, i)), mut d, i)
+            i += 16
+        }
+        while i < n {
+            d[i] = std.text.ascii_lower(src[i])
+            i += 1
+        }
+    }
+    i = std.bytes.find_non_ascii(src, 0, n)
+    while i < n {
+        if src[i] < 128 {
+            i = std.bytes.find_non_ascii(src, i, n)
+            continue
+        }
+        // À..Þ except ×: most of what European text needs.
+        if src[i] == 0xC3 {
+            let c = src[i + 1]
+            if c <= 0x9E && c != 0x97 { out[i + 1] = c | 32 }
+            i += 2
+            continue
+        }
+        let u = fold_unit(s, i)
+        let f = std.text.decode_char(s, i)
+        if u.len != f.len || utf8_len(u.c) != u.len || is_joining(f.c) { return fold_slow(s) }
+        if u.c != f.c {
+            let t = ""
+            t.push_char(u.c)
+            for k in 0..u.len { out[i + k] = t.byte(k) }
+        }
+        i += u.len
+    }
+    Folded { bytes: out, aligned: true }
+}
+
+/// `fold` for text where lengths change.
+priv fn fold_slow(s: str) -> Folded {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let u = fold_unit(s, i)
+        out.push_char(u.c)
+        i += u.len
+    }
+    Folded { bytes: std.bytes.of_str(out), aligned: false }
+}
+
+priv fn fold_str(s: str) -> str { std.text.from_utf8(fold(s).bytes) ?? s.clone() }
+
+/// The folded character at `i`, and how many bytes of `s` it stands for.
+priv fn fold_unit(s: str, i: u64) -> std.text.Decoded {
+    let d = std.text.decode_char(s, i)
+    let c = std.text.fold_char(d.c)
+    let next = i + d.len
+    if next < s.len() && s.byte(next) >= 0xCC && s.byte(next) <= 0xCD {
+        let m = std.text.decode_char(s, next)
+        if joined(c, m.c) is .Some(j) { return std.text.Decoded { c: j, len: d.len + m.len } }
+    }
+    std.text.Decoded { c, len: d.len }
+}
+
+/// Combining accent, the letters it joins, and what each becomes.
+priv const JOINS: [(u32, str, str); 7] = [
+    (0x300, "aeiou", "àèìòù"), (0x301, "aeiouy", "áéíóúý"), (0x302, "aeiou", "âêîôû"), (0x303, "ano", "ãñõ")
+    (0x308, "aeiouy", "äëïöüÿ"), (0x30A, "a", "å"), (0x327, "c", "ç")
+]
+
+priv fn is_joining(c: std.text.Char) -> bool {
+    for j in JOINS { if j.0 == c { return true } }
+    false
+}
+
+priv fn joined(base: std.text.Char, accent: std.text.Char) -> Option<std.text.Char> {
+    if base >= 128 { return .None }
+    for j in JOINS {
+        if j.0 != accent { continue }
+        // Every result is two bytes long.
+        for k in 0..j.1.len() {
+            if j.1.byte(k) == base { return .Some(std.text.decode_char(j.2, k * 2).c) }
+        }
+    }
+    .None
+}
+
+priv fn utf8_len(c: std.text.Char) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+// ---- plain text ----
+
+/// The plain letter for each of U+00C0..U+017F, or `.` where there is none.
+priv const PLAIN: str = "aaaaaa.ceeeeiiii.nooooo.ouuuuy..aaaaaa.ceeeeiiii.nooooo.ouuuuy.yaaaaaaccccccccddddeeeeeeeeeegggggggghh..iiiiiiiiii..jjkk.llllll..llnnnnnn...oooooo..rrrrrrsssssssstttt..uuuuuuuuuuuuwwyyyzzzzzz."
+/// The same for U+1E00..U+1EFF.
+priv const PLAIN_MORE: str = "aabbbbbbccddddddddddeeeeeeeeeeffgghhhhhhhhhhiiiikkkkkkllllllllmmmmmmnnnnnnnnoooooooopppprrrrrrrrssssssssssttttttttuuuuuuuuuuvvvvwwwwwwwwwwxxxxyyzzzzzzhtwy......aaaaaaaaaaaaaaaaaaaaaaaaeeeeeeeeeeeeeeeeiiiioooooooooooooooooooooooouuuuuuuuuuuuuuyyyyyyyy......"
+
+/// `c` in lower case without its accent; 0 for an accent stored as its own character.
+priv fn plain_char(c: std.text.Char) -> u32 {
+    let u: u32 = c
+    if u >= 0x300 && u < 0x370 { return 0 }
+    if u >= 0xC0 && u < 0x180 {
+        let p = PLAIN.byte((u - 0xC0).to_u64())
+        if p != '.' { return p.to_u32() }
+    }
+    if u >= 0x1E00 && u < 0x1F00 {
+        let p = PLAIN_MORE.byte((u - 0x1E00).to_u64())
+        if p != '.' { return p.to_u32() }
+    }
+    std.text.fold_char(c)
+}
+
+/// `s` in lower case without accents. Line breaks stay where they were.
+priv fn plain(s: str) -> Folded {
+    let src: [u8] = s
+    let n = src.len()
+    let i = std.bytes.find_non_ascii(src, 0, n)
+    if i == n { return fold(s) }
+    // Lower case is quickest over the whole text, so that is done first and the rest copied out.
+    let low = fold(s)
+    let from: [u8] = if low.aligned { low.bytes } else { src }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let done: u64 = 0
+    let aligned = true
+    while i < n {
+        if low.aligned { out.push_bytes(from[done..i]) } else { for k in done..i { out.push_byte(std.text.ascii_lower(src[k])) } }
+        let d = std.text.decode_char(s, i)
+        let c = plain_char(d.c)
+        let was = out.len()
+        if c != 0 && c < 128 { out.push_byte(c.to_u8()) } else if c != 0 {
+            let t = ""
+            t.push_char(std.text.Char(c))
+            out.push_str(t)
+        }
+        if out.len() - was != d.len { aligned = false }
+        done = i + d.len
+        i = std.bytes.find_non_ascii(src, done, n)
+    }
+    if low.aligned { out.push_bytes(from[done..n]) } else { for k in done..n { out.push_byte(std.text.ascii_lower(src[k])) } }
+    Folded { bytes: std.bytes.Bytes.into_vec(move out), aligned }
+}
+
+/// `text` in lower case without accents, however they are stored, so that "acao" finds "Ação".
+pub fn bare(text: str) -> str { std.text.from_utf8(plain(text).bytes) ?? text.clone() }
+
+/// Where `want` (after `bare`) is in `line`, ignoring case and accents: byte ranges of `line` on
+/// character boundaries, in order.
+pub fn find_bare(line: str, want: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if want.is_empty() { return out }
+    let f = plain(line)
+    let b: [u8] = f.bytes
+    let at = std.bytes.find(b, 0, b.len(), want)
+    while at < b.len() {
+        let end = at + want.len()
+        out.push(if f.aligned { (at, end) } else { (unplain(line, at), unplain(line, end)) })
+        at = std.bytes.find(b, end, b.len(), want)
+    }
+    out
+}
+
+/// Where byte `want` of `plain(line)` comes from in `line`. An accent stored as its own character
+/// goes with the letter before it.
+priv fn unplain(line: str, want: u64) -> u64 {
+    let i: u64 = 0
+    let at: u64 = 0
+    while i < line.len() {
+        let d = std.text.decode_char(line, i)
+        let c = plain_char(d.c)
+        if c != 0 && at >= want { break }
+        if c != 0 { at += utf8_len(std.text.Char(c)) }
+        i += d.len
+    }
+    i
+}
+
+// ---- search ----
+
+/// The distinct words of plain text, longest first: the rarest are likely to rule a note out soonest.
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.replace("\t", " ").lines() {
+        for w in line.split(" ") {
+            if !w.is_empty() && !out.contains(w) { out.push(w.clone()) }
+        }
+    }
+    out.sort_by { a, b => b.len().cmp(a.len()) }
+    out
+}
+
+/// Whether every word is in the note's title or text.
+priv fn has_words(n: Note, words: Vec<str>) -> bool {
+    let b: [u8] = n.plain
+    for w in words {
+        if std.bytes.find(b, 0, b.len(), w) == b.len() && !n.plain_title.contains(w) { return false }
+    }
+    true
+}
+
+/// A line of plain text that holds `words` of the query's words, the first at `at..at + len`.
+@derive(Copy)
+priv struct Match {
+    line: u64
+    at: u64
+    len: u64
+    words: u64 = 1
+    number: u64 = 0
+    source: u64 = 0
+}
+
+/// Rank a generous sample even on short pages. Larger pages request more lines,
+/// plus a lookahead so a very long note does not silently stop at 1,000 matches.
+priv const RANK_LINES: u64 = 1000
+
+/// Adds the best `room` lines of `n`, or its first line if only the title matches.
+priv fn push_hits(n: Note, id: u32, words: Vec<str>, room: u64, in_title: bool, mut out: Vec<Hit>) -> bool {
+    let b: [u8] = n.plain
+    let found: Vec<Match> = []
+    for w in words {
+        let from: u64 = 0
+        let lines: u64 = 0
+        while lines < RANK_LINES || lines <= room {
+            let at = std.bytes.find(b, from, b.len(), w)
+            if at == b.len() { break }
+            let line = if std.bytes.rfind_byte(b[from..at], '\n') is .Some(i) { from + i + 1 } else { from }
+            found.push(Match { line, at, len: w.len() })
+            from = std.num.min(std.bytes.find_byte(b, at, b.len(), '\n') + 1, b.len())
+            lines += 1
+        }
+    }
+    if found.is_empty() {
+        out.push(Hit { note: id, line: 0, text: line_at(n.text, 0), start: 0, end: 0, in_title })
+        return false
+    }
+    found.sort_by { a, b => if a.line == b.line { a.at.cmp(b.at) } else { a.line.cmp(b.line) } }
+    // Count each newline only once. Folding keeps line breaks, but accents can change byte offsets.
+    let lines: Vec<Match> = []
+    let raw: [u8] = n.text
+    let number: u64 = 0
+    let seen: u64 = 0
+    let source: u64 = 0
+    for m in found {
+        let k = lines.len()
+        if k > 0 && lines[k - 1].line == m.line { lines[k - 1].words += 1; continue }
+        let count = std.bytes.count_byte(b[seen..m.line], '\n')
+        number += count
+        seen = m.line
+        if n.aligned { source = seen } else {
+            for _ in 0..count { source = std.bytes.find_byte(raw, source, raw.len(), '\n') + 1 }
+        }
+        lines.push(Match { number, source, ..m })
+    }
+    lines.sort_by { a, b => if a.words == b.words { a.line.cmp(b.line) } else { b.words.cmp(a.words) } }
+    for i in 0..std.num.min(room, lines.len()) {
+        let m = lines[i]
+        let start = m.at - m.line
+        let end = start + m.len
+        let text = line_at(n.text, m.source)
+        if !n.aligned {
+            start = unplain(text, start)
+            end = unplain(text, end)
+        }
+        out.push(Hit { note: id, line: m.number.to_u32(), text, start: start.to_u32(), end: end.to_u32(), in_title })
+    }
+    lines.len() > room
+}
+
+/// Resolve alternative spellings only after verifying the actual file identity. A title
+/// match is insufficient when the volume is case-sensitive or folders contain duplicates.
+pub fn Vault.spelling(v: Vault, path: str) -> Option<str> needs { std.sys.Fs } {
+    if v.find(path).is_some() { return .Some(path.clone()) }
+    if !is_inside(path) || (try refuse_links(v.dir, path)).is_err() { return .None }
+    .Some(v.known_spelling(path))
+}

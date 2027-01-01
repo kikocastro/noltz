@@ -1,0 +1,8 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="new" android:icon="@drawable/ic_new"
+        android:shortcutShortLabel="@string/new_note">
+        <intent android:action="com.kikocastro.noltz.NEW"
+            android:targetPackage="@string/app_id"
+            android:targetClass="com.kikocastro.noltz.MainActivity" />
+    </shortcut>
+</shortcuts>

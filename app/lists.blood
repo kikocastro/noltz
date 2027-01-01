@@ -1,0 +1,426 @@
+/// The keyboard outside the page: in the lists beside it, in panels over it, and where it goes after.
+///
+/// `State.beside` is the list that has the keyboard, if one has. All of them work like the lists in panels:
+/// ↑ ↓ move, Enter opens, typing starts a search in what the list is of, Escape goes back to the page. A command
+/// run from there is about the row that is picked, `State.chosen`.
+///
+/// `State.steps` are the panels that led to the one that is open, so that Escape goes back one step.
+namespace app
+
+/// A list beside the page.
+@derive(Copy, Eq, Show)
+pub enum Beside { Files, Contents, Links }
+
+/// `Take` puts the keyboard there. `Into` opens or closes what the row holds, or goes to what is in it or around it.
+pub enum ListMsg { Take(Beside), Step(bool), Page(bool), Edge(bool), Into(bool), Open, Type(str) }
+
+/// A panel that Escape goes back to, as it was. `label` is that of the row picked.
+pub struct Earlier { pub panel: Panel, pub query: str, pub label: str, pub path: str = "", pub line: u64 = 0, pub subject: str, pub on_note: Option<str> }
+
+/// A backlink as the panel shows it: from where to where it goes down the list, and its rows of text.
+pub struct AsideLink { pub y: f32, pub h: f32, pub title: Vec<str>, pub text: Vec<str> }
+
+/// `State.beside_row` while no row was picked: the one that the list marks.
+priv const MARKED: u64 = 0xFFFFFFFFFFFFFFFF
+/// How far Page Up and Page Down go, here and in panels.
+pub const PAGE_ROWS: u64 = 9
+const TREE_TOP: f32 = 186.0
+const LINK_TITLE_H: f32 = 16.0
+const LINK_TEXT_H: f32 = 14.5
+const LINK_PAD: f32 = 10.0
+priv const LINK_GAP: f32 = 6.0
+
+// ---- Where the keyboard is
+
+pub fn State.shows(s: State, l: Beside) -> bool {
+    match l {
+        .Files => s.side_w() > 0.0 || s.compact() && s.drawer
+        .Contents => s.links_w() > 0.0 && s.aside_tab is .Contents
+        .Links => s.links_w() > 0.0 && s.aside_tab is .Links
+    }
+}
+
+pub fn Beside.id(l: Beside) -> ui.Id { ui.key("root").child("cols").child(if l is .Files { "tree" } else { "links" }) }
+
+/// Where the keyboard is while nothing is open over the page.
+pub fn State.rest_id(s: State) -> ui.Id {
+    if s.beside is .Some(l) { return l.id() }
+    if s.home { return ui.key("root").child("main").child("home") }
+    if s.has_doc() { return s.page_id() }
+    let (c, _) = s.spot(s.focus)
+    ui.key("root").child("main").child("panes").child("c${s.cols[c].id}").child("p${s.focus}").child("empty")
+}
+
+/// Whether the caret is in the text, and not in a field, a list or something over the page.
+pub fn State.in_text(s: State) -> bool { !s.home && s.has_doc() && s.panel is .None && s.field is .None && s.link is .None && s.beside is .None }
+
+/// Whether the keyboard stays in the list beside the page after `m`. Panels and menus go over it.
+pub fn Msg.keeps_beside(m: Msg) -> bool {
+    match m {
+        .Context(.Open { on, .. }) => !(on is .Page { .. } | .Block { .. } | .Tab(_) | .Map { .. })
+        .Tick | .List(_) | .Run(_) | .Context(_) | .KeepPage | .Tip(_) | .Dismiss | .ClosePanel | .Folder(_) | .ShowOnly(_) | .Quit | .TitleBarDoubleClick => true
+        .Discover(_) | .Query(_) | .PickBy(_) | .PickRow(_) | .Accept => true
+        .ScrollTree(_) | .ScrollPick(_) | .ScrollLinks(_) | .Scroll { .. } | .Drag { .. } | .Release | .Grab(.Move { .. }) => true
+        .Contents(c) => !(c is .Go(_))
+        _ => m.moves_map()
+    }
+}
+
+/// Puts the keyboard in `l`, on the row it marks.
+pub fn State.go_beside(mut s: State, l: Beside) {
+    s.beside = .Some(l)
+    s.want_page = true
+    if !(l is .Files) { s.beside_row = MARKED; return }
+    let path = if s.has_doc() { s.docs[s.cur].path.clone() } else { "" }
+    if path.is_empty() || !path.starts_with(s.top) || !s.follow && s.tree_row(s.tree_pick) is .Some(_) { return }
+    s.show_path(path)
+    s.tree_pick = move path
+}
+
+/// ⇧⌘E and ⌥⌘E: to the list, opening it if need be, or from it back to the page.
+pub fn State.toggle_beside(mut s: State, files: bool) {
+    if s.beside is .Some(l) && files == (l is .Files) { return s.leave_beside() }
+    s.focus_mode = false
+    if files { if s.compact() { s.drawer = true } else { s.sidebar = true }; return s.go_beside(.Files) }
+    if !s.aside { let tab = s.aside_tab; s.toggle_aside(tab) }
+    let l: Beside = if s.aside_tab is .Contents { .Contents } else { .Links }
+    if s.shows(l) { s.go_beside(l) } else { s.say("There is no room for the side panel. Make the window wider.", false) }
+}
+
+/// Back to the page, where the caret still is.
+pub fn State.leave_beside(mut s: State) {
+    if !s.has_doc() { return }
+    s.beside = .None
+    s.want_page = true
+}
+
+/// After every message: the keyboard is somewhere that shows, whatever closed meanwhile.
+pub fn State.rest_keys(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.field is .Some(_) || s.link is .Some(_) { s.beside = .None }
+    if s.beside is .Some(l) && !s.shows(l) { s.beside = .None; s.want_page = true }
+    if !s.want_page { return }
+    s.want_page = false
+    // What is open there has the keyboard, and asks again when it closes.
+    if s.panel != .None || s.context is .Some(_) { return }
+    if s.beside is .None && !s.home && !s.has_doc() && s.shows(.Files) { s.beside = .Some(.Files) }
+    cmds.focus(s.rest_id())
+}
+
+// ---- Rows
+
+priv fn State.tree_row(s: State, path: str) -> Option<u64> {
+    for i in 0..s.tree.len() { if s.tree[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn State.rows_in(s: State, l: Beside) -> u64 {
+    match l {
+        .Files => s.tree.len()
+        .Contents => if s.has_doc() && s.contents.doc == s.docs[s.cur].id { s.contents.rows.len() } else { 0 }
+        .Links => s.links.len()
+    }
+}
+
+/// The row that is picked in `l`.
+pub fn State.row_in(s: State, l: Beside) -> Option<u64> {
+    let n = s.rows_in(l)
+    if n == 0 { return .None }
+    match l {
+        .Files => .Some(s.tree_row(s.tree_pick) ?? 0)
+        .Contents => .Some(std.num.min(if s.beside_row == MARKED { s.contents.marked() ?? 0 } else { s.beside_row }, n - 1))
+        .Links => .Some(if s.beside_row == MARKED { 0 } else { std.num.min(s.beside_row, n - 1) })
+    }
+}
+
+/// The same while the keyboard is there, for painting.
+pub fn State.lit_row(s: State, l: Beside) -> Option<u64> { if s.beside == .Some(l) && s.panel is .None { s.row_in(l) } else { .None } }
+
+/// The scroll nearest to `top` that shows all of a row at `y`.
+priv fn over(top: f32, y: f32, h: f32, room: f32) -> f32 { if y < top { y } else if y + h > top + room { y + h - room } else { top } }
+
+priv fn State.pick_beside(mut s: State, l: Beside, k: u64) {
+    let y = k.to_f32() * TREE_ROW_H
+    match l {
+        .Files => { s.tree_pick = s.tree[k].path.clone(); s.tree_scroll = over(s.tree_scroll, y, TREE_ROW_H, s.tree_room()) }
+        .Contents => { s.beside_row = k; s.contents.scroll = over(s.contents.scroll, y, TREE_ROW_H + LIST_PAD * 2.0, s.win_h - TOPBAR_H) }
+        .Links => { s.beside_row = k; if k < s.link_rows.len() { s.links_scroll = over(s.links_scroll, s.link_rows[k].y, s.link_rows[k].h, s.win_h - TOPBAR_H) } }
+    }
+}
+
+/// `text` in rows of width `w`.
+fn wrap(text: str, w: f32, face: u8, size: f32, mut r: Ruler) -> Vec<str> needs { ui.WindowHost } {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let end = b.len().to_u32()
+    let at: u32 = 0
+    let row: u32 = 0
+    let x: f32 = 0.0
+    while at < end {
+        let stop = word_end(b, at, end)
+        if x > 0.0 && x + r.width(b[at.to_u64()..trim_end(b, at, stop).to_u64()], face, size) > w { out.push(text[row.to_u64()..at.to_u64()].clone()); row = at; x = 0.0 }
+        if r.width(b[at.to_u64()..stop.to_u64()], face, size) > w {
+            stop = fit(text, at, stop, w, face, size, mut r)
+            if stop < end { out.push(text[row.to_u64()..stop.to_u64()].clone()); row = stop; x = 0.0; at = stop; continue }
+        }
+        x += r.width(b[at.to_u64()..stop.to_u64()], face, size)
+        at = stop
+    }
+    if row < end { out.push(text[row.to_u64()..].clone()) }
+    out
+}
+
+/// Wraps the backlinks, when they are in sight and not wrapped yet.
+pub fn State.settle_links(mut s: State) needs { ui.WindowHost } {
+    if !s.shows(.Links) { return }
+    let now = (s.links_no, s.ruler.host, s.links_w())
+    if s.links_as != .Some(now) {
+        s.links_as = .Some(now)
+        s.link_rows.clear()
+        let w = s.links_w() - 28.0 - LINK_PAD * 2.0
+        let y: f32 = 4.0
+        let recent = s.recent_sources()
+        for i in 0..s.links.len() {
+            let path = s.vault.notes[s.links[i].note.to_u64()].path
+            let title = wrap(if recent.contains(s.links[i].note) { "Recent  ·  $path" } else { path.clone() }, w, ui.FACE_MEDIUM, 13.0, mut s.ruler)
+            let text = wrap(s.links[i].text.trim().clone(), w, ui.FACE_REGULAR, 12.0, mut s.ruler)
+            let h = LINK_PAD * 2.0 + title.len().to_f32() * LINK_TITLE_H + 3.0 + text.len().to_f32() * LINK_TEXT_H
+            s.link_rows.push(AsideLink { y, h, title: move title, text: move text })
+            y += h + LINK_GAP
+        }
+    }
+    s.scroll_links(0.0)
+}
+
+pub fn State.scroll_links(mut s: State, by: f32) {
+    let n = s.link_rows.len()
+    let all = if n == 0 { 0.0 } else { s.link_rows[n - 1].y + s.link_rows[n - 1].h + LINK_GAP }
+    s.links_scroll = std.num.clamp(s.links_scroll + by, 0.0, std.num.max(0.0, all - (s.win_h - TOPBAR_H)))
+}
+
+// ---- Keys
+
+pub fn State.list_msg(mut s: State, move m: ListMsg) needs { ui.WindowHost, std.sys.Fs } {
+    if m is .Take(l) { return s.go_beside(l) }
+    if m is .Type(t) {
+        let p: Panel = match s.panel {
+            // Typed before the panel had the keyboard.
+            .Commands | .Shortcuts | .Files | .Outline | .Links => s.panel
+            _ => match s.beside { .Some(.Contents) => .Outline, .Some(.Links) => .Links, _ => .Files }
+        }
+        let more = if s.panel == p { s.query.clone() } else { "" }
+        if s.panel != p { s.show_panel(p) }
+        s.query = "$more$t"
+        return s.fill_items()
+    }
+    let .Some(l) = s.beside else { return }
+    let .Some(k) = s.row_in(l) else { return }
+    let n = s.rows_in(l)
+    match m {
+        .Step(down) => s.pick_beside(l, if down { (k + 1) % n } else { (k + n - 1) % n })
+        .Page(down) => s.pick_beside(l, if down { std.num.min(k + PAGE_ROWS, n - 1) } else { k - std.num.min(k, PAGE_ROWS) })
+        .Edge(last) => s.pick_beside(l, if last { n - 1 } else { 0 })
+        .Into(more) => match l { .Files => s.into_folder(k, more), .Contents => s.into_heading(k, more), .Links => {} }
+        .Open => match l {
+            .Files => if s.tree[k].note is .Some(_) { let path = s.tree[k].path.clone(); s.visit(path, .None) } else { let path = s.tree[k].path.clone(); s.turn_folder(path) }
+            .Contents => s.go_to_heading(s.docs[s.cur].layout.headings[s.contents.rows[k]].line)
+            .Links => { let path = s.vault.notes[s.links[k].note.to_u64()].path.clone(); s.visit(path, .Some(s.links[k].line.to_u64())) }
+        }
+        .Take(_) | .Type(_) => {}
+    }
+}
+
+/// Opens or closes a folder of the tree.
+pub fn State.turn_folder(mut s: State, path: str) {
+    s.tree_pick = path.clone()
+    if s.open_folders.contains(path) { let _ = s.open_folders.remove(path) } else { let _ = s.open_folders.insert(path.clone()) }
+    s.plant()
+    s.scroll_tree(0.0)
+}
+
+priv fn State.into_folder(mut s: State, k: u64, more: bool) {
+    let folder = s.tree[k].note is .None
+    if folder && s.tree[k].open != more { let path = s.tree[k].path.clone(); return s.turn_folder(path) }
+    if more { if folder && k + 1 < s.tree.len() && s.tree[k + 1].depth > s.tree[k].depth { s.pick_beside(.Files, k + 1) }; return }
+    let up = k
+    while up > 0 && s.tree[up].depth >= s.tree[k].depth { up -= 1 }
+    if s.tree[up].depth < s.tree[k].depth { s.pick_beside(.Files, up) }
+}
+
+priv fn State.into_heading(mut s: State, k: u64, more: bool) {
+    let d = s.cur
+    let h = s.contents.rows[k]
+    let has = core.outline.has_below(s.docs[d].layout.headings, h)
+    if has && s.docs[d].layout.headings[h].shut == more { s.docs[d].layout.headings[h].shut = !more; s.beside_row = k; return }
+    let level = s.docs[d].layout.headings[h].level
+    if more { if has && k + 1 < s.contents.rows.len() { s.pick_beside(.Contents, k + 1) }; return }
+    let up = k
+    while up > 0 {
+        up -= 1
+        if s.docs[d].layout.headings[s.contents.rows[up]].level < level { return s.pick_beside(.Contents, up) }
+    }
+}
+
+/// The keys of a list, and of an empty pane: whatever is typed there starts a search.
+pub fn list_input(e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Text { text } => .Send(.List(.Type(text.clone())))
+        .Composing { .. } => .Take
+        .Key { key, .. } => {
+            if e.mods.cmd || e.mods.ctrl || e.mods.opt { return .Pass }
+            match key {
+                .Up => .Send(.List(.Step(false))), .Down => .Send(.List(.Step(true)))
+                .PageUp => .Send(.List(.Page(false))), .PageDown => .Send(.List(.Page(true)))
+                .Home => .Send(.List(.Edge(false))), .End => .Send(.List(.Edge(true)))
+                .Left => .Send(.List(.Into(false))), .Right => .Send(.List(.Into(true)))
+                .Enter => .Send(.List(.Open))
+                // The way back, as Escape is. Traversal by the toolkit would stop at every row.
+                .Tab => .Send(.Dismiss)
+                .Space | .Backspace | .Delete => .Take
+                _ => .Pass
+            }
+        }
+        _ => .Pass
+    }
+}
+
+pub fn list_keys() -> ui.InputMask { ui.InputMask.of(.Key).with(.Text).with(.Composing) }
+
+// ---- One step back
+
+/// The panel that is open, as Escape should bring it back.
+pub fn State.step_here(s: State) -> Option<Earlier> {
+    if s.panel is .None || s.panel.is_whole() { return .None }
+    let label = if s.pick < s.items.len() { s.items[s.pick].label.clone() } else { "" }
+    let (path, line) = if s.pick < s.items.len() { s.items[s.pick].destination() } else { ("", 0u64) }
+    .Some(Earlier { panel: s.panel, query: s.query.clone(), label, path, line, subject: s.subject.clone(), on_note: s.on_note.clone() })
+}
+
+/// The panel changed: `q` is where it came from. Going round in a circle starts over.
+pub fn State.add_step(mut s: State, q: Earlier) {
+    for k in 0..s.steps.len() { if s.steps[k].panel == s.panel { s.steps.truncate(k); return } }
+    s.steps.push(q.clone())
+}
+
+/// Escape in a panel: the one that led to it, or none.
+pub fn State.step_back(mut s: State) {
+    let .Ok(q) = try s.steps.pop() else { s.panel = .None; return }
+    s.panel = q.panel
+    s.query = q.query.clone()
+    s.subject = q.subject.clone()
+    s.on_note = q.on_note.clone()
+    s.fill_items()
+    if s.panel is .Find { s.find_all() }
+    if !q.path.is_empty() { return s.position_result((q.path.clone(), q.line)) }
+    // By name: what was run is among the recent commands now, so rows may have moved.
+    for i in 0..s.items.len() { if s.items[i].label == q.label && s.items[i].path == q.path { s.pick = i; break } }
+}
+
+// ---- What a command is about
+
+/// The note or folder that is picked in a list or a panel, by its path. A command about a note is about
+/// that one then, and not about the note in front.
+pub fn State.chosen(s: State) -> Option<str> {
+    match s.panel {
+        .None => match s.beside {
+            .Some(.Files) => if s.row_in(.Files) is .Some(k) { .Some(s.tree[k].path.clone()) } else { .None }
+            .Some(.Links) => if s.row_in(.Links) is .Some(k) { .Some(s.vault.notes[s.links[k].note.to_u64()].path.clone()) } else { .None }
+            _ => .None
+        }
+        .Commands | .Shortcuts => s.on_note.clone()
+        _ => if s.pick < s.items.len() {
+            let row = s.items[s.pick]
+            if row.to is .Note(_) | .Line { .. } && s.vault.find(row.path) is .Some(_) { .Some(row.path.clone()) } else { .None }
+        } else { .None }
+    }
+}
+
+/// Whether its shortcut works while a panel is open.
+pub fn Cmd.in_panels(c: Cmd) -> bool {
+    match c {
+        .QuickOpen | .Palette | .SearchAll | .FindInNote | .Outline | .NewNote | .OpenToday | .Capture | .InsertTemplate | .Settings | .Unseen | .AddProp | .SwitchSpace => true
+        .RenameNote | .MoveNote | .RevealNote | .ToggleTheme | .SystemTheme | .ZoomIn | .ZoomOut | .ZoomReset => true
+        _ => false
+    }
+}
+
+/// Notes that `n` was ticked or not, so that the page can show it.
+pub fn State.note_tick(mut s: State, n: u64) {
+    if !s.has_doc() { return }
+    let .Task(c) = s.docs[s.cur].layout.lines[n].kind.block else { return }
+    if !(s.tasks.settings.status(c).kind is .Done) { return }
+    s.ticked = .Some((s.docs[s.cur].id, n))
+    s.ticked_no += 1
+}
+
+/// What does a command about a note, in the menus of notes.
+pub fn Cmd.on_notes(c: Cmd) -> Option<Action> {
+    match c {
+        .RenameNote => .Some(.Rename), .MoveNote => .Some(.Move), .TrashNote => .Some(.Trash), .DuplicateNote => .Some(.Duplicate)
+        .CopyPath => .Some(.CopyPath), .CopyLink => .Some(.CopyLink), .ShowInFinder => .Some(.Finder)
+        .RevealNote => .Some(.Reveal), .OpenBeside => .Some(.OpenBeside)
+        .OnlyFolder => .Some(.Only)
+        _ => .None
+    }
+}
+
+/// Runs `c`, on `at` if it is about a note and one is picked somewhere.
+pub fn State.run_at(mut s: State, c: Cmd, at: Option<str>) needs { ui.WindowHost, std.sys.Fs, ui.desktop.Host } {
+    if s.run_on_space(c) { return }
+    // The text it would change does not have the keyboard.
+    if s.beside is .Some(_) && s.panel is .None && (c.is_typing() || c is .Undo | .Redo) { return s.say("The keyboard is in a list. Esc goes back to the note.", false) }
+    if c is .Palette | .Shortcuts { s.on_note = at.clone() }
+    if s.panel is .Files | .Search | .SearchFolders | .Links && at is .None && c.on_notes().is_some() { return s.say("Choose a note first", false) }
+    let .Some(path) = at.clone() else { return s.run(c) }
+    let folder = path.is_empty() || path.ends_with("/")
+    if c is .NewNote && !s.vault.read_only && s.panel is .None { return s.act(.Folder(if folder { path } else { with_slash(folder_of(path)) }), .NewHere) }
+    if !folder && c is .DiffNote | .Timeline | .BufferDiff { return s.review_command(c, path) }
+    if c is .Pin { return s.toggle_pin(path) }
+    if c is .FolderOverview { return s.navigate(.Overview(if folder { path } else { with_slash(folder_of(path)) })) }
+    if c is .OnlyFolder { return s.only_folder(at) }
+    let .Some(a) = c.on_notes() else { return s.run(c) }
+    if s.vault.read_only && a.writes() { return s.say(READ_ONLY, true) }
+    let t: Thing = if folder { .Folder(path) } else { .Note(path) }
+    if folder && !(a is .Finder) { return s.say("That is a folder. This works on notes.", false) }
+    if s.can(t, a) { s.act(t, a) } else { s.say(if a is .OpenBeside { "There is no room for another pane" } else { "This note is no longer on disk" }, false) }
+}
+
+priv fn with_slash(folder: str) -> str { if folder.is_empty() { "" } else { "$folder/" } }
+
+/// Opens the menu that the right button would, for the row, the blocks or the text that is selected.
+pub fn State.show_menu(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    s.open_menu()
+    if std.mem.replace(mut s.context, .None) is .Some(c) { c.pick = c.next(.None, true); s.context = .Some(move c) }
+}
+
+priv fn State.open_menu(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    if s.panel is .Drawing { return s.open_map_menu() }
+    if s.beside is .Some(l) {
+        let .Some(k) = s.row_in(l) else { return }
+        let y = k.to_f32() * TREE_ROW_H + TREE_ROW_H / 2.0
+        let left = s.win_w - s.links_w() + 60.0
+        match l {
+            .Files => { let path = s.tree[k].path.clone(); s.open_context(if s.tree[k].note is .Some(_) { .Note(path) } else { .Folder(path) }, 90.0, s.tree_top() + y - s.tree_scroll) }
+            .Contents => s.open_context(.Heading(s.contents.rows[k]), left, TOPBAR_H + LIST_PAD + y - s.contents.scroll)
+            .Links => s.open_context(.Note(s.vault.notes[s.links[k].note.to_u64()].path.clone()), left, TOPBAR_H + s.link_rows[k].y + LINK_PAD * 2.0 - s.links_scroll)
+        }
+        return
+    }
+    if !s.has_doc() { return s.say("Nothing is selected", false) }
+    s.reveal(false)
+    s.settle()
+    let i = s.cur
+    let pane = s.focus
+    let q = s.pane_box(pane)
+    let y0 = PAGE_TOP - s.docs[i].scroll
+    if s.picked_run() is .Some(r) {
+        return s.open_context(.Block { pane, line: r.first }, s.side_w() + q.x + s.text_x(pane), q.y + TOPBAR_H + std.num.max(8.0, y0 + s.docs[i].layout.tops[r.first] + 12.0))
+    }
+    let c = s.docs[i].caret
+    let sel = s.docs[i].buf.sel
+    let n = s.docs[i].sel_rects.len()
+    // Inside the selection if there is one, at the end that has the caret.
+    if n > 0 { let r = s.docs[i].sel_rects[if sel.head > sel.anchor { n - 1 } else { 0 }]; c = ui.Rect { x: r.x + 1.0, y: r.y, w: r.w, h: r.h } }
+    let x = s.text_x(pane) + c.x
+    let y = y0 + c.y + c.h / 2.0
+    s.open_context(.Page { pane, x, y }, s.side_w() + q.x + x, q.y + TOPBAR_H + y)
+}

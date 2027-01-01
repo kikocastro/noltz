@@ -1,0 +1,317 @@
+namespace app
+
+// ---- Images
+
+priv fn flat(w: u32, h: u32) -> image.Image {
+    let px: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h { for x in 0..w { px.push((x % 256).to_u8()); px.push((y % 256).to_u8()); px.push(90); px.push(255) } }
+    image.Image { w, h, pixels: move px }
+}
+
+/// Writes a PNG whose red grows to the right and green downwards.
+priv fn put_image(path: str, w: u32, h: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, image.png_encode(flat(w, h)) ?? [])?
+}
+
+/// What the decoding thread and the main loop do between turns, one after the other.
+fn Rig.decode(mut r: Rig) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    while r.a.s.pics.next_job(r.a.s.vault.folder()) is .Some(j) {
+        if r.a.s.pics.finish(decode(j)) { r.a.s.forget_pictures() }
+    }
+    let _ = r.a.s.pics.sync(mut r.sh)
+    r.frames(1)
+}
+
+fn Rig.line(r: Rig, i: u64) -> view LineBox from { r } { r.a.s.docs[r.a.s.cur].layout.lines[i] }
+
+test "an image keeps its room before it is decoded, and its line shows Markdown while edited" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        put_image("${t.path()}/p.png", 400, 200)?
+        std.sys.write_text("${t.path()}/Pics.md", "top\n![[p.png]]\n![[p.png|100]]\nbefore ![alt](p.png) after\n![[gone.png]]\nend\n")?
+        let r = Rig.open(t.path())?
+        r.a.s.markdown = true
+        r.a.s.open_note("Pics.md", .None)
+        r.send_tick()
+        assert r.line(1).pics.len() == 1 && r.line(1).segs.len() == 0
+        assert r.line(1).pics[0].w == 400.0 && r.line(1).pics[0].h == 200.0
+        assert r.line(2).pics[0].w == 100.0 && r.line(2).pics[0].h == 50.0
+        assert r.line(3).rows.len() == 3 && r.line(3).rows[1].pic
+        assert r.line(4).pics.len() == 0 && r.line(4).segs.len() == 1
+        let tops = r.a.s.docs[0].layout.tops.clone()
+        assert r.a.s.pics.items[0].image.is_none()
+        r.decode()
+        assert !r.a.s.pics.items[0].image.is_none() && r.a.s.docs[0].layout.tops == tops
+        // Clicking the image puts the caret on its line: text on top, image below.
+        let page = r.page()
+        r.click(page.x + r.a.s.text_x(r.a.s.focus) + 200.0, page.y + PAGE_TOP + tops[1] + 100.0)
+        assert r.head().line == 1 && r.line(1).source
+        assert r.line(1).segs.len() > 0 && r.line(1).pics.len() == 1 && !r.line(1).rows[0].pic
+        r.key(.Right, ui.Mods { cmd: true })
+        assert r.head().col == 10
+        // Clicking past the end of the text is the end of the line, though the image comes after.
+        r.click(page.x + r.a.s.text_x(r.a.s.focus) + 350.0, page.y + PAGE_TOP + tops[1] + 10.0)
+        assert r.head().line == 1 && r.head().col == 10
+        // The image is not a row the caret can stop on.
+        r.key(.Down, ui.Mods {})
+        assert r.head().line == 2
+        r.key(.Up, ui.Mods {})
+        r.key(.Up, ui.Mods {})
+        assert r.head().line == 0
+        r.sh.close()
+    }
+}
+
+test "damaged and unsupported images show their name and never crash" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let good = image.png_encode(flat(60, 60)) ?? []
+        let jpeg = image.jpeg_encode(flat(60, 60), 80) ?? []
+        // Its size can be read, but not its pixels.
+        std.sys.Fs.write("${t.path()}/cut.png", good[..good.len() / 2].to_vec())?
+        std.sys.Fs.write("${t.path()}/cut.jpg", jpeg[..100].to_vec())?
+        std.sys.Fs.write("${t.path()}/empty.png", [])?
+        std.sys.write_text("${t.path()}/text.png", "not an image")?
+        std.sys.write_text("${t.path()}/v.svg", "<svg/>")?
+        std.sys.write_text("${t.path()}/Bad.md", "top\n![[cut.png]]\n![[cut.jpg]]\n![[empty.png]]\n![[text.png]]\n![[v.svg]]\n![](https://example.com/cut.png)\n")?
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Bad.md", .None)
+        r.send_tick()
+        r.decode()
+        r.decode()
+        for i in 1..7u64 { assert r.line(i).pics.len() == 0 && r.line(i).segs.len() > 0 }
+        // Any damage at all ends in pixels or in nothing.
+        for source in [good, jpeg] {
+            for k in 0..source.len() {
+                let b = source.clone()
+                b[k] = b[k] ^ 0x5A
+                std.sys.Fs.write_atomic("${t.path()}/cut.png", b)?
+                if measure(t.path(), "cut.png") is .Some(e) {
+                    let _ = decode(Job { epoch: 0, id: 0, dir: t.path().clone(), path: "cut.png", w: std.num.min(e.w, 30), h: std.num.min(e.h, 30), turn: e.turn })
+                }
+            }
+        }
+        r.sh.close()
+    }
+}
+
+test "scrolling past images never moves what is on screen" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let text = ""
+        for i in 0..60u64 {
+            put_image("${t.path()}/p$i.png", 300 + i.to_u32(), 120 + i.to_u32() * 7)?
+            text.push("line $i\n![[p$i.png]]\n")
+        }
+        std.sys.write_text("${t.path()}/Many.md", text)?
+        let r = Rig.open(t.path())?
+        // Opened at the end, so everything above still has a guessed height.
+        r.a.s.open_note("Many.md", .Some(118))
+        r.send_tick()
+        assert r.head().line == 118
+        let caret = r.a.s.docs[0].caret.y - r.a.s.docs[0].scroll
+        assert caret > 0.0 && caret < r.a.s.page_h(r.a.s.focus)
+        for step in 0..160u64 {
+            let by: f32 = if step < 120 { -170.0 } else { 230.0 }
+            let d = r.a.s.docs[0].scroll
+            // The first line that starts on screen, before and after.
+            let n = r.a.s.docs[0].layout.line_at(d) + 1
+            if n >= r.a.s.docs[0].layout.lines.len() { continue }
+            let was = r.a.s.docs[0].layout.tops[n] - d
+            if d < 400.0 { break }
+            r.send(.Wheel { x: 700.0, y: 400.0, dy: by })
+            let now = r.a.s.docs[0].layout.tops[n] - r.a.s.docs[0].scroll
+            assert (now - (was - by)).abs() < 1.0
+            if step % 3 == 0 { r.decode() }
+        }
+        r.sh.close()
+    }
+}
+
+test "decoded images stay under a budget, and those on screen stay" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let text = ""
+        for i in 0..8u64 { put_image("${t.path()}/p$i.png", 200, 700)?; text.push("![[p$i.png]]\nx\n") }
+        std.sys.write_text("${t.path()}/Many.md", text)?
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Many.md", .None)
+        r.send_tick()
+        for _ in 0..12u64 { r.decode(); r.send(.Wheel { x: 700.0, y: 400.0, dy: 500.0 }) }
+        r.decode()
+        let all = r.a.s.pics.bytes
+        assert all == 8 * 200 * 700 * 4
+        r.a.s.pics.evict(0)
+        let left = r.a.s.pics.bytes
+        assert left > 0 && left < all
+        assert !r.a.s.pics.items[7].image.is_none() && r.a.s.pics.items[0].image.is_none()
+        // Scrolling back decodes it again.
+        for _ in 0..12u64 { r.send(.Wheel { x: 700.0, y: 400.0, dy: -500.0 }) }
+        r.decode()
+        assert !r.a.s.pics.items[0].image.is_none()
+        // Another folder drops every one.
+        r.a.s.pics = r.a.s.pics.emptied()
+        assert r.a.s.pics.items.len() == 0 && r.a.s.pics.bytes == 0
+        r.sh.close()
+    }
+}
+
+test "an image replaced on disk is shown anew, with its new size" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        std.sys.write_text("${t.path()}/A.md", "top\n![[p.png]]\n")?
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("A.md", .None)
+        r.send_tick()
+        assert r.line(1).pics.len() == 0
+        for h in [50u32, 80u32] {
+            put_image("${r.dir}/p.png", 100, h)?
+            r.a.s.disk_changed()
+            r.frames(1)
+            r.decode()
+            assert r.line(1).pics.len() == 1 && r.line(1).pics[0].h == h.to_f32()
+            assert !r.a.s.pics.items[r.line(1).pics[0].id].image.is_none()
+        }
+        std.sys.Fs.remove("${r.dir}/p.png")?
+        r.a.s.disk_changed()
+        r.frames(1)
+        assert r.line(1).pics.len() == 0 && r.line(1).segs.len() > 0
+        r.sh.close()
+    }
+}
+
+test "photos come upright and no larger than asked" {
+    provide { std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let plain = image.jpeg_encode(flat(240, 80), 95) ?? []
+        // One EXIF tag, orientation 6: the top of the scene is at the right of what is stored.
+        let exif = b"\xff\xe1\x00\x22Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00"
+        let b: Vec<u8> = plain[..2].to_vec()
+        b.push_bytes(exif)
+        b.push_bytes(plain[2..])
+        std.sys.Fs.write("${t.path()}/a.jpg", b)?
+        let size = measure(t.path(), "a.jpg")
+        assert size == .Some(Extent { w: 80, h: 240, turn: 6 })
+        let d = decode(Job { epoch: 0, id: 0, dir: t.path().clone(), path: "a.jpg", w: 20, h: 60, turn: 6 })
+        assert d.w == 20 && d.h == 60 && d.pixels.len() == 20 * 60 * 4
+        // Turned a quarter to the right: red, which grew to the right, grows down; green grows to the left.
+        assert d.pixels[0] < 40 && d.pixels[59 * 20 * 4] > 200
+        assert d.pixels[1] > d.pixels[19 * 4 + 1]
+    }
+}
+
+test "images are decoded on another thread" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        put_image("${t.path()}/p.png", 64, 32)?
+        let jobs = std.sync.Channel.new<Job>(4)
+        let done = std.sync.Channel.new<Decoded>(4)
+        let sizes: Vec<u32> = []
+        scope {
+            let k = fork { decode_all(jobs, done) }
+            for name in ["p.png", "gone.png", "p.png"] {
+                let _ = jobs.send(Job { epoch: 0, id: 0, dir: t.path().clone(), path: name.clone(), w: 32, h: 16, turn: 1 })
+                if done.recv_timeout(10_000_000_000) is .Ok(d) { sizes.push(d.w) }
+            }
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move k)
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move done)
+        assert sizes == [32, 0, 32]
+    }
+}
+
+test "image syntax in code stays code" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        put_image("${t.path()}/p.png", 40, 40)?
+        let r = Rig.open(t.path())?
+        r.open_text("top\n```\n![[p.png]]\n```\n```js\nlet a = 1 // ![](p.png)\n```\n`![[p.png]]`\n![[p.png]]\n")?
+        for i in [2u64, 5, 7] { assert r.line(i).pics.len() == 0 && !r.line(i).has_image && r.line(i).segs.len() > 0 }
+        assert colours(r.a.s, 5).ends_with("note:// ![](p.png)")
+        assert r.line(8).pics.len() == 1
+        // An opening fence above turns a shown image back into code, and undo shows it again.
+        r.caret(7, 0)
+        r.type("```\n")
+        assert r.line(9).pics.len() == 0 && r.line(9).segs.len() > 0
+        r.cmd('z')
+        assert r.line(8).pics.len() == 1
+        r.sh.close()
+    }
+}
+
+test "the main loop shows an image decoded beside it, and lets go of it with its folder" {
+    provide { Real, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        put_image("${t.path()}/p.png", 64, 32)?
+        std.sys.write_text("${t.path()}/A.md", "top\n![[p.png]]\n")?
+        let s = State.new(core.vault.Vault.open(t.path())?)
+        s.open_note("A.md", .None)
+        let jobs = std.sync.Channel.new<Job>(4)
+        let done = std.sync.Channel.new<Decoded>(4)
+        let r = ui.app.Runner.open_headless<Win, Msg>()
+        let turns: u64 = 0
+        scope {
+            let k = fork { decode_all(jobs, done) }
+            while turns < 300 && (s.pics.items.is_empty() || s.pics.items[0].image.is_none()) {
+                turns += 1
+                s.now_ns = std.perf.now_ns()
+                s.use_host(r.window_handle(Win.Main))
+                trade_images(mut s, mut r, jobs, done)
+                let _ = r.next(mut s, { s, mut sh =>
+                    sh.window(Win.Main, "test", 900.0, 600.0)
+                    if s.pics.busy > 0 { sh.every("pictures", std.time.millis(16), .Tick) }
+                }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds => s.update(move msg, mut cmds); s.settle() })
+            }
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move k)
+        }
+        assert turns < 300 && s.pics.bytes == 64 * 32 * 4 && s.pics.busy == 0
+        s.pics = s.pics.emptied()
+        s.docs.clear()
+        r.with_window(Win.Main) { mut sh => let _ = s.pics.sync(mut sh) }
+        assert s.pics.stale.is_empty() && s.pics.bytes == 0
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move done)
+        r.close()
+    }
+}
+
+test "editing while the find panel is open keeps the matches right" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        let r = Rig.open(t.path())?
+        r.a.s.open_note("Pasta/Ação.md", .None)
+        r.send_tick()
+        r.cmd('f')
+        r.type("acao")
+        assert r.a.s.found.len() == 1
+        // In the page again, with the panel still open.
+        let page = r.page()
+        r.click(page.x + r.a.s.text_x(r.a.s.focus), page.y + PAGE_TOP + 13.0)
+        assert r.a.s.panel is .Find
+        r.type("日")
+        assert r.a.s.found.len() == 1 && r.a.s.found[0].anchor.col == 6
+        r.a.s.run(.DeleteLine)
+        r.send_tick()
+        assert r.a.s.found.is_empty()
+        r.cmd('z')
+        r.frames(60)
+        std.sys.write_text("${r.dir}/Pasta/Ação.md", "x\n")?
+        r.a.s.disk_changed()
+        r.send_tick()
+        assert r.a.s.found.is_empty()
+        r.sh.close()
+    }
+}

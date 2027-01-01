@@ -1,0 +1,132 @@
+/// Read mode: a tab shows its note as a page to read. There is no caret, no line shows its Markdown, a click
+/// follows links and the keys scroll. It is about one tab; read-only mode is about the whole folder.
+namespace app
+
+pub const READING: str = "This note is open for reading. ⌘R goes back to editing it."
+
+/// How far an arrow key scrolls, in lines of text.
+priv const ARROW_LINES: f32 = 2.5
+/// Room kept to the edges of the page for the caret, as in `aimed`.
+priv const EDGE_TOP: f32 = 24.0
+priv const EDGE_END: f32 = 48.0
+
+/// Whether the note in use is open for reading.
+pub fn State.reading(s: State) -> bool { s.has_doc() && s.docs[s.cur].reading }
+
+/// Whether the text of tab `i` can't be changed on its page: by read mode, or by read-only mode.
+pub fn State.is_shut(s: State, i: u64) -> bool { s.vault.read_only || (i < s.docs.len() && s.docs[i].reading) }
+
+/// The same for the note in use.
+pub fn State.shut(s: State) -> bool { s.is_shut(s.cur) }
+
+/// What to say when that stops an edit.
+pub fn State.why_shut(s: State) -> str { if s.vault.read_only { READ_ONLY.clone() } else { READING.clone() } }
+
+/// Lets the message being handled change tab `i`, unless read-only mode is on. Read mode only stops edits made
+/// on the page: a task is still ticked, and a line still goes in today's note.
+pub fn State.unlock(mut s: State, i: u64) { s.docs[i].buf.locked = s.vault.read_only }
+
+/// Whether `c` changes the text of the note in use.
+pub fn Cmd.edits(c: Cmd) -> bool {
+    match c {
+        .FollowLink | .SelectLine => false
+        .Undo | .Redo | .InsertTemplate | .EditProps | .AddProp | .CodeLanguage => true
+        _ => c.is_typing()
+    }
+}
+
+/// Turns read mode on or off for the note in use. The page stays where it is. Edits made before are saved
+/// after the usual pause, as `save_doc` does not look at `Buffer.locked`.
+pub fn State.set_reading(mut s: State, on: bool) {
+    let i = s.cur
+    s.composing = ""
+    s.complete = .None
+    s.slash = .None
+    s.drop_link()
+    s.picked = .None
+    s.carry = .None
+    s.dragging = false
+    s.typing = false
+    s.docs[i].brush = .None
+    if on { s.docs[i].layout.write_by_hand(.None) } else { s.seat_in_sight(true) }
+    s.docs[i].reading = on
+    s.say(if on { "Reading: ⌘R goes back to editing" } else if s.vault.read_only { "Not reading any more, but read-only mode is still on" } else { "Editing this note" }, false)
+}
+
+/// Moves a caret that is out of sight to what is on the page, for commands that work where it is. `all`: also
+/// if text is selected.
+pub fn State.seat_in_sight(mut s: State, all: bool) {
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    if sel.anchor != sel.head && !all { return }
+    let h = s.page_h(s.docs[i].pane)
+    let y = PAGE_TOP + s.docs[i].caret.y - s.docs[i].scroll
+    // Laid out only once the page was drawn.
+    if s.docs[i].back_at is .Some(_) || (y + s.docs[i].caret.h > 0.0 && y < h) { return }
+    // Where `aimed` leaves the page alone, so that the first key typed does not move it.
+    let top = s.docs[i].scroll + EDGE_TOP
+    let end = s.docs[i].scroll + h - EDGE_END
+    let n = s.docs[i].layout.line_at(top)
+    let best: Option<u64> = .None
+    while n < s.docs[i].layout.lines.len() && s.docs[i].layout.tops[n] < end {
+        let whole = !s.docs[i].layout.lines[n].away && s.docs[i].layout.lines[n].h > 0.0 && s.docs[i].layout.tops[n] >= top
+        if whole && best is .None { best = .Some(n) }
+        // Text, if there is any: in a drawing the caret would open its source.
+        if whole && s.docs[i].layout.framed_at(n) is .None && !(s.docs[i].layout.lines[n].kind.block is .Blank) { best = .Some(n); break }
+        n += 1
+    }
+    // One long paragraph can fill the page.
+    let at = best ?? s.docs[i].layout.in_sight(s.docs[i].layout.line_at(top))
+    s.docs[i].buf.set_caret(core.buffer.Pos { line: at, col: 0 }, false)
+}
+
+/// Opens the first drawing on the page larger, as no caret says which. False while editing, or if there is none.
+pub fn State.enlarge_in_sight(mut s: State) -> bool needs { ui.WindowHost } {
+    if !s.reading() { return false }
+    let i = s.cur
+    for k in 0..s.docs[i].layout.framed.len() {
+        let n = s.docs[i].layout.framed[k].from
+        let y = PAGE_TOP + s.docs[i].layout.tops[n] - s.docs[i].scroll
+        if y + s.docs[i].layout.lines[n].h > 0.0 && y < s.page_h(s.docs[i].pane) && !s.docs[i].layout.lines[n].away && s.enlarge(n) { return true }
+    }
+    false
+}
+
+/// What a message to the page does in read mode. False if it does what it does while editing: selecting and
+/// copying. Nothing that changes the text gets past here.
+pub fn State.read_msg(mut s: State, m: Msg) -> bool needs { ui.WindowHost } {
+    let i = s.cur
+    let sel = s.docs[i].buf.sel
+    let page = s.page_h(s.docs[i].pane) * 0.85
+    match m {
+        // ⇧ with an arrow takes more or less of what is selected.
+        .Go { extend, .. } | .Page { extend, .. } if extend && sel.anchor != sel.head => return false
+        .Go { to, .. } => match to {
+            .Up => s.scroll_page(0.0 - ARROW_LINES * LEADING * s.zoom)
+            .Down => s.scroll_page(ARROW_LINES * LEADING * s.zoom)
+            .DocStart => s.docs[i].scroll = 0.0
+            .DocEnd => s.scroll_to_end()
+            _ => {}
+        }
+        .Page { down, .. } => s.scroll_page(if down { page } else { 0.0 - page })
+        .Cut => s.say(s.why_shut(), true)
+        .Drag { .. } | .Release | .SelectAll | .Copy => return false
+        _ => {}
+    }
+    true
+}
+
+priv fn State.scroll_page(mut s: State, by: f32) {
+    s.docs[s.cur].scroll = s.docs[s.cur].scroll + by
+    s.clamp_scroll(s.cur)
+}
+
+/// By a line and not by a distance, as lines out of sight only have a guessed height.
+priv fn State.scroll_to_end(mut s: State) needs { ui.WindowHost } {
+    let i = s.cur
+    let lay = std.mem.replace(mut s.docs[i].layout, Layout {})
+    let n = lay.in_sight(lay.lines.len() - 1)
+    lay.ensure(s.docs[i].buf, mut s.ruler, n)
+    s.docs[i].layout = move lay
+    s.docs[i].back_at = .Some((n, s.page_h(s.docs[i].pane) - EDGE_END - s.docs[i].layout.lines[n].h))
+}

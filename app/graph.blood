@@ -1,0 +1,321 @@
+/// The graph of the vault over the whole window: which part of it shows, where the camera is, and what the
+/// mouse and the keyboard do. `core.graph` holds the notes and moves them; `graph_draw.blood` paints.
+///
+/// It exists only while it is open. `State.settle_graph` moves the notes once per turn until they rest, and
+/// makes the graph again when notes change, with every note where it was.
+namespace app
+
+pub struct GraphView {
+    pub graph: core.graph.Graph
+    /// Path of the note whose neighbourhood it is, and how many links away that goes. 0 is the whole vault.
+    pub centre: str, pub depth: u32
+    pub cam: Camera = Camera {}
+    /// The node under the mouse, and the one that the arrow keys are on.
+    pub hover: Option<u32> = .None
+    pub mark: Option<u32> = .None
+    /// The nodes from the one with most links to the one with fewest: who gets a name first.
+    pub order: Vec<u32> = []
+    priv grab: GraphGrab = .None
+    priv mouse: Option<(f32, f32)> = .None
+    /// `State.news` when the notes were read, and when they last moved.
+    priv news: u64 = 0, priv moved_ns: u64 = 0
+}
+
+/// What the button went down on. `dragged`: it moved further than a click does.
+@derive(Copy)
+priv enum GraphGrab { None, Node { at: u32, x: f32, y: f32, dragged: bool }, Ground { x: f32, y: f32 } }
+
+@derive(Copy)
+pub enum GraphMsg {
+    Down { x: f32, y: f32 }, Hover { x: f32, y: f32 }, Up, Leave
+    Zoom { x: f32, y: f32, by: f32 }, Pan { dx: f32, dy: f32 }, Fit
+    /// How many links away it goes; 0 for the whole vault.
+    Depth(u32)
+    Go(Way), Press, Centre, Closer(bool)
+}
+
+priv const SEED: u64 = 1
+/// Steps in a turn, if there is time for them: half as long to wait, and still smooth.
+priv const STEPS: u64 = 2
+priv const TURN_NS: u64 = 12_000_000
+/// For all steps of a turn, though there is always one, and for those out of sight.
+priv const STEP_ROOM_NS: u64 = 3_000_000
+priv const UNSEEN_ROOM_NS: u64 = 10_000_000
+/// A little easier to hit than it looks.
+priv const NODE_REACH: f32 = 6.0
+/// Kept free around the graph, more at the top, where the buttons are.
+priv const GRAPH_EDGE: f32 = 48.0
+
+// ---- What is in it
+
+/// ⌥⌘G: the notes around the one in use, or the whole vault if there is none.
+pub fn State.toggle_graph(mut s: State) {
+    s.show_panel(.Graph)
+    if !(s.panel is .Graph) { return }
+    let centre = if s.has_doc() { s.docs[s.cur].path.clone() } else { "" }
+    let g = graph_view(s.vault, centre, s.graph_depth, s.news)
+    g.cam.w = s.win_w
+    g.cam.h = s.win_h
+    g.fit()
+    s.graph = .Some(move g)
+}
+
+/// Opens it with every note in its place, for a picture.
+pub fn State.show_graph(mut s: State) {
+    s.toggle_graph()
+    let .Some(g) = std.mem.replace(mut s.graph, .None) else { return }
+    g.graph.settle(1000)
+    g.fit()
+    s.graph = .Some(move g)
+}
+
+priv fn graph_view(v: core.vault.Vault, centre: str, depth: u32, news: u64) -> GraphView {
+    let at: Option<u32> = if depth > 0 { v.find(centre) } else { .None }
+    let g = GraphView { graph: core.graph.of_vault(v, at, depth, SEED), centre: centre.clone(), depth: if at is .None { 0 } else { depth }, news }
+    g.rank()
+    g
+}
+
+priv fn GraphView.rank(mut g: GraphView) {
+    g.order = [i.to_u32() for i in 0..g.graph.nodes.len()]
+    let nodes = g.graph.nodes
+    g.order.sort_by { a, b => if nodes[a.to_u64()].links == nodes[b.to_u64()].links { a.cmp(b) } else { nodes[b.to_u64()].links.cmp(nodes[a.to_u64()].links) } }
+}
+
+priv fn GraphView.path_of(g: GraphView, i: Option<u32>) -> str { if i is .Some(k) { g.graph.nodes[k.to_u64()].path.clone() } else { "" } }
+
+/// The graph anew, with the notes that were there where they were.
+priv fn GraphView.remake(mut g: GraphView, v: core.vault.Vault, news: u64) {
+    let new = graph_view(v, g.centre, g.depth, news)
+    new.graph.take_places(g.graph)
+    new.cam = g.cam
+    new.hover = new.graph.find(g.path_of(g.hover))
+    new.mark = new.graph.find(g.path_of(g.mark))
+    new.mouse = g.mouse
+    // A node in the hand may have another number now.
+    if g.grab is .Node { at, x, y, dragged } && new.graph.find(g.path_of(.Some(at))) is .Some(k) { new.grab = .Node { at: k, x, y, dragged } }
+    else if g.grab is .Ground { .. } { new.grab = g.grab }
+    g = move new
+}
+
+/// Whether notes are on their way, so that turns must keep coming.
+pub fn State.graph_moves(s: State) -> bool { s.graph is .Some(g) && !g.graph.is_resting() }
+
+/// With Reduce Motion the notes find their places out of sight.
+pub fn GraphView.is_hidden(g: GraphView, still: bool) -> bool { still && !g.graph.is_resting() }
+
+pub fn State.settle_graph(mut s: State) {
+    if s.graph is .None { return }
+    if !(s.panel is .Graph) { s.graph = .None; return }
+    let .Some(g) = std.mem.replace(mut s.graph, .None) else { return }
+    if g.news != s.news && s.now_ns >= s.quiet_at { g.remake(s.vault, s.news) }
+    if g.cam.w != s.win_w || g.cam.h != s.win_h { g.cam.w = s.win_w; g.cam.h = s.win_h; if !g.cam.moved { g.fit() } }
+    g.turn(s.now_ns, s.still)
+    s.graph = .Some(move g)
+}
+
+/// A step or two, or as many as fit in a turn if nobody sees them.
+priv fn GraphView.turn(mut g: GraphView, now_ns: u64, still: bool) {
+    if g.graph.is_resting() || now_ns < g.moved_ns + TURN_NS && !still { return }
+    g.moved_ns = now_ns
+    let from = std.perf.now_ns()
+    let (most, room) = if still { (std.u64.MAX, UNSEEN_ROOM_NS) } else { (STEPS, STEP_ROOM_NS) }
+    let n: u64 = 0
+    // The next step takes about as long as those before it did.
+    while n < most && (n == 0 || (std.perf.now_ns() - from) / n * (n + 1) < room) && g.graph.step() { n += 1 }
+    if !g.cam.moved && !(g.grab is .Node { .. }) { g.fit() }
+}
+
+// ---- The camera
+
+/// Shows all of it, but not larger than makes sense.
+priv fn GraphView.fit(mut g: GraphView) {
+    let (left, top, right, bottom) = g.graph.bounds()
+    let room_w = std.num.max(80.0, g.cam.w - 2.0 * GRAPH_EDGE)
+    let room_h = std.num.max(80.0, g.cam.h - 2.0 * GRAPH_EDGE - TOPBAR_H)
+    let k = std.num.clamp(std.num.min(room_w / std.num.max(1.0, right - left), room_h / std.num.max(1.0, bottom - top)), 0.01, 2.2)
+    g.cam.k = k
+    g.cam.x = g.cam.w / 2.0 - (left + right) / 2.0 * k
+    g.cam.y = (g.cam.h + TOPBAR_H) / 2.0 - (top + bottom) / 2.0 * k
+}
+
+priv fn GraphView.zoom(mut g: GraphView, x: f32, y: f32, by: f32) {
+    let was = g.cam.k
+    let k = std.num.clamp(was * by, std.num.min(was, 0.02), 6.0)
+    g.cam.x = x - (x - g.cam.x) * k / was
+    g.cam.y = y - (y - g.cam.y) * k / was
+    g.cam.k = k
+    g.cam.moved = true
+}
+
+/// Never so far that nothing is left in sight.
+priv fn GraphView.pan(mut g: GraphView, dx: f32, dy: f32) {
+    let (left, top, right, bottom) = g.graph.bounds()
+    let c = g.cam
+    g.cam.x = std.num.clamp(c.x + dx, GRAPH_EDGE - right * c.k, std.num.max(c.w - GRAPH_EDGE, GRAPH_EDGE) - left * c.k)
+    g.cam.y = std.num.clamp(c.y + dy, GRAPH_EDGE - bottom * c.k, std.num.max(c.h - GRAPH_EDGE, GRAPH_EDGE) - top * c.k)
+    g.cam.moved = true
+}
+
+/// Two fingers on the trackpad. False if the mouse is not on the graph.
+fn State.pinch_graph(mut s: State, by: f32) -> bool {
+    let .Some(g) = std.mem.replace(mut s.graph, .None) else { return false }
+    let at = g.mouse
+    if at is .Some((x, y)) { g.zoom(x, y, std.num.max(by, 0.1)) }
+    s.graph = .Some(move g)
+    at is .Some(_)
+}
+
+/// How large node `i` is on screen, from its middle to its edge: larger with more links, and growing slower
+/// than the picture does.
+pub fn GraphView.radius(g: GraphView, i: u64) -> f32 {
+    let r = std.num.min(3.4 + 1.1 * std.f32.sqrt(g.graph.nodes[i].links.to_f32()), 14.0) + (if g.is_centre(i) { 2.5 } else { 0.0 })
+    std.num.max(r * std.f32.pow(std.num.min(g.cam.k, 1.6), 0.7), if g.is_centre(i) { 5.0 } else { 1.3 })
+}
+
+pub fn GraphView.is_centre(g: GraphView, i: u64) -> bool { !g.centre.is_empty() && g.graph.nodes[i].path == g.centre }
+
+priv fn GraphView.node_at(g: GraphView, x: f32, y: f32) -> Option<u32> {
+    let c = g.cam
+    let .Some(i) = g.graph.nearest((x - c.x) / c.k, (y - c.y) / c.k, (20.0 * 1.6 + NODE_REACH) / c.k) else { return .None }
+    let d = g.graph.dots[i.to_u64()]
+    if std.f32.hypot(c.x + d.x * c.k - x, c.y + d.y * c.k - y) <= g.radius(i.to_u64()) + NODE_REACH { .Some(i) } else { .None }
+}
+
+/// The node that stands out with its neighbours: the one in the hand or under the mouse, else the one of the keyboard.
+pub fn GraphView.lit(g: GraphView) -> Option<u32> {
+    if g.grab is .Node { at, .. } { return .Some(at) }
+    if g.hover is .Some(i) { .Some(i) } else { g.mark }
+}
+
+/// What VoiceOver says.
+pub fn GraphView.describe(g: GraphView) -> str {
+    let all = "${count(g.graph.nodes.len(), "note")}, ${count(g.graph.edges.len(), "link")}"
+    let about = if g.depth == 0 { "Graph of the whole vault" } else { "Graph around ${g.graph.nodes[0].title}" }
+    let .Some(i) = g.lit() else { return "$about: $all" }
+    let n = g.graph.nodes[i.to_u64()]
+    "${n.title}, ${count(n.links.to_u64(), "link")}. $about: $all"
+}
+
+// ---- Messages
+
+pub fn State.graph_msg(mut s: State, move m: GraphMsg) needs { ui.WindowHost, std.sys.Fs } {
+    let .Some(g) = std.mem.replace(mut s.graph, .None) else { return }
+    let open: Option<u32> = .None
+    match move m {
+        .Down { x, y } => {
+            g.mouse = .Some((x, y))
+            g.mark = .None
+            g.grab = if g.node_at(x, y) is .Some(at) { .Node { at, x, y, dragged: false } } else { .Ground { x, y } }
+        }
+        .Hover { x, y } => {
+            g.mouse = .Some((x, y))
+            match g.grab {
+                .None => { let on = g.node_at(x, y); if on != g.hover { g.hover = on } }
+                .Ground { x: from_x, y: from_y } => { g.pan(x - from_x, y - from_y); g.grab = .Ground { x, y } }
+                .Node { at, x: from_x, y: from_y, dragged } => if dragged || std.f32.hypot(x - from_x, y - from_y) > 3.0 {
+                    g.grab = .Node { at, x: from_x, y: from_y, dragged: true }
+                    g.cam.moved = true
+                    g.graph.hold(at, (x - g.cam.x) / g.cam.k, (y - g.cam.y) / g.cam.k)
+                    // Only the note in the hand moves then.
+                    if s.still { g.graph.rest() }
+                }
+            }
+        }
+        .Up => {
+            if g.grab is .Node { at, dragged, .. } { if !dragged { open = .Some(at) } else { g.graph.let_go() } }
+            g.grab = .None
+        }
+        .Leave => { g.mouse = .None; if g.hover is .Some(_) { g.hover = .None } }
+        .Zoom { x, y, by } => g.zoom(x, y, by)
+        .Pan { dx, dy } => g.pan(dx, dy)
+        .Fit => { g.cam.moved = false; g.fit() }
+        .Closer(more) => {
+            let (x, y) = (g.cam.w / 2.0, g.cam.h / 2.0)
+            if g.mark is .Some(i) { let d = g.graph.dots[i.to_u64()]; x = g.cam.x + d.x * g.cam.k; y = g.cam.y + d.y * g.cam.k }
+            g.zoom(x, y, if more { 1.25 } else { 0.8 })
+        }
+        .Depth(d) => {
+            if d > 0 && s.vault.find(g.centre) is .None { s.say("Open a note first, or pick one with the arrows and press Space", false) } else if d != g.depth {
+                s.graph_depth = if d > 0 { d } else { s.graph_depth }
+                let was = move g
+                g = graph_view(s.vault, was.centre, d, s.news)
+                // The same notes and more, or fewer: they go on from where they are.
+                if d > 0 && was.depth > 0 { g.graph.take_places(was.graph); g.graph.warm(1.0) }
+                g.cam.w = was.cam.w
+                g.cam.h = was.cam.h
+                g.fit()
+                g.mouse = was.mouse
+                g.mark = g.graph.find(was.path_of(was.mark))
+            }
+        }
+        .Centre => if g.mark is .Some(i) {
+            let was = move g
+            g = graph_view(s.vault, was.path_of(.Some(i)), std.num.max(s.graph_depth, 1), s.news)
+            g.graph.take_places(was.graph)
+            g.graph.warm(1.0)
+            g.cam.w = was.cam.w
+            g.cam.h = was.cam.h
+            g.fit()
+            g.mouse = was.mouse
+            g.mark = .Some(0)
+        }
+        .Go(w) => {
+            g.hover = .None
+            g.go(w)
+        }
+        .Press => if g.mark is .Some(i) { open = .Some(i) }
+    }
+    let path = g.path_of(open)
+    s.graph = .Some(move g)
+    if !path.is_empty() { s.visit(path, .None) }
+}
+
+/// The first key marks the centre, or the note with most links; the next go to the nearest note that way.
+priv fn GraphView.go(mut g: GraphView, w: Way) {
+    if g.graph.nodes.is_empty() { return }
+    let start = g.graph.find(g.centre) ?? g.order[0]
+    let .Some(i) = g.mark else { g.mark = .Some(start); return g.bring() }
+    let to: Option<u32> = match w {
+        .Left => g.graph.toward(i, -1.0, 0.0), .Right => g.graph.toward(i, 1.0, 0.0)
+        .Up => g.graph.toward(i, 0.0, -1.0), .Down => g.graph.toward(i, 0.0, 1.0)
+        _ => .Some(start)
+    }
+    if to is .Some(_) { g.mark = to }
+    g.bring()
+}
+
+/// Moves the picture just enough to show the marked node.
+priv fn GraphView.bring(mut g: GraphView) {
+    let .Some(i) = g.mark else { return }
+    let d = g.graph.dots[i.to_u64()]
+    let c = g.cam
+    let dx = into(c.x + d.x * c.k, 0.0, GRAPH_EDGE, c.w - GRAPH_EDGE)
+    let dy = into(c.y + d.y * c.k, 0.0, GRAPH_EDGE + TOPBAR_H, c.h - GRAPH_EDGE)
+    if dx != 0.0 || dy != 0.0 { g.pan(dx, dy) }
+}
+
+/// Mouse and keys on the graph.
+fn graph_input(e: ui.InputEvent) -> ui.Reply<Msg> {
+    let act: GraphMsg = match e.kind {
+        .Down { button, .. } => { if !(button is .Left) || e.mods.ctrl { return .Take }; .Down { x: e.x, y: e.y } }
+        .Move => .Hover { x: e.x, y: e.y }
+        .Up { .. } | .Cancel => .Up
+        .Leave => .Leave
+        .Wheel { dx, dy, .. } => if e.mods.cmd || e.mods.ctrl { .Zoom { x: e.x, y: e.y, by: zoom_of(dy) } } else { .Pan { dx: 0.0 - dx, dy: 0.0 - dy } }
+        .Key { key, .. } => {
+            if key is .Escape { return .Send(.Dismiss) }
+            if e.mods.cmd || e.mods.ctrl || e.mods.opt { return .Pass }
+            match key {
+                .Left => if e.mods.shift { .Pan { dx: 60.0, dy: 0.0 } } else { .Go(.Left) }, .Right => if e.mods.shift { .Pan { dx: -60.0, dy: 0.0 } } else { .Go(.Right) }
+                .Up => if e.mods.shift { .Pan { dx: 0.0, dy: 60.0 } } else { .Go(.Up) }, .Down => if e.mods.shift { .Pan { dx: 0.0, dy: -60.0 } } else { .Go(.Down) }
+                .Home => .Go(.First), .Enter => .Press, .Space => .Centre
+                _ => return .Take
+            }
+        }
+        .Text { text } => match text { "0" => .Depth(0), "1" => .Depth(1), "2" => .Depth(2), "3" => .Depth(3), _ => return .Take }
+        .Composing { .. } => return .Take
+        _ => return .Pass
+    }
+    .Send(.Graph(move act))
+}

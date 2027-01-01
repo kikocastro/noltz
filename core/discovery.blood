@@ -1,0 +1,83 @@
+/// Portable search scopes and excerpts. Nothing here opens a file or depends on a window.
+namespace core.vault
+
+/// Paths are relative to the vault. Each nonempty folder ends in a slash.
+pub struct SearchArea { pub folder: str = "", pub excluded: Vec<str> = [] }
+
+pub fn SearchArea.includes(area: SearchArea, path: str) -> bool {
+    if !area.folder.is_empty() && !path.starts_with(area.folder) { return false }
+    for f in area.excluded { if path.starts_with(f) { return false } }
+    true
+}
+
+pub struct SearchResults { pub hits: Vec<Hit> = [], pub more: bool = false }
+
+/// These boundaries still refer to the unmodified spelling of the word, even for an
+/// accent-free search. Keep a little lead-in on either side of the match.
+pub struct Excerpt { pub before: str = "", pub word: str = "", pub after: str = "" }
+
+pub fn Hit.excerpt(h: Hit) -> Excerpt {
+    let start = h.start.to_u64()
+    let end = h.end.to_u64()
+    let bytes: [u8] = h.text
+    if end > bytes.len() || start > end { return Excerpt {} }
+    let from = start
+    let to = end
+    for _ in 0..18 {
+        if from == 0 { break }
+        from -= 1
+        while from > 0 && (bytes[from] & 0xC0) == 0x80 { from -= 1 }
+    }
+    for _ in 0..64 {
+        if to == bytes.len() { break }
+        to += std.text.decode_char(h.text, to).len
+    }
+    // Avoid a half-word at the edges when a nearby space is available.
+    if from > 0 && bytes[from - 1] != ' ' {
+        let edge = std.bytes.find_byte(bytes, from, start, ' ')
+        if edge + 6 < start { from = edge + 1 }
+    }
+    if to < bytes.len() && bytes[to] != ' ' {
+        if std.bytes.rfind_byte(bytes[end..to], ' ') is .Some(k) && k > 32 { to = end + k }
+    }
+    let front = if from == 0 { "" } else { "…" }
+    let tail = if to == bytes.len() { "" } else { "…" }
+    Excerpt { before: "$front${h.text[from..start]}", word: h.text[start..end].clone(), after: "${h.text[end..to]}$tail" }
+}
+
+/// A few nearby paragraphs and the closest enclosing heading. Use only a bounded prefix
+/// for Markdown scans. A hit very deep in a giant file still has a line and a snippet.
+pub struct Preview { pub heading: str = "", pub lines: Vec<str> = [], pub blocks: Vec<core.md.Block> = [], pub active: Option<u64> = .None }
+
+pub fn Vault.preview(v: Vault, path: str, at: Option<u64>) -> Preview {
+    let .Some(id) = v.find(path) else { return Preview {} }
+    note_preview(v.notes[id.to_u64()].text, at)
+}
+
+pub fn note_preview(text: str, at: Option<u64>) -> Preview {
+    let out = Preview {}
+    let b: [u8] = text
+    let start: u64 = 0
+    let line: u64 = 0
+    let hit = at ?? 0
+    let carry: core.md.Carry = .Start
+    let spans: Vec<core.md.Span> = []
+    while start < b.len() && (line < hit || line - hit < 14) && start < 256_000 {
+        let end = std.bytes.find_byte(b, start, b.len(), '\n')
+        let stop = std.num.min(start + 1024, end)
+        while stop < end && (b[stop] & 0xC0) == 0x80 { stop -= 1 }
+        let source = text[start..stop]
+        let kind = core.md.scan_line(source, mut carry)
+        if (line <= hit || (at is .None && out.lines.is_empty())) && kind.block is .Heading(_) {
+            out.heading = core.outline.plain(source, kind.content, mut spans)
+        }
+        if line + 2 >= hit && !(kind.block is .Front) && !source.trim().is_empty() {
+            if at == .Some(line) { out.active = .Some(out.lines.len()) }
+            out.lines.push(core.outline.plain(source, kind.content, mut spans))
+            out.blocks.push(kind.block)
+        }
+        start = end + 1
+        line += 1
+    }
+    out
+}

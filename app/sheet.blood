@@ -1,0 +1,89 @@
+/// The ⌘/ sheet: every shortcut at a glance and, once something is typed, the commands it finds.
+namespace app
+
+const SHEET_W: f32 = 760.0
+priv const SHEET_ROW: f32 = 15.0
+priv const SHEET_GAP: f32 = 5.0
+priv const SHEET_PAD: f32 = 18.0
+/// The field above it, which does not scroll.
+priv const SHEET_TOP: f32 = 52.0
+
+/// How wide a panel is that wants `w`.
+fn State.card_w(s: State, w: f32) -> f32 { std.num.min(w, s.win_w - 48.0) }
+
+priv fn State.sheet_cols(s: State) -> u64 { let w = s.card_w(SHEET_W); if w > 700.0 { 3 } else if w > 520.0 { 2 } else { 1 } }
+
+/// How many rows each of its columns has.
+priv fn State.sheet_rows(s: State) -> u64 {
+    let n: u64 = 0
+    for e in COMMANDS { if !e.keys.is_empty() { n += 1 } }
+    (n + s.sheet_cols() - 1) / s.sheet_cols()
+}
+
+pub fn State.sheet_h(s: State) -> f32 { SHEET_TOP + s.sheet_rows().to_f32() * (SHEET_ROW + SHEET_GAP) - SHEET_GAP + SHEET_PAD }
+pub fn State.sheet_room(s: State) -> f32 { std.num.max(120.0, s.win_h - 88.0 - 24.0) }
+fn State.sheet_box(s: State) -> f32 { std.num.min(s.sheet_h(), s.sheet_room()) }
+
+/// Whether it shows all shortcuts, as nothing was typed.
+pub fn State.sheet_whole(s: State) -> bool { s.panel is .Shortcuts && s.query.trim().is_empty() }
+
+/// How many rows of `h` fit below its field, with the room under a list.
+fn State.sheet_fits(s: State, h: f32) -> u64 { std.num.max(1, ((s.sheet_box() - SHEET_TOP - 8.0) / h).to_u64()) }
+
+/// Unlike ⌘P it leaves none out: it also tells what a shortcut would do elsewhere.
+pub fn State.offer_shortcuts(s: State, mut out: Vec<Item>) {
+    if s.sheet_whole() { return }
+    for k in find_commands(s.query, s.recent) { out.push(offer(k, if COMMANDS[k].keys.is_empty() { "No shortcut" } else { "" })) }
+}
+
+fn Cmd.needs_note(c: Cmd) -> bool {
+    for e in COMMANDS { if e.cmd == c { return e.note } }
+    false
+}
+
+pub fn State.sheet_hint(s: State) -> str {
+    if s.on_note is .Some(_) { return s.palette_hint() }
+    "Find a shortcut by name or keys: theme, ⇧⌘F, cmd shift f"
+}
+
+/// The keys of its field while all shortcuts show: they scroll, as there is no row to pick.
+fn sheet_keys(mut v: ui.View<Msg>) {
+    v.on_key(.Up, ui.Mods {}, .ScrollPick(-40.0))
+    v.on_key(.Down, ui.Mods {}, .ScrollPick(40.0))
+    v.on_key(.PageUp, ui.Mods {}, .ScrollPick(-300.0))
+    v.on_key(.PageDown, ui.Mods {}, .ScrollPick(300.0))
+    v.on_key(.Home, ui.Mods {}, .ScrollPick(-9000.0))
+    v.on_key(.End, ui.Mods {}, .ScrollPick(9000.0))
+    v.on_key(.Enter, ui.Mods {}, .Dismiss)
+}
+
+/// The mouse on the card: the wheel scrolls, and a click must not reach the shade.
+fn sheet_input(e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind { .Wheel { dy, .. } => .Send(.ScrollPick(dy)), .Down { .. } => .Send(.KeepPage), _ => .Pass }
+}
+
+fn draw_shortcuts(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let cut = v.style(ui.Style { clip_children: true })
+    v.col("sheet", ui.Box { h: .Fixed { pt: s.sheet_box() - SHEET_TOP }, style: cut }) { mut v =>
+        let pad = v.style(ui.Style { pad: ui.Insets.xy(SHEET_PAD, 0.0) })
+        let tall = s.sheet_h() - SHEET_TOP
+        let hold = held(ui.Rect { x: 0.0, y: 0.0 - s.pick_scroll, w: 0.0, h: tall }, 1.0, mut v)
+        hold.w = .Fill
+        v.row("in", hold) { mut v => v.row("cols", ui.Box { h: .Fixed { pt: tall }, gap: 28.0, style: pad }) { mut v =>
+            let keyed: Vec<u64> = [i for i in 0..COMMANDS.len() if !COMMANDS[i].keys.is_empty()]
+            let most = s.sheet_rows()
+            for c in 0..s.sheet_cols() {
+                v.col_ix(c, ui.Box { gap: SHEET_GAP }) { mut v =>
+                    for k in c * most..std.num.min(keyed.len(), c * most + most) {
+                        let i = keyed[k]
+                        v.row_ix(i, ui.Box { h: .Fixed { pt: SHEET_ROW }, align: .Center }) { mut v =>
+                            label(mut v, "n", COMMANDS[i].name, 12.0, ui.FACE_REGULAR, p.muted)
+                            v.space()
+                            label(mut v, "k", COMMANDS[i].keys, 12.0, ui.FACE_MEDIUM, p.text)
+                        }
+                    }
+                }
+            }
+        } }
+    }
+}

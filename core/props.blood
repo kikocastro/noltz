@@ -1,0 +1,533 @@
+/// Properties: the YAML between the `---` lines at the top of a note, read as people write it in
+/// notes. Reading says what each property holds and where its bytes are; every change is one small
+/// `Edit` that leaves comments, quotes, order and spacing alone.
+///
+/// Whatever is not understood (nested values, text over several lines, anchors) comes back as `Raw`
+/// and gets no edits. See `docs/architecture.md`.
+namespace core.props
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Text, Number, Date, Check, List, Raw }
+
+/// How a list is written: `[a, b]`, `- a` lines, or not at all yet (`tags:`).
+@derive(Copy, Eq, Show)
+priv enum Form { Bare, Flow { open: u64, close: u64 }, Block }
+
+/// One value. `start..end` are its bytes in line `line`, quotes included; `text` is what it means.
+@derive(Eq, Show)
+pub struct Item { pub line: u64, pub start: u64, pub end: u64, pub text: str }
+
+/// Lines `line..to` of the note. A `List` has any number of items, a `Raw` none, the rest one,
+/// which is empty while the property has no value. `name` is empty on lines that are not a property.
+@derive(Eq, Show)
+pub struct Prop {
+    pub line: u64, pub to: u64
+    pub name: str
+    pub kind: Kind
+    pub items: Vec<Item> = []
+    /// The byte after the colon.
+    priv after: u64 = 0
+    priv form: Form = .Bare
+}
+
+/// Puts `text` in place of `from..to`.
+@derive(Eq, Show)
+pub struct Edit { pub from: core.buffer.Pos, pub to: core.buffer.Pos, pub text: str }
+
+// ---- Reading ----
+
+/// The properties on lines `0..end` of the note, both `---` lines included; see `end_of`.
+pub fn read(b: core.buffer.Buffer, end: u64) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    if end < 2 || end > b.line_count() { return out }
+    let i: u64 = 1
+    while i + 1 < end {
+        if is_quiet(b.line(i)) { i += 1; continue }
+        let p = read_one(b, i, end - 1)
+        i = p.to
+        out.push(move p)
+    }
+    out
+}
+
+/// The same from the text of a whole note. Costs what the properties cost, not the note.
+pub fn read_text(text: str) -> Vec<Prop> {
+    if !text.starts_with("---") { return [] }
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len() {
+        let nl = std.text.find_byte_in(text, at, text.len(), '\n')
+        let cr = nl > at && nl < text.len() && text.byte(nl - 1) == '\r'
+        let dashes = is_fence(text[at..if cr { nl - 1 } else { nl }])
+        if n == 0 && !dashes { return [] }
+        if n > 0 && dashes { return read(core.buffer.Buffer.from_text(text[..nl]), n + 1) }
+        n += 1
+        at = nl + 1
+    }
+    []
+}
+
+/// How many lines the properties take, `---` lines included; 0 if there are none.
+pub fn end_of(b: core.buffer.Buffer) -> u64 {
+    if !is_fence(b.line(0)) { return 0 }
+    for i in 1..b.line_count() { if is_fence(b.line(i)) { return i + 1 } }
+    0
+}
+
+pub fn find(props: Vec<Prop>, name: str) -> Option<u64> {
+    for i in 0..props.len() { if props[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// `---` and nothing else but blanks after it, as in `core.md`.
+priv fn is_fence(line: str) -> bool {
+    let b: [u8] = line
+    b.len() >= 3 && b[0] == '-' && b[1] == '-' && b[2] == '-' && skip(b, 3) == b.len()
+}
+
+priv fn is_gap(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn skip(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_gap(b[i]) { i += 1 }
+    i
+}
+
+/// Blank, or only a comment.
+priv fn is_quiet(b: [u8]) -> bool { let i = skip(b, 0); i == b.len() || b[i] == '#' }
+
+/// Nothing but blanks and a comment from `from` on. A comment needs a blank before it.
+priv fn is_rest(b: [u8], from: u64) -> bool {
+    let i = skip(b, from)
+    i == b.len() || (b[i] == '#' && i > from)
+}
+
+priv fn is_dash(b: [u8], i: u64) -> bool { b[i] == '-' && (i + 1 == b.len() || is_gap(b[i + 1])) }
+
+/// Characters that mean something else than text at the start of a value.
+priv fn is_special(c: u8) -> bool {
+    match c {
+        '[' | ']' | '{' | '}' | ',' | '#' | '&' | '*' | '!' | '|' | '>' | '%' | '@' | '`' | '"' | '\'' => true
+        _ => false
+    }
+}
+
+/// Whether `b[i]` can start text without quotes.
+priv fn starts_plain(b: [u8], i: u64) -> bool {
+    if is_special(b[i]) { return false }
+    let mark = b[i] == '-' || b[i] == '?' || b[i] == ':'
+    !mark || (i + 1 < b.len() && !is_gap(b[i + 1]))
+}
+
+/// Where the colon after a name is.
+priv fn colon_of(b: [u8]) -> Option<u64> {
+    if b.len() == 0 || is_gap(b[0]) || !starts_plain(b, 0) { return .None }
+    for i in 1..b.len() {
+        if b[i] == '#' && is_gap(b[i - 1]) { return .None }
+        if b[i] == ':' && (i + 1 == b.len() || is_gap(b[i + 1])) { return .Some(i) }
+    }
+    .None
+}
+
+/// Reads what starts on line `i`, which is neither blank nor a comment. `end`: the closing `---`.
+priv fn read_one(b: core.buffer.Buffer, i: u64, end: u64) -> Prop {
+    let line = b.line(i)
+    let bytes: [u8] = line
+    let colon = colon_of(bytes)
+    let after = (colon ?? 0) + 1
+    let bare = colon is .Some(_) && is_rest(bytes, after)
+    // Lines that belong to this one: indented, or the items of a list. Items below a value that is
+    // already there make no sense, so that is `Raw`: clearing the value would hand them to it.
+    let to = i + 1
+    let more: Vec<u64> = []
+    for k in i + 1..end {
+        let l: [u8] = b.line(k)
+        if is_quiet(l) { continue }
+        if !is_gap(l[0]) && !(colon is .Some(_) && is_dash(l, 0)) { break }
+        more.push(k)
+        to = k + 1
+    }
+    let name = if colon is .Some(c) { line[..c].trim().clone() } else { "" }
+    let raw = Prop { line: i, to, name, kind: .Raw, after }
+    if colon is .None { return raw }
+    if more.len() > 0 {
+        if !bare { return raw }
+        let .Some(items) = block_items(b, more) else { return raw }
+        return Prop { kind: .List, items, form: .Block, ..raw }
+    }
+    if bare {
+        if names_list(raw.name) { return Prop { kind: .List, ..raw } }
+        return Prop { kind: .Text, items: [Item { line: i, start: after, end: after, text: "" }], ..raw }
+    }
+    let at = skip(bytes, after)
+    if bytes[at] == '[' {
+        let .Some(list) = flow_items(line, i, at) else { return raw }
+        let (items, close) = move list
+        return Prop { kind: .List, items, form: .Flow { open: at + 1, close }, ..raw }
+    }
+    let .Some(it) = scalar(line, i, at, false) else { return raw }
+    if !is_rest(bytes, it.end) { return raw }
+    let quoted = bytes[at] == '"' || bytes[at] == '\''
+    if !quoted && is_null(it.text) { it.text = "" }
+    let kind: Kind = if quoted { .Text } else { kind_of(it.text) }
+    Prop { kind, items: [move it], ..raw }
+}
+
+/// These hold lists even while they are empty.
+priv fn names_list(name: str) -> bool { name == "tags" || name == "aliases" || name == "cssclasses" }
+
+priv fn block_items(b: core.buffer.Buffer, lines: Vec<u64>) -> Option<Vec<Item>> {
+    let out: Vec<Item> = []
+    let indent = std.u64.MAX
+    for k in lines {
+        let line = b.line(k)
+        let bytes: [u8] = line
+        let at: u64 = 0
+        // Tabs can't indent YAML.
+        while bytes[at] == ' ' { at += 1 }
+        if indent == std.u64.MAX { indent = at }
+        if at != indent || !is_dash(bytes, at) { return .None }
+        let from = skip(bytes, at + 1)
+        if from == bytes.len() { return .None }
+        let .Some(it) = scalar(line, k, from, false) else { return .None }
+        if !is_rest(bytes, it.end) { return .None }
+        out.push(move it)
+    }
+    .Some(out)
+}
+
+/// The items after the `[` at `open`, and where its `]` is.
+priv fn flow_items(line: str, n: u64, open: u64) -> Option<(Vec<Item>, u64)> {
+    let b: [u8] = line
+    let out: Vec<Item> = []
+    let i = skip(b, open + 1)
+    while i < b.len() && b[i] != ']' {
+        let .Some(it) = scalar(line, n, i, true) else { return .None }
+        i = skip(b, it.end)
+        out.push(move it)
+        if i < b.len() && b[i] == ',' { i = skip(b, i + 1) } else if i < b.len() && b[i] != ']' { return .None }
+    }
+    if i >= b.len() || !is_rest(b, i + 1) { return .None }
+    .Some((move out, i))
+}
+
+/// The value that starts at `at`; `flow` if it is inside `[ ]`.
+priv fn scalar(line: str, n: u64, at: u64, flow: bool) -> Option<Item> {
+    let b: [u8] = line
+    if at >= b.len() { return .None }
+    if b[at] == '"' || b[at] == '\'' { return quoted_scalar(line, n, at) }
+    if !starts_plain(b, at) { return .None }
+    let i = at
+    while i < b.len() {
+        let c = b[i]
+        let last = i + 1 == b.len()
+        if c == '#' && i > at && is_gap(b[i - 1]) { if flow { return .None }; break }
+        if c == ':' && (last || is_gap(b[i + 1])) { return .None }
+        if flow {
+            if c == ',' || c == ']' { break }
+            if c == '[' || c == '{' || c == '}' { return .None }
+            if c == ':' && (b[i + 1] == ',' || b[i + 1] == ']') { return .None }
+        }
+        i += 1
+    }
+    while i > at && is_gap(b[i - 1]) { i -= 1 }
+    for k in at..i { if is_control(b[k]) { return .None } }
+    .Some(Item { line: n, start: at, end: i, text: line[at..i].clone() })
+}
+
+priv fn is_control(c: u8) -> bool { c < 0x20 || c == 0x7F }
+
+priv fn quoted_scalar(line: str, n: u64, at: u64) -> Option<Item> {
+    let b: [u8] = line
+    let quote = b[at]
+    let text = ""
+    // Bytes `from..i` are still to be copied as they are.
+    let from = at + 1
+    let i = at + 1
+    while i < b.len() {
+        if is_control(b[i]) { return .None }
+        if b[i] == quote {
+            text.push(line[from..i])
+            if quote == '"' || i + 1 == b.len() || b[i + 1] != '\'' {
+                return .Some(Item { line: n, start: at, end: i + 1, text: move text })
+            }
+            text.push("'")
+            i += 2
+            from = i
+        } else if b[i] == '\\' && quote == '"' {
+            text.push(line[from..i])
+            let .Some(next) = escape(b, i + 1, mut text) else { return .None }
+            i = next
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Reads the escape after a `\` at `i - 1` and returns where it ends. Line breaks and other control
+/// characters can't be shown in a field, so they are not understood.
+priv fn escape(b: [u8], i: u64, mut out: str) -> Option<u64> {
+    if i >= b.len() { return .None }
+    let digits: u64 = match b[i] {
+        '"' => { out.push("\""); return .Some(i + 1) }
+        '\\' => { out.push("\\"); return .Some(i + 1) }
+        '/' => { out.push("/"); return .Some(i + 1) }
+        'x' => 2, 'u' => 4, 'U' => 8
+        _ => return .None
+    }
+    if i + digits >= b.len() { return .None }
+    let u: u32 = 0
+    for k in i + 1..i + 1 + digits {
+        let c = b[k]
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        if u > 0x10FFFF { return .None }
+        u = u * 16 + d.to_u32()
+    }
+    if u < 0x20 || (u >= 0x7F && u < 0xA0) { return .None }
+    let .Some(ch) = std.text.Char.check(u) else { return .None }
+    std.text.push_char(mut out, ch)
+    .Some(i + 1 + digits)
+}
+
+// ---- What a value is ----
+
+priv fn is_null(text: str) -> bool { text == "~" || text == "null" || text == "Null" || text == "NULL" }
+
+priv fn as_bool(text: str) -> Option<bool> {
+    match text {
+        "true" | "True" | "TRUE" => .Some(true)
+        "false" | "False" | "FALSE" => .Some(false)
+        _ => .None
+    }
+}
+
+/// What `text` is when written without quotes.
+priv fn kind_of(text: str) -> Kind {
+    if as_bool(text) is .Some(_) { .Check } else if is_date(text) { .Date } else if is_number(text) { .Number } else { .Text }
+}
+
+/// `-12` or `3.5`. A leading zero makes it text, as in `007`.
+priv fn is_number(text: str) -> bool {
+    let b: [u8] = text
+    let i: u64 = if b.len() > 0 && b[0] == '-' { 1 } else { 0 }
+    let from = i
+    while i < b.len() && is_digit(b[i]) { i += 1 }
+    if i == from || (i > from + 1 && b[from] == '0') { return false }
+    if i == b.len() { return true }
+    if b[i] != '.' || i + 1 == b.len() { return false }
+    for k in i + 1..b.len() { if !is_digit(b[k]) { return false } }
+    true
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The number in the digits at `from..to`, if that is all there is.
+priv fn digits(b: [u8], from: u64, to: u64) -> Option<u64> {
+    if to > b.len() { return .None }
+    let n: u64 = 0
+    for i in from..to {
+        if !is_digit(b[i]) { return .None }
+        n = n * 10 + (b[i] - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn month_days(y: u64, m: u64) -> u64 {
+    match m {
+        2 => if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+priv fn day_of(b: [u8]) -> Option<(u64, u64, u64)> {
+    if b.len() < 10 || b[4] != '-' || b[7] != '-' { return .None }
+    let .Some(y) = digits(b, 0, 4) else { return .None }
+    let .Some(m) = digits(b, 5, 7) else { return .None }
+    let .Some(d) = digits(b, 8, 10) else { return .None }
+    if m < 1 || m > 12 || d < 1 || d > month_days(y, m) { return .None }
+    .Some((y, m, d))
+}
+
+/// `2026-12-30`, with `T09:30` or `T09:30:00` after it if there is a time. The day has to exist.
+pub fn is_date(text: str) -> bool {
+    let b: [u8] = text
+    if day_of(b) is .None { return false }
+    if b.len() == 10 { return true }
+    if (b.len() != 16 && b.len() != 19) || (b[10] != 'T' && b[10] != ' ') || b[13] != ':' { return false }
+    if b.len() == 19 && (b[16] != ':' || (digits(b, 17, 19) ?? 60) > 59) { return false }
+    (digits(b, 11, 13) ?? 24) < 24 && (digits(b, 14, 16) ?? 60) < 60
+}
+
+/// The date one day later or earlier, with the same time. `.None` if `text` is not a date.
+pub fn step_date(text: str, later: bool) -> Option<str> {
+    if !is_date(text) { return .None }
+    let .Some(at) = day_of(text) else { return .None }
+    let (y, m, d) = at
+    if later {
+        d += 1
+        if d > month_days(y, m) { d = 1; m += 1 }
+        if m > 12 { m = 1; y += 1 }
+        if y > 9999 { return .None }
+    } else if d > 1 {
+        d -= 1
+    } else {
+        if m > 1 { m -= 1 } else if y > 0 { m = 12; y -= 1 } else { return .None }
+        d = month_days(y, m)
+    }
+    let out = ""
+    std.text.push_u64_pad_start(mut out, y, 4, std.text.Char('0'))
+    out.push("-")
+    std.text.push_u64_pad_start(mut out, m, 2, std.text.Char('0'))
+    out.push("-")
+    std.text.push_u64_pad_start(mut out, d, 2, std.text.Char('0'))
+    out.push(text[10..])
+    .Some(out)
+}
+
+/// Whether a `Check` is ticked.
+pub fn Prop.is_on(p: Prop) -> bool { p.kind is .Check && (as_bool(p.items[0].text) ?? false) }
+
+// ---- Writing ----
+
+priv fn at(line: u64, col: u64) -> core.buffer.Pos { core.buffer.Pos { line, col } }
+
+priv fn on_line(line: u64, from: u64, to: u64, text: str) -> Option<Edit> {
+    .Some(Edit { from: at(line, from), to: at(line, to), text: text.clone() })
+}
+
+/// One line: control characters and odd line breaks become spaces.
+priv fn clean(text: str) -> str {
+    let out = ""
+    for c in text.trim().chars() {
+        let u: u32 = c
+        let odd = u < 0x20 || (u >= 0x7F && u < 0xA0) || u == 0x2028 || u == 0x2029 || u == 0xFEFF
+        if odd { out.push(" ") } else { std.text.push_char(mut out, c) }
+    }
+    out.trim().clone()
+}
+
+/// Whether YAML would read `text` as something else than that text. Numbers and dates may stay
+/// without quotes: that is what a person who types one means.
+priv fn needs_quotes(text: str, flow: bool) -> bool {
+    let b: [u8] = text
+    if b.len() == 0 || !starts_plain(b, 0) || text.starts_with("---") || text.starts_with("...") { return true }
+    if as_bool(text) is .Some(_) || is_null(text) || text == "=" || text == "<<" { return true }
+    match std.text.ascii_lower_str(text) { "yes" | "no" | "on" | "off" => return true, _ => {} }
+    for i in 0..b.len() {
+        if b[i] == ':' && (flow || i + 1 == b.len() || is_gap(b[i + 1])) { return true }
+        if b[i] == '#' && i > 0 && is_gap(b[i - 1]) { return true }
+        if flow && (b[i] == ',' || b[i] == '[' || b[i] == ']' || b[i] == '{' || b[i] == '}') { return true }
+    }
+    false
+}
+
+/// `text` in the quotes it had, `quote`, or in double ones if it had none and needs them.
+priv fn written(text: str, quote: u8, flow: bool) -> str {
+    if quote == '\'' { let inner = text.replace("'", "''"); return "'$inner'" }
+    if quote != '"' && !needs_quotes(text, flow) { return text.clone() }
+    let inner = text.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$inner\""
+}
+
+/// Makes `text` the value of item `k`. Empty text clears a value and removes an item of a list.
+/// `.None` if that is what it is already, so that looking at a value never changes the note.
+pub fn set(b: core.buffer.Buffer, p: Prop, k: u64, text: str) -> Option<Edit> {
+    if k >= p.items.len() || p.items[k].text == text { return .None }
+    let new = clean(text)
+    if p.items[k].text == new { return .None }
+    if p.kind is .List && new.is_empty() { return remove(b, p, k) }
+    let (n, from, to) = (p.items[k].line, p.items[k].start, p.items[k].end)
+    if from == to { return on_line(n, from, to, " ${fresh(new)}") }
+    let first = b.line(n).byte(from)
+    let quote: u8 = if first == '"' || first == '\'' { first } else { 0 }
+    if quote == 0 && new.is_empty() { return on_line(n, from, to, "") }
+    if p.kind is .Check && as_bool(new) is .Some(_) { return on_line(n, from, to, new) }
+    on_line(n, from, to, written(new, quote, p.form is .Flow { .. }))
+}
+
+/// A first value. Nothing says yet what kind it is, so `true` makes a checkbox.
+priv fn fresh(text: str) -> str { if as_bool(text) is .Some(_) { text.clone() } else { written(text, 0, false) } }
+
+/// Ticks a `Check`, or unticks it, in the same spelling.
+pub fn toggle(b: core.buffer.Buffer, p: Prop) -> Option<Edit> {
+    if !(p.kind is .Check) { return .None }
+    set(b, p, 0, match p.items[0].text { "true" => "false", "True" => "False", "TRUE" => "FALSE", "False" => "True", "FALSE" => "TRUE", _ => "true" })
+}
+
+/// Adds an item at the end of a `List`, written like the ones before it.
+pub fn add(b: core.buffer.Buffer, p: Prop, text: str) -> Option<Edit> {
+    let new = clean(text)
+    if !(p.kind is .List) || new.is_empty() { return .None }
+    match p.form {
+        .Bare => on_line(p.line, p.after, p.after, " [${written(new, 0, true)}]")
+        .Flow { open, .. } => {
+            let n = p.items.len()
+            if n == 0 { return on_line(p.line, open, open, written(new, 0, true)) }
+            on_line(p.line, p.items[n - 1].end, p.items[n - 1].end, ", ${written(new, 0, true)}")
+        }
+        .Block => {
+            let last = p.items.len() - 1
+            let n = p.items[last].line
+            let line = b.line(n)
+            let lead = line[..p.items[last].start]
+            on_line(n, line.len(), line.len(), "${b.eol()}$lead${written(new, 0, false)}")
+        }
+    }
+}
+
+/// Takes item `k` out of a `List`. Without its last item the list is `[]`, so it stays a list.
+pub fn remove(b: core.buffer.Buffer, p: Prop, k: u64) -> Option<Edit> {
+    if !(p.kind is .List) || k >= p.items.len() { return .None }
+    let n = p.items.len()
+    match p.form {
+        .Bare => .None
+        .Flow { open, close } => {
+            if n == 1 { on_line(p.line, open, close, "") }
+            else if k > 0 { on_line(p.line, p.items[k - 1].end, p.items[k].end, "") }
+            else { on_line(p.line, p.items[0].start, p.items[1].start, "") }
+        }
+        .Block => {
+            let gone = p.items[k].line
+            let end = at(gone, b.line(gone).len())
+            if n > 1 { return .Some(Edit { from: at(gone - 1, b.line(gone - 1).len()), to: end, text: "" }) }
+            // Comments between the name and the item stay.
+            let text = " []${b.line(p.line)[p.after..]}"
+            for i in p.line + 1..gone { text.push(b.eol_after(i - 1)); text.push(b.line(i)) }
+            .Some(Edit { from: at(p.line, p.after), to: end, text })
+        }
+    }
+}
+
+/// The line for a new property from what a person typed: `name`, or `name: value` with the value as
+/// YAML or as plain words. `.None` if that has no usable name.
+pub fn line_for(typed: str) -> Option<str> {
+    let text = clean(typed)
+    if text.is_empty() { return .None }
+    let cut = colon_of(text) ?? text.len()
+    let name = text[..cut].trim()
+    let alone = "$name:"
+    if colon_of(alone) != .Some(name.len()) || name.starts_with("---") || name.starts_with("...") || name == "<<" { return .None }
+    let value = if cut < text.len() { text[cut + 1..].trim() } else { "" }
+    if value.is_empty() { return .Some(alone) }
+    let line = "$alone $value"
+    let b = core.buffer.Buffer.from_text(line)
+    if !value.contains(" #") && !(read_one(b, 0, 1).kind is .Raw) { return .Some(line) }
+    .Some("$alone ${written(value, 0, false)}")
+}
+
+/// Adds a property after the others. `end` is as in `read`; 0 makes the two `---` lines too. `line`
+/// comes from `line_for`.
+pub fn insert(b: core.buffer.Buffer, end: u64, line: str) -> Option<Edit> {
+    let eol = b.eol()
+    if end >= 2 {
+        let last = end - 2
+        let col = b.line(last).len()
+        return on_line(last, col, col, "$eol$line")
+    }
+    // A byte order mark has to stay first, and then nothing after it counts as properties.
+    if b.line(0).starts_with("\u{FEFF}") { return .None }
+    on_line(0, 0, 0, "---$eol$line$eol---$eol")
+}

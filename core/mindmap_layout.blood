@@ -1,0 +1,109 @@
+/// Where the cards of a mind map go: columns by level, each parent beside the middle of its children.
+namespace core.mindmap
+
+@derive(Copy, Eq, Show) pub struct Spot { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// The title of a column. `count` and `color` are for boards.
+@derive(Eq, Show) pub struct Head { pub x: f64, pub label: str, pub color: str = "", pub count: u64 = 0 }
+
+/// The line from a card to one of its children.
+@derive(Copy, Eq, Show) pub struct Wire { pub from: u64, pub to: u64, pub secondary: bool }
+
+/// `spots` has one for each node, only of use for those in `shown`, which are in order of drawing.
+@derive(Eq, Show)
+pub struct Placed { pub spots: Vec<Spot>, pub shown: Vec<u64>, pub heads: Vec<Head>, pub wires: Vec<Wire>, pub right: f64, pub bottom: f64 }
+
+// How a card is laid out inside.
+pub const PAD_TOP: f64 = 14.0
+pub const PAD_LEFT: f64 = 14.0
+pub const PAD_RIGHT: f64 = 16.0
+/// Beside a title, to keep off the button that closes the branch.
+pub const PAD_BUTTON: f64 = 42.0
+pub const TITLE_SIZE: f64 = 12.0
+pub const TITLE_LINE: f64 = 16.0
+pub const SUB_SIZE: f64 = 10.5
+pub const SUB_LINE: f64 = 15.0
+pub const META_SIZE: f64 = 9.5
+pub const META_LINE: f64 = 14.0
+pub const BAR_STRIP: f64 = 20.0
+pub const TAG_STRIP: f64 = 24.0
+
+pub fn Node.title_lines(n: Node, w: f64, s: Sizes) -> Vec<str> {
+    wrap(n.title, w - PAD_LEFT - (if n.kids.is_empty() { PAD_RIGHT } else { PAD_BUTTON }), TITLE_SIZE, s.title_lines)
+}
+
+pub fn Node.sub_lines(n: Node, w: f64, s: Sizes) -> Vec<str> {
+    if n.sub.is_empty() { [] } else { wrap(n.sub, w - PAD_LEFT - PAD_RIGHT, SUB_SIZE, s.sub_lines) }
+}
+
+pub fn Node.has_bar(n: Node) -> bool { !(n.progress is .None) || !n.bars.is_empty() }
+
+priv fn one_up(k: u64) -> f64 { std.num.max(k, 1).to_f64() }
+
+/// As tall as what is on it.
+pub fn Node.height(n: Node, s: Sizes) -> f64 {
+    let h = PAD_TOP * 2.0 + one_up(n.title_lines(s.card_w, s).len()) * TITLE_LINE
+    if !n.sub.is_empty() { h += one_up(n.sub_lines(s.card_w, s).len()) * SUB_LINE }
+    if !n.meta.is_empty() { h += META_LINE }
+    if n.has_bar() { h += BAR_STRIP }
+    if !n.tags.is_empty() { h += TAG_STRIP }
+    std.f64.max(s.least_h, h)
+}
+
+/// The nodes in reading order: each root and what is under it, then those no root leads to.
+pub fn Graph.sequence(g: Graph, seen: Vec<bool>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let done: Vec<bool> = std.Vec.filled(g.nodes.len(), false)
+    if g.levels.is_empty() { return out }
+    let stack: Vec<u64> = []
+    for k in 0..g.levels[0].len() { let i = g.levels[0][g.levels[0].len() - 1 - k]; if seen[i] { stack.push(i) } }
+    while stack.try_pop() is .Some(i) {
+        if done[i] { continue }
+        done[i] = true
+        out.push(i)
+        let kids = [k for k in g.own_kids(i) if seen[k]]
+        kids.sort_by { a, b => g.nodes[a].order.cmp(g.nodes[b].order) }
+        for k in 0..kids.len() { stack.push(kids[kids.len() - 1 - k]) }
+    }
+    for row in g.levels { for i in row { if seen[i] && !done[i] { out.push(i) } } }
+    out
+}
+
+/// Lays out the nodes that are `seen` as a tree.
+pub fn Graph.place(g: Graph, c: Config, seen: Vec<bool>) -> Placed {
+    let s = c.sizes
+    let n = c.levels.len()
+    let spots: Vec<Spot> = std.Vec.filled(g.nodes.len(), Spot { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let rows: Vec<Vec<u64>> = [[] for _ in 0..n]
+    for i in g.sequence(seen) { rows[g.nodes[i].level].push(i) }
+    let bottom = s.top
+    for back in 0..n {
+        let li = n - 1 - back
+        let next = s.top
+        for i in rows[li] {
+            let h = g.nodes[i].height(s)
+            let y = next
+            let top = std.f64.INFINITY
+            let end = std.f64.NEG_INFINITY
+            for k in g.own_kids(i) {
+                if !seen[k] || g.nodes[k].level != li + 1 { continue }
+                top = std.f64.min(top, spots[k].y)
+                end = std.f64.max(end, spots[k].y + spots[k].h)
+            }
+            if top <= end { y = std.f64.max(next, (top + end) / 2.0 - h / 2.0) }
+            spots[i] = Spot { x: 40.0 + li.to_f64() * (s.card_w + s.col_gap), y, w: s.card_w, h }
+            next = y + h + s.row_gap
+        }
+        bottom = std.f64.max(bottom, next)
+    }
+    let wires: Vec<Wire> = []
+    for i in 0..g.nodes.len() {
+        if !seen[i] { continue }
+        for k in g.nodes[i].kids { if seen[k.at] { wires.push(Wire { from: i, to: k.at, secondary: k.secondary }) } }
+    }
+    let heads: Vec<Head> = []
+    for li in 0..n { if !c.levels[li].label.is_empty() { heads.push(Head { x: 40.0 + li.to_f64() * (s.card_w + s.col_gap), label: c.levels[li].label.clone() }) } }
+    let shown: Vec<u64> = []
+    for r in rows { for i in r { shown.push(i) } }
+    Placed { spots: move spots, shown: move shown, heads: move heads, wires: move wires, right: 40.0 + (n - 1).to_f64() * (s.card_w + s.col_gap) + s.card_w, bottom }
+}

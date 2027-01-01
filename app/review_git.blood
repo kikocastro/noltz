@@ -1,0 +1,468 @@
+/// Local review requests and file snapshots. Only the worker acquires the two versions.
+namespace app
+
+@derive(Eq, std.Json)
+pub struct ReviewQuery {
+    pub root: str
+    pub path: str = ""
+    pub scope: str = "working"
+    pub last: bool = false
+    pub base: str = ""
+    pub tip: str = ""
+    pub dirs: Vec<str> = []
+    pub guard: str = ""
+}
+
+@derive(Eq)
+pub struct ReviewFile {
+    pub root: str
+    pub path: str
+    pub old: str = ""
+    pub branch: str = ""
+    pub kind: str = ""
+    pub left: str = ""
+    pub right: str = ""
+    pub author: str = ""
+    pub date: str = ""
+    pub subject: str = ""
+    /// Stable checkout + comparison + path. Version changes when either side changes.
+    pub id: str = ""
+    pub version: str = ""
+    pub commit: str = ""
+    pub parent: str = ""
+    pub from_blob: str = ""
+    pub to_blob: str = ""
+    pub disk: bool = false
+    pub folder_id: Option<CheckoutId> = .None
+    pub stamp: str = ""
+    pub head: str = ""
+    pub checkout: str = ""
+    pub index: str = ""
+    pub other: str = ""
+    pub other_stamp: str = ""
+    pub other_id: str = ""
+    pub other_branch: str = ""
+    pub content: str = ""
+    pub other_content: str = ""
+    pub base_ref: str = ""
+    pub base_oid: str = ""
+    pub tip_ref: str = ""
+}
+
+struct ReviewRepo { program: str, root: str }
+
+pub struct ReviewList {
+    pub rows: Vec<ReviewFile> = []
+    pub notes: Vec<str> = []
+    priv contained: Vec<str> = []
+}
+pub struct ReviewPair { pub before: str = "", pub after: str = "", pub error: str = "" }
+
+fn git_digest(text: str) -> str { std.enc.hex_str(std.crypto.sha256(text)) }
+
+fn checkout_key(root: str) -> Option<str> needs { std.sys.Fs } {
+    let place = core.git.at(root)?
+    let a = dir_identity(root)?
+    let b = dir_identity(place.store)?
+    if (std.sys.Fs.resolve(root) ?? "") != root { return .None }
+    .Some(git_digest("$root\0${place.store}\0${a.dev}:${a.high}:${a.low}\0${b.dev}:${b.high}:${b.low}"))
+}
+
+/// A stale worktree registration can point to an unrelated clone that has
+/// replaced a removed checkout. Require reciprocal membership before using it.
+fn review_linked(program: str, root: str, other: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if root == other { return true }
+    if checkout_key(other).is_none() { return false }
+    let .Some(raw) = run_git(program, other, ["worktree", "list", "--porcelain", "-z"]) else { return false }
+    let a = false
+    let b = false
+    for tree in core.checkouts.trees(raw) {
+        if tree.root == root { a = true }
+        if tree.root == other { b = true }
+    }
+    a && b
+}
+
+priv fn resolve_review(program: str, root: str, name: str) -> Option<str> needs { std.sys.Process } {
+    if name.is_empty() || name.len() > 1024 || name.starts_with("-") || name.contains(":") ||
+        name.contains("\0") || name.contains("..") || name.contains("@{") { return .None }
+    let raw = run_git(program, root, ["rev-parse", "--verify", "--end-of-options", "${name}^{commit}"])?
+    if core.review_git.oid(raw.trim()) { .Some(raw.trim().clone()) } else { .None }
+}
+
+priv fn review_fresh(program: str, row: ReviewFile) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if row.folder_id.is_some() {
+        return row.folder_id == dir_identity(row.root) && (std.sys.Fs.resolve(row.root) ?? "") == row.root &&
+            review_safe(row.root, row.path) && review_stamp("${row.root}/${row.path}") == row.stamp
+    }
+    if program.is_empty() || row.checkout.is_empty() || (checkout_key(row.root) ?? "") != row.checkout { return false }
+    let .Some(place) = core.git.at(row.root) else { return false }
+    if branch_at(place.store) != row.branch || !row.index.is_empty() && review_stamp("${place.store}/index") != row.index { return false }
+    if row.disk && (!review_safe(row.root, row.path) || review_stamp("${row.root}/${row.path}") != row.stamp) { return false }
+    if !row.other.is_empty() && ((checkout_key(row.other) ?? "") != row.other_id || !review_safe(row.other, row.path) ||
+        review_stamp("${row.other}/${row.path}") != row.other_stamp) { return false }
+    if !row.other.is_empty() {
+        let .Some(other) = core.git.at(row.other) else { return false }
+        if branch_at(other.store) != row.other_branch { return false }
+    }
+    if !row.base_ref.is_empty() && resolve_review(program, row.root, row.base_ref) != .Some(row.base_oid.clone()) { return false }
+    if !row.tip_ref.is_empty() && resolve_review(program, row.root, row.tip_ref) != .Some(row.commit.clone()) { return false }
+    if !row.head.is_empty() && (resolve_review(program, row.root, "HEAD") ?? "unborn") != row.head { return false }
+    true
+}
+
+pub fn review_current(row: ReviewFile) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let git = if row.folder_id.is_some() { "" } else { find_git() ?? "" }
+    if !review_fresh(git, row) { return false }
+    if row.disk && disk_digest(row.root, row.path, row.stamp) != row.content { return false }
+    row.other.is_empty() || disk_digest(row.other, row.path, row.other_stamp) == row.other_content
+}
+
+priv fn blob_text(program: str, root: str, oid: str) -> Option<str> needs { std.sys.Process } {
+    if oid.is_empty() { return .Some("") }
+    if !core.review_git.oid(oid) { return .None }
+    run_git(program, root, ["cat-file", "blob", oid.clone()], core.vault.PREVIEW_BYTES)
+}
+
+priv fn disk_text(root: str, path: str, stamp: str) -> Option<str> needs { std.sys.Fs } {
+    if stamp == "missing" { return .Some("") }
+    let full = "$root/$path"
+    if !review_safe(root, path) || (std.sys.Fs.resolve(full) ?? "") != full { return .None }
+    let raw = (try std.sys.Fs.read_regular_bounded_nofollow(full, core.vault.PREVIEW_BYTES)).ok()?
+    (try std.bytes.Bytes.into_str(move raw)).ok()
+}
+
+/// Review marks follow bytes, even on filesystems with coarse timestamps. The
+/// stamp is still checked independently to detect replacement during a read.
+priv fn disk_digest(root: str, path: str, stamp: str) -> str needs { std.sys.Fs } {
+    if stamp == "missing" { return "missing" }
+    if disk_text(root, path, stamp) is .Some(text) { return std.enc.hex_32(std.hash.blake3(text)) }
+    "unavailable:$stamp"
+}
+
+priv fn review_text_ok(text: str) -> bool {
+    let bytes: [u8] = text
+    let row: u64 = 0
+    let lines: u64 = 1
+    for b in bytes {
+        if b == 0 { return false }
+        if b == '\n' { lines += 1; row = 0 } else { row += 1 }
+        if row > 131_072 || lines > 65_536 { return false }
+    }
+    true
+}
+
+pub fn review_pair(program: Option<str>, row: ReviewFile) -> ReviewPair needs { std.sys.Fs, std.sys.Process } {
+    let git = program ?? ""
+    if git.is_empty() && row.folder_id.is_none() { return ReviewPair { error: "Local Git unavailable" } }
+    let stale = ReviewPair { error: "This checkout or file changed. Refresh to compare again." }
+    if !review_fresh(git, row) { return stale }
+    if row.kind == "Conflict" && (!row.disk || row.left == "Index") { return ReviewPair { error: "Unresolved index stages. Open Working to see the conflict on disk." } }
+    let a = if !row.other.is_empty() { disk_text(row.other, row.path, row.other_stamp) } else { blob_text(git, row.root, row.from_blob) }
+    let b = if row.disk { disk_text(row.root, row.path, row.stamp) } else { blob_text(git, row.root, row.to_blob) }
+    if !review_fresh(git, row) { return stale }
+    if a is .Some(before) && b is .Some(after) && review_text_ok(before) && review_text_ok(after) {
+        if row.disk && row.stamp != "missing" && std.enc.hex_32(std.hash.blake3(after)) != row.content { return stale }
+        if !row.other.is_empty() && row.other_stamp != "missing" && std.enc.hex_32(std.hash.blake3(before)) != row.other_content { return stale }
+        return ReviewPair { before: before.clone(), after: after.clone() }
+    }
+    ReviewPair { error: "Binary, unsafe or unavailable file, or text beyond the 2 MiB / 65k line preview limit." }
+}
+
+priv fn ReviewRepo.history(repo: ReviewRepo, tip: str, scope: str, file: str) -> Option<Vec<core.review_git.Delta>> needs { std.sys.Process } {
+    let args: Vec<str> = ["log", "--raw", "--root", "--no-notes", "--no-decorate", "--no-abbrev", "--no-textconv", "--no-ext-diff", "--ignore-submodules=all",
+        "--diff-merges=first-parent", "-M", "-z", "--format=%H%x00%P%x00%an%x00%cs%x00%s", if scope == "commit" { "-1" } else { "-201" }]
+    match scope {
+        "today" => args.push("--since=midnight")
+        "yesterday" => { args.push("--since=yesterday.midnight"); args.push("--until=yesterday.23:59:59") }
+        "week" => args.push("--since=7.days.ago")
+        "history" => if !file.is_empty() { args.push("--follow") }
+        _ => {}
+    }
+    args.push(tip.clone())
+    args.push("--")
+    if !file.is_empty() && scope == "history" { args.push(file.clone()) }
+    let raw = run_git(repo.program, repo.root, args)?
+    core.review_git.deltas(raw, true)
+}
+
+fn review_short(sha: str) -> str { if sha.len() < 8 { "Empty" } else { sha[..8].clone() } }
+
+priv fn review_base(program: str, root: str, name: str) -> Option<(str, str)> needs { std.sys.Process } {
+    if !name.is_empty() { return .Some((name.clone(), resolve_review(program, root, name)?)) }
+    for candidate in ["main", "master", "origin/HEAD"] {
+        if resolve_review(program, root, candidate) is .Some(oid) { return .Some((candidate.clone(), oid.clone())) }
+    }
+    .None
+}
+
+priv fn review_deltas(program: str, tree: core.checkouts.Tree, home: core.checkouts.Tree, q: ReviewQuery, file: str, mut row: ReviewFile) -> Option<Vec<core.review_git.Delta>> needs { std.sys.Fs, std.sys.Process } {
+    let root = tree.root
+    let repo = ReviewRepo { program: program.clone(), root: root.clone() }
+    let scope = q.scope
+    let place = core.git.at(root)?
+    let head = core.review_git.nonzero(tree.revision)
+    row.head = if head.is_empty() { "unborn" } else { head.clone() }
+    row.branch = tree.branch.clone()
+    row.checkout = checkout_key(root)?
+    if branch_at(place.store) != row.branch { return .None }
+    if scope == "checkout" {
+        if file.is_empty() || !review_safe(root, file) { return .None }
+        row.disk = true
+        // The Worktrees reader can hand us the matching subfolder of a checkout.
+        // Match it exactly. Do not silently drop the folder prefix.
+        let requested = review_canonical(q.base)
+        if core.checkouts.within("/", requested).is_none() || (std.sys.Fs.resolve(requested) ?? "") != requested { return .None }
+        let (place, prefix) = core.git.around(requested)?
+        let other = place.top.clone()
+        if other == root || !file.starts_with(prefix) || !review_safe(other, file) { return .None }
+        let raw = run_git(program, root, ["worktree", "list", "--porcelain", "-z"])?
+        for t in core.checkouts.trees(raw) {
+            if t.root == other && review_linked(program, root, other) {
+                row.other = other.clone()
+                row.other_id = checkout_key(other)?
+                row.other_stamp = review_stamp("$other/$file")
+                row.other_branch = t.branch.clone()
+                row.other_content = disk_digest(other, file, row.other_stamp)
+                row.left = "Disk · ${t.branch}"
+                row.right = "Disk · ${row.branch}"
+                break
+            }
+        }
+        if row.other.is_empty() { return .None }
+        return .Some([core.review_git.Delta { path: file.clone(), kind: .Modified }])
+    }
+    if scope == "working" || scope == "since" || scope == "tree" || scope == "worktrees" || scope == "staged" || scope == "unstaged" {
+        row.index = review_stamp("${place.store}/index")
+        let base = head.clone()
+        row.left = if head.is_empty() { "No commits" } else { "HEAD · ${review_short(head)}" }
+        if scope == "since" {
+            if !q.guard.is_empty() && q.guard != "${row.checkout}:${row.branch}" { return .None }
+            // Check the saved commit against the actual local HEAD, never a new merge base.
+            if head.is_empty() || !core.review_git.oid(q.base) || resolve_review(program, root, q.base) != .Some(q.base.clone()) ||
+               run_git(program, root, ["merge-base", "--is-ancestor", q.base.clone(), head.clone()]).is_none() { return .None }
+            base = q.base.clone()
+            let label = if q.last { "Last review" } else { "Checkpoint" }
+            row.left = "$label · ${review_short(base)}"
+        }
+        if (scope == "worktrees" || scope == "tree") && home.root != root && !head.is_empty() && !core.review_git.nonzero(home.revision).is_empty() {
+            let result = run_git(program, root, ["merge-base", home.revision.clone(), head.clone()])?
+            if !core.review_git.oid(result.trim()) { return .None }
+            base = result.trim().clone()
+            if home.branch != review_short(home.revision) {
+                row.base_ref = "refs/heads/${home.branch}"
+                row.base_oid = home.revision.clone()
+            }
+            row.left = "Fork · ${home.branch} · ${review_short(base)}"
+        }
+        if scope == "unstaged" { row.left = "Index" }
+        row.parent = base.clone()
+        row.disk = scope != "staged"
+        row.right = if row.disk { "Disk · ${tree.branch}" } else { "Index" }
+        return repo.local_deltas(scope, base, file)
+    }
+    let name = if q.tip.is_empty() { "HEAD" } else { q.tip.clone() }
+    let tip = resolve_review(program, root, name)?
+    if scope == "branch" || scope == "tips" {
+        let (branch, id) = review_base(program, root, q.base)?
+        row.base_ref = branch.clone()
+        row.base_oid = id.clone()
+        row.tip_ref = name.clone()
+        row.commit = tip.clone()
+        let base = id.clone()
+        if scope == "branch" {
+            let result = run_git(program, root, ["merge-base", id, tip.clone()])?
+            if !core.review_git.oid(result.trim()) { return .None }
+            base = result.trim().clone()
+            let label = if branch == "HEAD" { tree.branch.clone() } else { std.text.strip_prefix(branch, "refs/heads/") ?? branch.clone() }
+            row.left = "Fork · $label · ${review_short(base)}"
+        } else { row.left = "$branch · ${review_short(base)}" }
+        row.parent = base.clone()
+        let label = std.text.strip_prefix(name, "refs/heads/") ?? name.clone()
+        row.right = "$label · ${review_short(tip)}"
+        let raw = run_git(program, root, ["diff-tree", "-r", "--raw", "--no-abbrev", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "-M", "-z", base, tip, "--"])?
+        return core.review_git.deltas(raw, false)
+    }
+    if scope == "commit" || scope == "today" || scope == "yesterday" || scope == "week" || scope == "history" {
+        if scope == "commit" { row.tip_ref = name.clone() }
+        return repo.history(tip, scope, file)
+    }
+    .None
+}
+
+priv fn review_collect(mut result: ReviewList, program: str, tree: core.checkouts.Tree, home: core.checkouts.Tree, q: ReviewQuery, file: str, inside: str) needs { std.sys.Process, std.sys.Fs } {
+    let model = ReviewFile { root: tree.root.clone(), path: "" }
+    let .Some(rows) = review_deltas(program, tree, home, q, file, mut model) else {
+        let why = match q.scope {
+            "branch" | "tips" | "commit" => "Local revision or merge base unavailable"
+            "checkout" => "Select a linked worktree by its absolute root"
+            "since" => "Checkpoint unavailable or history rewritten. Compare two revisions explicitly."
+            _ => "Git data unavailable, oversized or timed out"
+        }
+        result.notes.push("$why · ${tree.root}")
+        return
+    }
+    // Containment is an ancestry fact about the selected *local* commits.
+    // It neither implies a remote merge nor says anything about uncommitted edits.
+    if (q.scope == "worktrees" || q.scope == "tree") && home.root != tree.root && model.head == model.parent {
+        result.contained.push("${tree.branch} ${review_short(model.head)} already in local ${home.branch}")
+    }
+    if q.scope == "branch" && model.parent == model.commit {
+        result.contained.push("${model.tip_ref} ${review_short(model.commit)} already in local ${model.base_ref}")
+    }
+    let shallow = if q.scope == "history" || q.scope == "today" || q.scope == "yesterday" || q.scope == "week" || q.scope == "commit" {
+        run_git(program, tree.root, ["rev-parse", "--is-shallow-repository"]) == .Some("true\n")
+    } else { false }
+    if shallow { result.notes.push("Shallow history. Commits without a local parent are omitted.") }
+    let seen: Set<str> = Set.new()
+    let started = std.perf.now_ns()
+    // A saved HEAD and the ordinary local view share a mark only for
+    // the same checkout, branch, path and exact file pair.
+    let automatic = q.last && q.scope == "since"
+    let scope = if automatic { "working" } else { q.scope.clone() }
+    let base = if automatic { "" } else { q.base.clone() }
+    for delta in rows {
+        if std.perf.now_ns() - started > GIT_TIMEOUT_NS { result.notes.push("Slow disk. Partial file list."); break }
+        if shallow && delta.rev.parent.is_empty() { continue }
+        if !delta.rev.sha.is_empty() && seen.insert(delta.rev.sha.clone()) && seen.len() > 200 { result.notes.push("Only the newest 200 commits are listed."); break }
+        if !inside.is_empty() && !delta.path.starts_with(inside) && !delta.old.starts_with(inside) { continue }
+        if !file.is_empty() && q.scope != "history" && delta.path != file && delta.old != file { continue }
+        if result.rows.len() >= 10_000 { result.notes.push("Showing the first 10,000 changes."); return }
+        let row = model.clone()
+        row.path = delta.path.clone()
+        row.old = delta.old.clone()
+        row.kind = match delta.kind { .Conflict => "Conflict", .Untracked => "Untracked", _ => delta.kind.name() }
+        if delta.unchanged { row.kind = "Unchanged" }
+        row.from_blob = delta.before.clone()
+        row.to_blob = delta.after.clone()
+        if row.disk {
+            if !review_safe(row.root, row.path) { result.notes.push("Unsafe path skipped"); continue }
+            row.stamp = review_stamp("${row.root}/${row.path}")
+            row.content = disk_digest(row.root, row.path, row.stamp)
+            if row.stamp == "missing" && row.kind != "Deleted" && row.kind != "Conflict" && row.other.is_empty() {
+                result.notes.push("A file disappeared. Refresh the list.")
+                continue
+            }
+        }
+        if !delta.rev.sha.is_empty() {
+            row.commit = delta.rev.sha.clone()
+            row.parent = delta.rev.parent.clone()
+            row.author = delta.rev.author.clone()
+            row.date = delta.rev.date.clone()
+            row.subject = delta.rev.subject.clone()
+            row.left = if row.parent.is_empty() { "Empty" } else { "Commit · ${review_short(row.parent)}" }
+            row.right = "Commit · ${review_short(row.commit)}"
+        }
+        if !delta.mode.is_empty() { row.subject = "${delta.mode}  ${row.subject}" }
+        let history = if delta.rev.sha.is_empty() { "" } else { delta.rev.sha.clone() }
+        row.id = git_digest("${row.checkout}\0${row.branch}\0$scope\0$base\0${q.tip}\0${row.other_id}\0$history\0${row.path}")
+        row.version = git_digest("${row.old}\0${row.from_blob}\0${row.to_blob}\0${row.content}\0${row.other_content}\0${row.kind}\0${delta.mode}")
+        result.rows.push(move row)
+    }
+}
+
+fn review_canonical(path: str) -> str {
+    if path.starts_with("/tmp/") || path.starts_with("/var/") { "/private$path" } else { path.clone() }
+}
+
+/// Only compare identical repository-relative paths within one worktree family.
+/// This signals a second editor, never a claim that two lines actually conflict.
+priv fn review_overlaps(mut result: ReviewList, start: u64) {
+    let counts: Map<str, u64> = Map.new()
+    for i in start..result.rows.len() {
+        let path = result.rows[i].path
+        let n = counts.get_cloned(path) ?? 0
+        counts.insert(path.clone(), n + 1)
+    }
+    for i in start..result.rows.len() {
+        let n = counts.get_cloned(result.rows[i].path) ?? 0
+        if n < 2 { continue }
+        let subject = result.rows[i].subject.clone()
+        result.rows[i].subject = "Overlap · same path changed in $n checkouts  $subject"
+    }
+}
+
+/// A buffer comparison reads its own file directly. Neither a Git executable
+/// nor a repository (or even a valid Git configuration) is required.
+priv fn editor_disk(file: str) -> Option<ReviewFile> needs { std.sys.Fs } {
+    if !file.starts_with("/") || !core.review_git.safe_path(file[1..]) { return .None }
+    let parent = (try std.path.parent(file)).ok()?
+    let root = parent.clone()
+    let branch = "Local file"
+    if core.git.around(parent) is .Some(loc) {
+        let name = branch_at(loc.0.store)
+        if !name.is_empty() {
+            root = loc.0.top.clone()
+            branch = name.clone()
+        }
+    }
+    let path = core.checkouts.within(root, file)?
+    let identity = dir_identity(root)?
+    if !review_safe(root, path) || (std.sys.Fs.resolve(file) ?? "") != file { return .None }
+    let stamp = review_stamp(file)
+    if stamp == "missing" { return .None }
+    let content = disk_digest(root, path, stamp)
+    let id = git_digest("disk\0$file\0${identity.dev}:${identity.high}:${identity.low}")
+    .Some(ReviewFile {
+        root, path, branch, left: "Disk", right: "Unsaved editor", kind: "Buffer"
+        disk: true, folder_id: .Some(identity), stamp, id, version: content.clone(), content
+    })
+}
+
+pub fn review_list(program: Option<str>, q: ReviewQuery) -> ReviewList needs { std.sys.Fs, std.sys.Process } {
+    let path = review_canonical(q.path)
+    if q.scope == "disk" {
+        let .Some(row) = editor_disk(path) else { return ReviewList { notes: ["The editor's disk file is unavailable."] } }
+        return ReviewList { rows: [row.clone()] }
+    }
+    let .Some(git) = program else { return ReviewList { notes: ["Local Git unavailable"] } }
+    let root = if path.is_empty() { review_canonical(q.root) } else { std.path.parent(path) ?? "" }
+    if core.checkouts.within("/", root).is_none() { return ReviewList { notes: ["Use an absolute local path."] } }
+    let projects: Vec<(core.git.Place, str)> = []
+    if core.git.around(root) is .Some(place) { projects.push(place.clone()) }
+    if q.scope == "since" {
+        if projects.is_empty() || projects[0].0.top != review_canonical(q.root) { return ReviewList { notes: ["Checkpoint checkout unavailable. Select a repository again."] } }
+    } else if q.guard.is_empty() && path.is_empty() && (std.sys.Fs.resolve(root) ?? "") == root {
+        for dir in q.dirs {
+            if !core.review_git.safe_path(dir) { continue }
+            let at = "$root/$dir"
+            if core.git.at(at) is .Some(place) { projects.push((place.clone(), "")) }
+        }
+    }
+    if projects.is_empty() { return ReviewList { notes: ["No local Git repository here."] } }
+    let result = ReviewList {}
+    let started = std.perf.now_ns()
+    let seen: Set<str> = Set.new()
+    for (place, prefix) in projects {
+        let root = place.top
+        if std.perf.now_ns() - started > GIT_TIMEOUT_NS { result.notes.push("Slow response. Partial repository list."); break }
+        let file = if path.is_empty() { "" } else { core.checkouts.within(root, path) ?? "" }
+        if !path.is_empty() && !core.review_git.safe_path(file) { result.notes.push("File outside the checkout."); continue }
+        if checkout_key(root).is_none() { result.notes.push("Checkout unavailable · $root"); continue }
+        let .Some(raw) = run_git(git, root, ["worktree", "list", "--porcelain", "-z"]) else { result.notes.push("Git unavailable · $root"); continue }
+        let trees = core.checkouts.trees(raw)
+        let home = core.checkouts.Tree {}
+        for tree in trees { if tree.root == root { home = tree.clone(); break } }
+        if home.root.is_empty() { result.notes.push("Missing checkout · $root"); continue }
+        let start = result.rows.len()
+        let inside = if path.is_empty() { prefix.clone() } else { "" }
+        for tree in trees {
+            if q.scope == "tree" {
+                if tree.root != q.base { continue }
+            } else if tree.root != root && q.scope != "worktrees" { continue }
+            if !seen.insert(tree.root.clone()) { continue }
+            if q.scope != "since" && !q.guard.is_empty() && (choice_guard(home, tree) ?? "") != q.guard {
+                result.notes.push("Checkout changed. Choose a comparison again.")
+                continue
+            }
+            if result.rows.len() >= 10_000 { result.notes.push("Showing the first 10,000 changes."); return result }
+            if std.perf.now_ns() - started > GIT_TIMEOUT_NS { result.notes.push("Slow response. Partial worktree list."); return result }
+            if !review_linked(git, root, tree.root) { result.notes.push("Removed or replaced checkout · ${tree.root}"); continue }
+            review_collect(mut result, git, tree, home, q, file, inside)
+        }
+        if q.scope == "tree" && !seen.contains(q.base) { result.notes.push("Worktree unavailable. Choose a comparison again.") }
+        if q.scope == "worktrees" { review_overlaps(mut result, start) }
+    }
+    if !result.contained.is_empty() { result.notes.push(std.text.join(result.contained, " · ")) }
+    result
+}

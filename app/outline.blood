@@ -1,0 +1,33 @@
+/// The outline panel: the headings of the note in use, to filter and jump to.
+namespace app
+
+/// Lists the headings that match the query, in the order of the note. Picks the one the caret is
+/// under, or the best match once something is typed.
+pub fn State.offer_headings(mut s: State, mut out: Vec<Item>) {
+    if !s.has_doc() { return }
+    let all = core.outline.headings(s.docs[s.cur].buf)
+    if all.is_empty() {
+        out.push(Item { label: "No headings in this note", detail: "", to: .Info })
+        return
+    }
+    let top: u8 = 6
+    for h in all { top = std.num.min(top, h.level) }
+    let q = core.vault.bare(s.query.trim())
+    let best = core.outline.at(all, s.docs[s.cur].buf.sel.head.line)
+    let shown: Vec<bool> = [q.is_empty() for _ in all]
+    if !q.is_empty() {
+        best = .None
+        let names = [core.vault.bare(h.text) for h in all]
+        let m = fuzzy.Matcher.new(.Smart)
+        for r in m.rank_lines(q, names, names.len(), .Fuzzy) {
+            if best is .None { best = .Some(r.index) }
+            shown[r.index] = true
+        }
+    }
+    for i in 0..all.len() {
+        if !shown[i] { continue }
+        if best == .Some(i) { s.pick = out.len() }
+        let label = if all[i].text.is_empty() { "Empty heading" } else { all[i].text.clone() }
+        out.push(Item { label, detail: "H${all[i].level}", depth: (all[i].level - top).to_u64(), to: .Heading(all[i].line) })
+    }
+}
