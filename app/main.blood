@@ -95,6 +95,7 @@ priv fn run_loop(move s: State, jobs: std.sync.Channel<Job>, done: std.sync.Chan
             let _ = r.send(mut s, .Main, .Draft(move file)) { mut s, move m, mut cmds => s.update(move m, mut cmds) }
             r.invalidate(.Main)
         }
+        MacWindow.free_close_keys()
         let pinch = MacWindow.take_pinch()
         if pinch != 0.0 && s.pinch(1.0 + pinch) { r.invalidate(Win.Main) }
         if r.window(Win.Main) is .Some(info) && info.w > 0.0 {

@@ -112,3 +112,73 @@ fn Rig.page(r: Rig) -> ui.Rect { r.w.rect_of(r.a.s.page_id()) ?? ui.Rect { x: 0.
 fn Rig.head(r: Rig) -> core.buffer.Pos { r.a.s.docs[r.a.s.cur].buf.sel.head }
 
 fn Rig.text(r: Rig) -> str { r.a.s.docs[r.a.s.cur].buf.text() }
+
+test "a crowded tab bar keeps names, lists the rest and shows the side panel from its button" {
+    provide { Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try t.close()).ok() }
+        for k in 0..12 { std.sys.write_text("${t.path()}/Crowd $k.md", "# Crowd $k\n")? }
+        let r = Rig.open(t.path())?
+        for k in 0..12 { r.apply(.OpenAside { path: "Crowd $k.md", split: false }) }
+        r.frames(2)
+        let pane = r.a.s.focus
+        let all = r.a.s.tabs(pane).len()
+        let shown = r.a.s.bar_tabs(pane)
+        assert shown.len() > 1 && shown.len() < all && shown.contains(r.a.s.cur)
+        let bar = ui.key("root").child("main").child("panes").child("c${r.a.s.cols[0].id}").child("p$pane").child("tabs")
+        for i in shown {
+            let assert .Some(at) = r.w.rect_of(bar.child(r.a.s.docs[i].path))
+            assert at.w >= 90.0
+        }
+        let (x, y) = middle(r.w.rect_of(bar.child("earlier")))
+        r.click(x, y)
+        assert r.a.s.panel is .Tabs && r.a.s.items.len() == all
+        let first = r.a.s.tabs(pane)[0]
+        r.a.s.pick = 0
+        r.key(.Enter, ui.Mods {})
+        assert r.a.s.panel is .None && r.a.s.cur == first && r.a.s.bar_tabs(pane).contains(first)
+        let open = r.a.s.aside
+        let (ax, ay) = middle(r.w.rect_of(bar.child("sidebar.right")))
+        r.click(ax, ay)
+        assert r.a.s.aside != open
+        r.sh.close()
+    }
+}
+
+test "a folder is deleted with all in it, and comes back with ⌥⌘Z" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try dir.close()).ok() }
+        let root = "${dir.path()}/v"
+        let r = Rig.open(root)?
+        std.sys.write_text("$root/Pasta/raw.bin", "x")?
+        std.sys.write_text("$root/Three.md", "see [[Ação]]\n")?
+        r.a.s.disk_changed()
+        r.a.s.visit("Pasta/Ação.md", .None)
+        r.a.s.toggle_pin("Pasta/")
+        r.a.s.act(.Folder("Pasta/"), .DeleteFolder)
+        assert r.a.s.panel is .Trash && r.a.s.items[0].label == "Delete folder “Pasta”" && r.a.s.items[0].detail == "1 note and 1 other file. Breaks links on 1 line"
+        r.a.s.accept()
+        assert !std.sys.Fs.exists("$root/Pasta")?
+        assert r.a.s.vault.find("Pasta/Ação.md") is .None && r.a.s.tab_with("Pasta/Ação.md") is .None && !r.a.s.places.pins.contains("Pasta/")
+        r.a.s.undo_file()
+        assert std.sys.Fs.read_text("$root/Pasta/Ação.md")? == "Coração\n" && std.sys.Fs.read_text("$root/Pasta/raw.bin")? == "x"
+        assert r.a.s.tab_with("Pasta/Ação.md") is .Some(_) && r.a.s.places.pins.contains("Pasta/")
+    }
+}
+
+test "a folder that is back again is not written over, and the vault and hidden folders are never deleted" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "noltz")?
+        defer { let _ = (try dir.close()).ok() }
+        let root = "${dir.path()}/v"
+        let r = Rig.open(root)?
+        std.sys.Fs.make_dir_all("$root/.hidden")?
+        for bad in ["", "/", ".hidden/", "../v/", "Pasta", "Gone/"] { assert (try r.a.s.vault.mark_folder(bad)).is_err() }
+        r.a.s.act(.Folder("Pasta/"), .DeleteFolder)
+        r.a.s.accept()
+        std.sys.Fs.make_dir_all("$root/Pasta")?
+        r.a.s.undo_file()
+        assert !std.sys.Fs.exists("$root/Pasta/Ação.md")? && r.a.s.toast.starts_with("Not put back")
+    }
+}

@@ -21,7 +21,7 @@ export function toast(message, duration = 4300, action) {
 }
 
 // Values belong to the caller. Never derive a path or action from the label.
-export function choose(title, detail, choices, initial, field = 'Copy name') {
+export function choose(title, detail, choices, initial, field = 'Copy name', type = 'text') {
     return new Promise(resolve => {
         const sheet = $('sheet')
         $('sheetTitle').textContent = title
@@ -32,6 +32,7 @@ export function choose(title, detail, choices, initial, field = 'Copy name') {
         let result = null
         if (initial !== undefined) {
             input = element('input')
+            input.type = type
             input.value = initial
             input.setAttribute('aria-label', field)
             input.onkeydown = e => {

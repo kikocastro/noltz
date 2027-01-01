@@ -86,6 +86,7 @@ h2 { font-size: 1.48rem; font-weight: 660; letter-spacing: -.035em; overflow-wra
 .row { display: flex; align-items: center; border-bottom: 1px solid var(--line) }
 .more { color: var(--dim); flex-shrink: 0; margin-right: -14px; padding: 0 }
 .more .icon { stroke-width: 3 }
+.row .folder { width: auto; flex: 1; min-width: 0; border-bottom: 0 }
 .entry {
     flex: 1; min-width: 0; padding: 16px 0; border-radius: 0; text-align: left;
     display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 5px 12px; align-items: baseline
@@ -156,10 +157,10 @@ h2 { font-size: 1.48rem; font-weight: 660; letter-spacing: -.035em; overflow-wra
 .tag { color: var(--accent) }
 .bullet, .ordered, .task { display: flex; gap: 9px }
 .marker { color: var(--accent); min-width: 1.1em }
-.task button, .prop button { flex-shrink: 0; width: 44px; margin: -4px -7px -4px -12px; min-height: 44px; align-self: flex-start }
-.task button::before, .prop button::before { content: ''; width: 18px; height: 18px; border: 2px solid var(--dim); border-radius: 6px }
-.task button[aria-checked=true]::before, .prop button[aria-checked=true]::before { content: '✓'; color: var(--action); background: var(--accent); border-color: var(--accent); font-weight: bold; line-height: 18px }
-.task button:disabled, .prop button:disabled { opacity: 1 }
+.task button, .prop button[role=checkbox] { flex-shrink: 0; width: 44px; margin: -4px -7px -4px -12px; min-height: 44px; align-self: flex-start }
+.task button::before, .prop button[role=checkbox]::before { content: ''; width: 18px; height: 18px; border: 2px solid var(--dim); border-radius: 6px }
+.task button[aria-checked=true]::before, .prop button[role=checkbox][aria-checked=true]::before { content: '✓'; color: var(--action); background: var(--accent); border-color: var(--accent); font-weight: bold; line-height: 18px }
+.task button:disabled, .prop button[role=checkbox]:disabled { opacity: 1 }
 .task > span { padding-block: 4px; min-width: 0 }
 #reader .props { white-space: normal; font-size: .9em; line-height: 1.5; margin: 0 0 1.2em; padding-bottom: 6px; border-bottom: 1px solid var(--line) }
 .props summary { color: var(--dim); min-height: 40px; align-content: center; cursor: pointer }
@@ -167,6 +168,12 @@ h2 { font-size: 1.48rem; font-weight: 660; letter-spacing: -.035em; overflow-wra
 .prop-name { color: var(--dim) }
 .prop-value { grid-column: 2; min-width: 0 }
 .prop .chip { display: inline-block; max-width: 100%; background: var(--wash); border-radius: 8px; padding: 1px 9px; margin: 0 6px 6px 0 }
+/* Editable properties: the name and each value are their own targets. */
+.prop button.prop-name { grid-column: 1; justify-content: flex-start; align-self: start; min-height: 32px; padding: 0; text-align: left; overflow-wrap: anywhere }
+.prop .prop-value button:not([role=checkbox]) { justify-content: flex-start; min-height: 32px; padding: 0; text-align: left; overflow-wrap: anywhere }
+.prop .chip button.drop { min-width: 32px; margin: 0 -8px 0 2px; color: var(--dim); text-align: center }
+.prop button.add { min-width: 44px; color: var(--accent); text-align: center }
+.new-prop { justify-content: flex-start; min-height: 40px; padding: 0; color: var(--accent); text-align: left }
 .prop.raw .prop-value { white-space: pre-wrap; font: .9em/1.5 ui-monospace, monospace }
 #compose { flex: 1 }
 #title { font-size: 1.67rem; font-weight: 620; letter-spacing: -.03em; padding: 20px var(--pad) 8px }

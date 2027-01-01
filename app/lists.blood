@@ -380,7 +380,8 @@ pub fn State.run_at(mut s: State, c: Cmd, at: Option<str>) needs { ui.WindowHost
     let .Some(a) = c.on_notes() else { return s.run(c) }
     if s.vault.read_only && a.writes() { return s.say(READ_ONLY, true) }
     let t: Thing = if folder { .Folder(path) } else { .Note(path) }
-    if folder && !(a is .Finder) { return s.say("That is a folder. This works on notes.", false) }
+    let a = if folder && a is .Trash { Action.DeleteFolder } else { a }
+    if folder && !(a is .Finder | .DeleteFolder) { return s.say("That is a folder. This works on notes.", false) }
     if s.can(t, a) { s.act(t, a) } else { s.say(if a is .OpenBeside { "There is no room for another pane" } else { "This note is no longer on disk" }, false) }
 }
 

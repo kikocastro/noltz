@@ -73,6 +73,15 @@ pub fn State.fill_items(mut s: State) {
         .AddProp => s.offer_prop(mut out)
         .Spaces | .WhichSpace | .NameSpace | .DropSpace | .FindSpace => s.offer_spaces(mut out)
         .Outline => s.offer_headings(mut out)
+        .Tabs => {
+            let q = core.vault.bare(s.query.trim())
+            for i in s.tabs(s.focus) {
+                let path = s.docs[i].path
+                if !core.vault.bare(path).contains(q) { continue }
+                if i == s.cur { s.pick = out.len() }
+                out.push(Item { label: s.tab_name(i), detail: if s.docs[i].dirty() { "Unsaved • ${folder_of(path)}" } else { folder_of(path) }, to: .Tab(s.docs[i].id) })
+            }
+        }
         .Safety => out = s.safety.rows.clone()
         .Settings => {
             let d = s.daily
@@ -88,13 +97,14 @@ pub fn State.fill_items(mut s: State) {
             }
         }
         .Review => { if s.plan is .Some(plan) { s.list_changes(plan, mut out) } }
+        .Trash if s.subject.ends_with("/") => s.list_folder_loss(mut out)
         .Trash => {
             let title = s.title_of(s.subject)
             let links = if s.vault.find(s.subject) is .Some(id) { s.vault.backlinks(id) } else { [] }
             // Its links to itself go with it.
             links.retain { l => s.vault.notes[l.note.to_u64()].path != s.subject }
             let detail = if links.is_empty() { "" } else { "Breaks links on ${count(links.len(), "line")}" }
-            out.push(Item { label: "Move “$title” to Trash", detail, to: .Confirm })
+            out.push(Item { label: "Delete “$title”", detail, to: .Confirm })
             for l in links {
                 out.push(Item { label: l.text.trim().clone(), detail: "${s.vault.notes[l.note.to_u64()].title}, line ${l.line + 1}", to: .Info })
             }
@@ -102,6 +112,24 @@ pub fn State.fill_items(mut s: State) {
         _ => {}
     }
     s.items = move out
+}
+
+/// What deleting the folder `s.subject` takes with it, then each link from outside that it breaks.
+priv fn State.list_folder_loss(s: State, mut out: Vec<Item>) {
+    let folder = s.subject.clone()
+    let .Some(m) = s.doomed.clone() else { return out.push(Item { label: "This folder can't be deleted", detail: "", to: .Info }) }
+    let links: Vec<(str, core.vault.Backlink)> = []
+    for i in 0..s.vault.notes.len() {
+        if !s.vault.notes[i].path.starts_with(folder) { continue }
+        for l in s.vault.backlinks(i.to_u32()) {
+            if !s.vault.notes[l.note.to_u64()].path.starts_with(folder) { links.push((s.vault.notes[l.note.to_u64()].title.clone(), l.clone())) }
+        }
+    }
+    let inside = if m.others == 0 { count(m.notes, "note") } else { "${count(m.notes, "note")} and ${count(m.others, "other file")}" }
+    let detail = if links.is_empty() { inside.clone() } else { "$inside. Breaks links on ${count(links.len(), "line")}" }
+    let name = std.text.strip_suffix(folder, "/") ?? folder
+    out.push(Item { label: "Delete folder “$name”", detail, to: .Confirm })
+    for (title, l) in links { out.push(Item { label: l.text.trim().clone(), detail: "$title, line ${l.line + 1}", to: .Info }) }
 }
 
 /// What confirming `plan` does, then each link as it is and as it will be.
@@ -132,6 +160,7 @@ fn State.accept(mut s: State) needs { ui.WindowHost, std.sys.Fs, std.sys.Process
         .Note(_) => s.visit(dest, .None)
         .Line { line, .. } => s.visit(dest, .Some(line))
         .Heading(line) => s.go_to_heading(line)
+        .Tab(id) => { for i in 0..s.docs.len() { if s.docs[i].id == id { s.show_tab(i); break } } }
         .Cmd(c) => {
             s.note_recent(c)
             let at = s.on_note.clone()
@@ -150,7 +179,7 @@ fn State.accept(mut s: State) needs { ui.WindowHost, std.sys.Fs, std.sys.Process
         .Task(k) => { let spot = s.tasks.picks[k].clone(); s.visit(spot.path, .Some(spot.line)) }
         .Template(_) => s.insert_template(dest)
         .Confirm => match was {
-            .Trash => s.trash_note()
+            .Trash => if s.subject.ends_with("/") { s.trash_folder() } else { s.trash_note() }
             .Settings => s.edit_settings()
             _ => s.finish_move()
         }

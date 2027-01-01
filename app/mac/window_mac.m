@@ -57,6 +57,19 @@ void noltz_warm_gpu(void) {
     });
 }
 
+// The toolkit's Window menu has "Close Window" on ⇧⌘W, and AppKit adds "Close All" on ⌥⌘W. A menu wins over the
+// app, so both closed the window where Noltz has "Close all tabs" and "Close other tabs". The items stay, without keys.
+void noltz_free_close_keys(void) {
+    for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
+        for (NSMenuItem *item in top.submenu.itemArray) {
+            NSString *key = item.keyEquivalent;
+            if (![key.lowercaseString isEqualToString:@"w"]) continue;
+            NSEventModifierFlags more = item.keyEquivalentModifierMask & (NSEventModifierFlagShift | NSEventModifierFlagOption);
+            if (more || [key isEqualToString:@"W"]) item.keyEquivalent = @"";
+        }
+    }
+}
+
 static double g_pinch;
 
 // How much larger two fingers on the trackpad made things since the last call: 0.1 is a tenth. 0 for not.

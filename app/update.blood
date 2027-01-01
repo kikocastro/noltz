@@ -556,22 +556,13 @@ fn State.trash_note(mut s: State) needs { ui.WindowHost, std.sys.Fs, std.sys.Pro
     let path = s.subject.clone()
     if !s.bring_up_to_date() { return }
     let at = s.vault.path_to_change(path) catch {
-        core.vault.SaveError.Io(why) => return s.say("Not moved to Trash: $why", true)
+        core.vault.SaveError.Io(why) => return s.say("Not deleted: $why", true)
         core.vault.SaveError.Conflict => return
     }
     let mark = (try s.vault.mark(path)).ok()
-    let cmd = std.sys.command("/usr/bin/trash")
-    // Says where the file went.
-    std.sys.arg(mut cmd, "-v")
-    std.sys.arg(mut cmd, at)
-    std.sys.timeout(mut cmd, 10_000_000_000)
-    let why = ""
-    let ran = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { kind, .. } => { why = kind.message(); return s.say("Not moved to Trash: $why", true) }
-        std.sys.Nonzero { output } => { why = output.stderr.trim().clone(); return s.say("Not moved to Trash: $why", true) }
-    }
+    let .Some(said) = s.hand_to_trash(at) else { return }
     if std.sys.Fs.exists(s.vault.disk_path(path)) ?? true {
-        s.say("Could not move $path to Trash", true)
+        s.say("Could not delete $path", true)
         return
     }
     let (beside, row) = (s.beside, s.row_in(.Files))
@@ -583,12 +574,63 @@ fn State.trash_note(mut s: State) needs { ui.WindowHost, std.sys.Fs, std.sys.Pro
     s.beside = beside
     // The row that took its place.
     if row is .Some(k) && s.tree_pick == path && !s.tree.is_empty() { s.tree_pick = s.tree[std.num.min(k, s.tree.len() - 1)].path.clone() }
-    s.say("Moved $path to Trash", false)
+    s.say("Deleted $path", false)
     // Only the very file that was handed over is ever put back.
-    let at = trash_place(ran.stdout) ?? ""
+    let at = trash_place(said) ?? ""
     if mark is .Some(m) && m.is_at(at) { s.offer_undo(.Trash { mark: m, at, open, list: beside is .Some(.Files), kept: move kept }) } else {
         s.undo = .None
-        s.say("Moved $path to Trash. To get it back, use Finder.", false)
+        s.say("Deleted $path. macOS has it in the Trash.", false)
+    }
+}
+
+/// Gives `at` to macOS's Trash and returns what it said, or says why it did not go.
+fn State.hand_to_trash(mut s: State, at: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/trash")
+    // Says where the file went.
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, at)
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let why = ""
+    let ran = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => { why = kind.message(); s.say("Not deleted: $why", true); return .None }
+        std.sys.Nonzero { output } => { why = output.stderr.trim().clone(); s.say("Not deleted: $why", true); return .None }
+    }
+    .Some(ran.stdout.clone())
+}
+
+/// Hands the folder `s.subject` to macOS, with all that is in it.
+fn State.trash_folder(mut s: State) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let folder = s.subject.clone()
+    s.doomed = .None
+    if !s.bring_up_to_date() { return }
+    let name = std.text.strip_suffix(folder, "/") ?? folder
+    let at = s.vault.path_to_change(name) catch {
+        core.vault.SaveError.Io(why) => return s.say("Not deleted: $why", true)
+        core.vault.SaveError.Conflict => return
+    }
+    let .Some(mark) = (try s.vault.mark_folder(folder)).ok() else { return s.say("Not deleted: $name is not a folder that can be", true) }
+    let .Some(said) = s.hand_to_trash(at) else { return }
+    if std.sys.Fs.exists(at) ?? true { return s.say("Could not delete $name", true) }
+    let (beside, row) = (s.beside, s.row_in(.Files))
+    let gone = [n.path.clone() for n in s.vault.notes if n.path.starts_with(folder)]
+    let open = [d.path.clone() for d in s.docs if d.path.starts_with(folder)]
+    let pins = [p.clone() for p in s.places.pins if p.starts_with(folder)]
+    let unfolded = [f.clone() for f in s.open_folders.items() if f.starts_with(folder)]
+    let kept = [(path.clone(), s.forget_note(path)) for path in gone]
+    s.places.pins.retain { p => !p.starts_with(folder) }
+    s.open_folders.retain { f => !f.starts_with(folder) }
+    for path in open { for i in 0..s.docs.len() { if s.docs[i].path == path { s.drop_tab(i); break } } }
+    s.disk_changed()
+    s.beside = beside
+    if row is .Some(k) && s.tree_pick.starts_with(folder) && !s.tree.is_empty() { s.tree_pick = s.tree[std.num.min(k, s.tree.len() - 1)].path.clone() }
+    // Only the very folder that was handed over is ever put back.
+    let to = trash_place(said) ?? ""
+    if mark.is_at(to) {
+        s.say("Deleted $name", false)
+        s.offer_undo(.Folder { mark: move mark, at: to, open, list: beside is .Some(.Files), pins, unfolded, kept })
+    } else {
+        s.undo = .None
+        s.say("Deleted $name. macOS has it in the Trash.", false)
     }
 }
 
@@ -920,6 +962,11 @@ pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             for i in s.tabs(pane) { s.docs[i].tucked = false }
             s.spaces.changes += 1
             s.want_page = true
+            // What still does not fit is listed.
+            if s.bar_tabs(pane).len() < s.tabs(pane).len() {
+                if s.focus != pane { s.focus_pane(pane) }
+                if !(s.panel is .Tabs) { s.show_panel(.Tabs) }
+            }
         }
         .ShowTab(i) => s.show_tab(i)
         .CloseTab(i) => s.close_tab(i)

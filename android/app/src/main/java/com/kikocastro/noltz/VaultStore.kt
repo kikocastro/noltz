@@ -159,6 +159,15 @@ class VaultStore internal constructor(
             draftFile(id).replace(data.toString())
             return JSONObject()
         }
+        if (op == "deleteFolder") {
+            folderParts(path)
+            return JSONObject().put("path", path).put("kept", open(location).deleteFolder(path))
+        }
+        if (op == "restoreFolder") {
+            folderParts(path)
+            open(location).restoreFolder(args.getString("kept"), path)
+            return JSONObject().put("path", path)
+        }
         validatePath(path)
         if (op == "export") {
             if ('/' in path || version != null) invalidPath()

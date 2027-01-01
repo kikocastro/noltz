@@ -39,6 +39,7 @@ fn dispatch(mut s: core.vault.Snapshot, a: Vec<str>) -> str {
             if core.sections.place(a[2]) is .Block { "null" } else { "0" }
         }
         "toggle" => std.json.encode(toggled(a[1], std.num.parse_i64(a[2]) ?? -1))
+        "property" => std.json.encode(changed(a[1], a[2]))
         "tick" => {
             let day = std.num.parse_i64(a[2]) ?? 0
             std.json.encode((try core.tasks.ticked(a[1], core.tasks.Settings.defaults(), day)).ok())
@@ -60,4 +61,67 @@ fn toggled(text: str, n: i64) -> Option<str> {
         return .Some(out)
     }
     .None
+}
+
+@derive(std.Json)
+struct Request { op: str, line: u64 = 0, item: u64 = 0, value: str = "" }
+
+// What a change to the properties replaces: the text before it, what goes and what comes in.
+// `problem` says why nothing can change.
+@derive(std.Json)
+struct Splice { before: str = "", gone: str = "", text: str = "", problem: str = "" }
+
+// `set`, `add` and `remove` change the property named on `line`; `new` adds one from what was typed.
+// `.None` if that leaves the note as it is.
+fn changed(text: str, raw: str) -> Option<Splice> {
+    let .Ok(q) = try std.json.decode<Request>(raw) else { return .None }
+    let b = core.buffer.Buffer.from_text(text)
+    let end = core.props.end_of(b)
+    let props = core.props.read(b, end)
+    if q.op == "new" {
+        let .Some(line) = core.props.line_for(q.value) else { return refused("That can't be the name of a property.") }
+        let made = core.props.read_text("---\n$line\n---")
+        if made.len() > 0 && core.props.find(props, made[0].name) is .Some(_) {
+            return refused("This note already has “${made[0].name}”.")
+        }
+        let .Some(edit) = core.props.insert(b, end, line) else { return refused("Properties can't go in this note.") }
+        return .Some(splice(b, edit))
+    }
+    for p in props {
+        if p.line != q.line { continue }
+        let value = q.value.trim().clone()
+        let edit: Option<core.props.Edit> = match q.op {
+            "set" => {
+                if p.kind is .Date && !value.is_empty() && !core.props.is_date(value) {
+                    return refused("Write the date as 2026-12-31.")
+                }
+                core.props.set(b, p, q.item, value)
+            }
+            "add" => {
+                for it in p.items { if it.text == value { return refused("“$value” is already there.") } }
+                core.props.add(b, p, value)
+            }
+            "remove" => core.props.remove(b, p, q.item)
+            _ => .None
+        }
+        let .Some(e) = edit else { return .None }
+        return .Some(splice(b, e))
+    }
+    refused("Edit this property directly in the note.")
+}
+
+fn refused(problem: str) -> Option<Splice> { .Some(Splice { problem: problem.clone() }) }
+
+fn splice(b: core.buffer.Buffer, e: core.props.Edit) -> Splice {
+    let before = ""
+    for i in 0..e.from.line { before.push(b.line(i)); before.push("\n") }
+    before.push(b.line(e.from.line)[..e.from.col])
+    let gone = ""
+    for i in e.from.line..e.to.line + 1 {
+        let line = b.line(i)
+        let from = if i == e.from.line { e.from.col } else { 0 }
+        if i == e.to.line { gone.push(line[from..e.to.col]) }
+        else { gone.push(line[from..]); gone.push("\n") }
+    }
+    Splice { before, gone, text: e.text.clone() }
 }

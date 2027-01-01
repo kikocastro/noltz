@@ -165,7 +165,7 @@ test "without knowing where the Trash put a note there is nothing to undo" {
         r.a.s.run(.TrashNote)
         r.apply(.Accept)
         r.frames(2)
-        assert r.file("Two.md") == "-" && r.a.s.toast.contains("Finder") && !r.a.s.toast_undo && r.a.s.undo is .None
+        assert r.file("Two.md") == "-" && r.a.s.toast.contains("Trash") && !r.a.s.toast_undo && r.a.s.undo is .None
         r.sh.close()
     }
 }

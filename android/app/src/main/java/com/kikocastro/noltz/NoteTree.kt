@@ -84,6 +84,10 @@ internal interface NoteTree {
     // Both refuse a note that no longer matches `version`. delete keeps a copy in .trash.
     fun delete(path: String, version: String)
     fun rename(path: String, version: String, to: String): Note
+    // Moves a folder and all in it into .trash. Returns the name it has there.
+    fun deleteFolder(folder: String): String
+    // Puts it back, unless something is at its old place by now.
+    fun restoreFolder(kept: String, folder: String)
 }
 
 // The calls a provider without compare-and-swap or exclusive rename offers, within one folder.
@@ -132,6 +136,26 @@ internal fun trashName(name: String, taken: List<String>): String {
     var n = 2
     while (key("${name.dropLast(3)} $n.md") in used) n++
     return "${name.dropLast(3)} $n.md"
+}
+
+// A folder's name in the trash. A new one must also be free beside the folder,
+// because the provider renames in place before it moves.
+internal fun folderName(name: String, trashed: List<String>, beside: List<String>): String {
+    val used = trashed.mapTo(HashSet(), ::key)
+    if (key(name) !in used) return name
+    used.addAll(beside.map(::key))
+    var n = 2
+    while (key("$name $n") in used) n++
+    return "$name $n"
+}
+
+// The folder's parent, with its slash, and its own name. The workspace itself is never one.
+internal fun folderParts(folder: String): Pair<String, String> {
+    if (folder.isEmpty()) invalidPath()
+    validateFolder(folder)
+    val path = folder.removeSuffix("/")
+    val name = path.substringAfterLast('/')
+    return path.dropLast(name.length) to name
 }
 
 internal fun NoteTree.scan(): Listing {
@@ -248,6 +272,36 @@ internal class LocalNotes(
         val taken = Files.newDirectoryStream(trash).use { files -> files.map { it.fileName.toString() } }
         beforePublish()
         move(file, trash.resolve(trashName(file.fileName.toString(), taken)), path, version)
+    }
+
+    override fun deleteFolder(folder: String): String {
+        val (parent, name) = folderParts(folder)
+        val source = directory(folder)
+        val trash = root.resolve(TRASH)
+        if (!Files.exists(trash, NOFOLLOW_LINKS)) Files.createDirectory(trash)
+        if (!trash.stat().isDirectory) invalidPath()
+        fun names(dir: Path) = Files.newDirectoryStream(dir).use { files -> files.map { it.fileName.toString() } }
+        val kept = folderName(name, names(trash), names(directory(parent)))
+        beforePublish()
+        Files.move(source, trash.resolve(kept))
+        return kept
+    }
+
+    override fun restoreFolder(kept: String, folder: String) {
+        val (parent, name) = folderParts(folder)
+        folderParts("$kept/")
+        if ('/' in kept) invalidPath()
+        val source = directory("$TRASH/$kept")
+        val dir = directory(parent)
+        Files.newDirectoryStream(dir).use { siblings ->
+            if (siblings.any { key(it.fileName.toString()) == key(name) }) conflict()
+        }
+        beforePublish()
+        try {
+            Files.move(source, dir.resolve(name))
+        } catch (_: java.nio.file.FileAlreadyExistsException) {
+            conflict()
+        }
     }
 
     override fun rename(path: String, version: String, to: String): Note {

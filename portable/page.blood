@@ -7,9 +7,10 @@ struct Run { text: str, style: str = "", target: str = "" }
 @derive(std.Json)
 struct Row { kind: str, indent: u32, marker: str = "", runs: Vec<Run> = [], cells: Vec<Vec<Run>> = [], fields: Vec<Field> = [], end: u64 = 0 }
 
-/// One property. `line` is where its name is, and `on` whether a checkbox is ticked.
+/// One property. `line` is where its name is, and `on` whether a checkbox is ticked. `values` is what
+/// shows; `items` is what each value says, in the order that changes name them.
 @derive(std.Json)
-struct Field { name: str, kind: str, line: u64, values: Vec<Run> = [], on: bool = false }
+struct Field { name: str, kind: str, line: u64, values: Vec<Run> = [], on: bool = false, items: Vec<str> = [] }
 
 fn page(text: str) -> Vec<Row> {
     let rows: Vec<Row> = []
@@ -70,7 +71,10 @@ fn properties(text: str, mut rows: Vec<Row>) {
         if p.kind is .Raw {
             field.values.push(Run { text: as_written(b, p) })
         } else {
-            for item in p.items { if !item.text.is_empty() { field.values.push(value_run(item.text)) } }
+            for item in p.items {
+                field.items.push(item.text.clone())
+                if !item.text.is_empty() { field.values.push(value_run(item.text)) }
+            }
         }
         rows[0].fields.push(move field)
     }

@@ -7,6 +7,7 @@ pub extern service MacWindow {
     fn reduce_motion() -> u64 = "noltz_reduce_motion"
     fn warm_symbols() = "noltz_warm_symbols"
     fn warm_gpu() = "noltz_warm_gpu"
+    fn free_close_keys() = "noltz_free_close_keys"
     fn prepare_open(dir: [u8], request: [u8], folder: u64) -> u64 = "noltz_prepare_open"
     fn take_open(mut out: [u8]) -> u64 = "noltz_take_open"
     fn take_pinch() -> f32 = "noltz_take_pinch"

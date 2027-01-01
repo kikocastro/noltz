@@ -129,7 +129,7 @@ priv fn first_of(query: str, recent: Vec<Cmd>) -> str { COMMANDS[find_commands(q
 test "commands are found by what they do" {
     assert first_of("dark", []) == "Switch light or dark theme"
     assert first_of("night", []) == "Switch light or dark theme"
-    assert first_of("delete note", []) == "Move note to Trash"
+    assert first_of("delete note", []) == "Delete note"
     assert first_of("preferences", []) == "Daily note settings"
     assert first_of("check", []) == "Toggle task"
     assert first_of("  Bold ", []) == "Bold"

@@ -182,7 +182,7 @@ class MainActivity : ComponentActivity() {
                 ?: return reply(id, false, "Invalid request.")
             when (op) {
                 "list", "private" -> fileQueue.execute { dispatchScan(id, op, args) }
-                "read", "save", "draft", "clearDraft", "delete", "rename" ->
+                "read", "save", "draft", "clearDraft", "delete", "rename", "deleteFolder", "restoreFolder" ->
                     fileQueue.execute { dispatchStore(id, op, args) }
                 else -> runOnUiThread {
                     if (isDestroyed || isFinishing) return@runOnUiThread

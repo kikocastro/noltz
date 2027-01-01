@@ -447,6 +447,77 @@ pub fn Vault.bring_back(v: Vault, m: Mark, at: str) needs { std.sys.Fs } fails {
     }
 }
 
+/// A folder that is about to be taken away: what is in it, and enough to tell it from any other later.
+pub struct FolderMark {
+    /// With its `/`.
+    pub path: str
+    /// Notes that the vault shows, and every other file, hidden ones too.
+    pub notes: u64
+    pub others: u64
+    priv id: std.sys.FileId
+}
+
+/// Looks at the folder at `folder`, which ends in `/`. Fails for the vault itself, for a hidden folder, and for
+/// a link or anything below one.
+pub fn Vault.mark_folder(v: Vault, folder: str) -> FolderMark needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bad = std.sys.IoError { kind: .Invalid, path: folder.clone() }
+    if !folder.ends_with("/") { fail bad }
+    let rel = folder[..folder.len() - 1].clone()
+    if !is_inside(rel) { fail bad }
+    for s in rel.split("/") { if is_hidden(s) { fail bad } }
+    refuse_links(v.dir, rel)?
+    let st = std.sys.Fs.lstat(v.disk_path(rel))?
+    let .Some(id) = st.file_id() else { fail bad }
+    if !(st.kind is .Dir) { fail bad }
+    let notes: u64 = 0
+    for n in v.notes { if n.path.starts_with(folder) { notes += 1 } }
+    let files = files_below(v.disk_path(rel))?
+    FolderMark { path: folder.clone(), notes, others: if files > notes { files - notes } else { 0 }, id }
+}
+
+/// Every file under `dir`. A link counts as one and is not followed; what Finder leaves behind is not counted.
+priv fn files_below(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    let todo: Vec<str> = [dir.clone()]
+    while (try todo.pop()).ok() is .Some(at) {
+        let listing = std.sys.Fs.list_lossless(at)?
+        n += listing.invalid.len()
+        for e in listing.entries {
+            if e.kind is .Dir { todo.push("$at/${e.name}") } else if e.name != ".DS_Store" { n += 1 }
+        }
+    }
+    n
+}
+
+/// Whether the folder at `at`, anywhere on this Mac, is the marked one.
+pub fn FolderMark.is_at(m: FolderMark, at: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(at)).ok() is .Some(st) { st.kind is .Dir && st.file_id() == .Some(m.id) } else { false }
+}
+
+/// Moves the marked folder from `at` back to its path.
+///
+/// Fails `Conflict` if anything has that name now, and `Io` if the folder at `at` is another one; in both cases
+/// nothing is moved.
+pub fn Vault.bring_folder_back(v: Vault, m: FolderMark, at: str) needs { std.sys.Fs } fails { SaveError } {
+    let pen = v.pen()?
+    let rel = if m.path.ends_with("/") { m.path[..m.path.len() - 1].clone() } else { "" }
+    if !is_inside(rel) { fail .Io("Not a folder inside the vault: ${m.path}") }
+    let full = "${pen.dir}/$rel"
+    try {
+        refuse_links(pen.dir, rel)?
+        if !m.is_at(at) { fail SaveError.Io("it is no longer there") }
+        if std.sys.Fs.exists(full)? { fail SaveError.Conflict }
+        std.sys.Fs.make_dir_all("${pen.dir}/${folder(rel)}")?
+        std.sys.Fs.rename(at, full)?
+        sync_folder("${pen.dir}/${folder(rel)}")
+    } catch {
+        SaveError.Conflict => fail .Conflict
+        SaveError.Io(why) => fail .Io(why.clone())
+        std.sys.IoError { kind: .NotFound, .. } => fail .Io("it is no longer there")
+        std.sys.IoError { kind, path } => fail .Io("${kind.message()}: $path")
+    }
+}
+
 /// Moves the file `from` to `to`, only if that name is free. The file itself moves, not a copy.
 priv fn take_name(from: str, to: str) needs { std.sys.Fs } fails { SaveError, std.sys.IoError } {
     let linked = (try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))).err()

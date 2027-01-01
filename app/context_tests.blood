@@ -74,7 +74,7 @@ test "the menu of a tab acts on that tab, wherever the keyboard is" {
         defer { let _ = (try t.close()).ok() }
         let r = five(t.path())?
         r.right_tab("B.md")
-        assert r.menu() == "Close, Close others, Close to the right, Close to the left, Close all, Split right, Split down, Move to next pane, Rename…, Copy path, Copy link, Reveal in sidebar, Pin to sidebar, Show in Finder, Move to Trash…"
+        assert r.menu() == "Close, Close others, Close to the right, Close to the left, Close all, Split right, Split down, Move to next pane, Rename…, Copy path, Copy link, Reveal in sidebar, Pin to sidebar, Show in Finder, Delete…"
         // The split rows show the keys that move the tab, not those that open an empty pane.
         for c in CHOICES {
             if c.menu is .Tab && c.act is .SplitRight { assert c.cmd is .Some(.TabRight) }
@@ -97,7 +97,7 @@ test "the menu of a tab acts on that tab, wherever the keyboard is" {
         assert r.a.s.panel is .Rename && r.a.s.query == "C" && r.a.s.subject == "C.md"
         r.key(.Escape, ui.Mods {})
         r.right_tab("C.md")
-        r.choose("Move to Trash…")
+        r.choose("Delete…")
         assert r.a.s.panel is .Trash
         r.key(.Enter, ui.Mods {})
         assert !(std.sys.Fs.exists("${r.dir}/C.md")?) && r.open_tabs(1) == "A D E" && r.a.s.docs[r.a.s.cur].path == "E.md"
@@ -220,7 +220,7 @@ test "the menu of a note in the file list" {
         r.a.s.open_note("One.md", .None)
         r.send_tick()
         r.right_row("Win.md")
-        assert r.menu() == "Open, Open in new tab, Open in split, Rename…, Move to folder…, Duplicate, Copy link, Copy path, Pin to sidebar, Show in Finder, Move to Trash…"
+        assert r.menu() == "Open, Open in new tab, Open in split, Rename…, Move to folder…, Duplicate, Copy link, Copy path, Pin to sidebar, Show in Finder, Delete…"
         assert r.a.s.docs.len() == 1 && r.a.s.is_ringed(.Note("Win.md"))
         r.choose("Duplicate")
         assert std.sys.Fs.read_text("${r.dir}/Win copy.md")? == "um\r\nação\r\n" && r.a.s.docs[r.a.s.cur].path == "Win copy.md"
@@ -263,7 +263,7 @@ test "the menus of a folder and of the empty part of the file list" {
         r.a.s.disk_changed()
         r.frames(2)
         r.right_row("Pasta/")
-        assert r.menu() == "New note here…, Search in folder…, Pin to sidebar, Show only this folder, Expand all inside, (Collapse all inside), Show in Finder" && r.a.s.is_ringed(.Folder("Pasta/"))
+        assert r.menu() == "New note here…, Search in folder…, Pin to sidebar, Show only this folder, Expand all inside, (Collapse all inside), Show in Finder, Delete folder…" && r.a.s.is_ringed(.Folder("Pasta/"))
         r.choose("Expand all inside")
         assert r.a.s.open_folders.len() == 3 && !r.a.s.open_folders.contains("Pasta 2/")
         r.right_row("Pasta/Sub/")
@@ -419,7 +419,7 @@ test "the menu is worked with the keyboard alone" {
         r.key(.Up, ui.Mods {})
         assert r.a.s.context is .Some(c) && CHOICES[c.rows[c.pick ?? 0].choice].name == "Close to the right"
         r.key(.End, ui.Mods {})
-        assert r.a.s.context is .Some(c) && CHOICES[c.rows[c.pick ?? 0].choice].name == "Move to Trash…"
+        assert r.a.s.context is .Some(c) && CHOICES[c.rows[c.pick ?? 0].choice].name == "Delete…"
         r.key(.Down, ui.Mods {})
         assert r.a.s.context is .Some(c) && c.pick == .Some(0)
         // Letters go to a name, the same one again to the next, and a pause starts over.
@@ -523,10 +523,10 @@ test "in read-only mode what would write is dimmed, and nothing changes" {
         r.send_tick()
         r.a.s.set_read_only(true)
         r.right_tab("One.md")
-        assert r.menu().contains("(Rename…), Copy path, Copy link, Reveal in sidebar, Pin to sidebar, Show in Finder, (Move to Trash…)")
+        assert r.menu().contains("(Rename…), Copy path, Copy link, Reveal in sidebar, Pin to sidebar, Show in Finder, (Delete…)")
         r.key(.Escape, ui.Mods {})
         r.right_row("Two.md")
-        assert r.menu() == "Open, Open in new tab, Open in split, (Rename…), (Move to folder…), (Duplicate), Copy link, Copy path, Pin to sidebar, Show in Finder, (Move to Trash…)"
+        assert r.menu() == "Open, Open in new tab, Open in split, (Rename…), (Move to folder…), (Duplicate), Copy link, Copy path, Pin to sidebar, Show in Finder, (Delete…)"
         r.key(.Escape, ui.Mods {})
         r.right_row("Pasta/")
         assert r.menu().starts_with("(New note here…), Search in folder…, Pin to sidebar, Show only this folder, Expand")
@@ -772,13 +772,13 @@ test "the three dots of a row open its menu, and a note goes to the Trash from t
         r.frames(2)
         let (x, y) = middle(r.w.rect_of(row_id("B.md").child("more").child("hit")))
         r.click(x, y)
-        assert r.menu() == "Open, Open in new tab, Open in split, Rename…, Move to folder…, Duplicate, Copy link, Copy path, Pin to sidebar, Show in Finder, Move to Trash…"
+        assert r.menu() == "Open, Open in new tab, Open in split, Rename…, Move to folder…, Duplicate, Copy link, Copy path, Pin to sidebar, Show in Finder, Delete…"
         // The row under the button was not opened with it.
         assert r.a.s.docs[r.a.s.cur].path == "E.md"
         r.choose("Copy link")
         assert r.clip() == "[[B]]"
         r.click(x, y)
-        r.choose("Move to Trash…")
+        r.choose("Delete…")
         r.plain(.Enter)
         r.frames(2)
         assert !std.sys.Fs.exists("${r.dir}/B.md")?

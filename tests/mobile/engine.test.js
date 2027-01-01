@@ -48,6 +48,22 @@ test('reader properties arrive as fields and keep line numbers', async () => {
     assert.equal(call('toggle', text, '2'), 'listened: true')
 })
 
+test('reader property changes come back as one splice of the note', async () => {
+    const call = await engine(bytes, [])
+    const text = '---\nstatus: open\ntags: [plants, water]\n---\nBody 🌱\n'
+    const fields = call('render', text).find(row => row.kind === 'props').fields
+    assert.deepEqual(fields.find(field => field.name === 'tags').items, ['plants', 'water'])
+    const change = request => {
+        const splice = call('property', text, JSON.stringify(request))
+        if (splice === null || splice.problem) return splice
+        return splice.before + splice.text + text.slice(splice.before.length + splice.gone.length)
+    }
+    assert.equal(change({ op: 'set', line: 1, value: 'done' }), text.replace('open', 'done'))
+    assert.equal(change({ op: 'remove', line: 2, item: 0 }), text.replace('[plants, water]', '[water]'))
+    assert.equal(change({ op: 'new', value: 'owner: Ana' }), text.replace('water]\n', 'water]\nowner: Ana\n'))
+    assert.match(change({ op: 'add', line: 2, value: 'water' }).problem, /already there/)
+})
+
 test('reader tables arrive as cells and the note keeps its bytes', async () => {
     const call = await engine(bytes, [])
     const text = '| Plant | Days |\n|---|--:|\n| Mint \\| lime | 30 |\n'

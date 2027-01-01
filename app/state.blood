@@ -94,7 +94,7 @@ pub fn Doc.dirty(d: Doc) -> bool { d.buf.rev != d.saved_rev }
 pub struct TreeRow { pub name: str, pub path: str, pub depth: u64, pub note: Option<u32>, pub open: bool = false }
 
 @derive(Copy, Eq)
-pub enum Panel { None, Files, Commands, Search, SearchFolders, Find, NewNote, Shortcuts, Rename, MoveTo, Review, Trash, Safety, Template, Settings, Unseen, AddProp, Outline, Links, Drawing, Spaces, WhichSpace, NameSpace, DropSpace, FindSpace, TaskList, Graph, Worktrees }
+pub enum Panel { None, Files, Commands, Search, SearchFolders, Find, NewNote, Shortcuts, Rename, MoveTo, Review, Trash, Safety, Template, Settings, Unseen, AddProp, Outline, Links, Drawing, Spaces, WhichSpace, NameSpace, DropSpace, FindSpace, TaskList, Graph, Worktrees, Tabs }
 
 /// Whether it covers the window and takes the keys itself, without a field to type in.
 pub fn Panel.is_whole(p: Panel) -> bool { p is .Drawing | .Graph | .Worktrees }
@@ -104,6 +104,8 @@ pub enum Target {
     Note(u32), Line { note: u32, line: u64 }, Cmd(Cmd), Create
     /// This line of the note in use.
     Heading(u64)
+    /// Bring the tab with this `Doc.id` to the front.
+    Tab(u64)
     /// Rename to the query; move to the folder in the label, to the one typed, or to the top.
     Rename, Into, IntoNew, IntoTop
     /// Insert this note as a template.
@@ -186,6 +188,8 @@ pub struct State {
     pub catalog: core.catalog.Catalog = core.catalog.Catalog {}
     pub tree: Vec<TreeRow> = []
     pub open_folders: Set<str>
+    /// The folder that is about to be deleted.
+    pub doomed: Option<core.vault.FolderMark> = .None
     /// The folder that the tree shows, with its `/`, or empty for all; see `subtree.blood`.
     pub top: str = ""
     pub tree_scroll: f32 = 0.0

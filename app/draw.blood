@@ -269,6 +269,36 @@ priv fn draw_folder_name(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) -> b
 
 // ---- Tabs and status
 
+/// The width a tab keeps to still show its name.
+priv const TAB_MIN_W: f32 = 110.0
+priv const TAB_GAP: f32 = 4.0
+priv const OLDER_W: f32 = 44.0
+priv const ICON_W: f32 = 30.0
+
+priv fn tabs_in(room: f32) -> u64 { std.num.max(1.0, (room + TAB_GAP) / (TAB_MIN_W + TAB_GAP)).to_u64() }
+
+/// The tabs that a pane's bar holds: those not put away, and of them only as many as keep their names. The
+/// one in front is always among them, with the ones opened last.
+pub fn State.bar_tabs(s: State, pane: u64) -> Vec<u64> {
+    let front = s.front(pane) ?? s.docs.len()
+    let all = [i for i in s.tabs(pane) if i == front || !s.docs[i].tucked]
+    let (c, r) = s.spot(pane)
+    let left = if c == 0 && r == 0 { std.num.max(10.0, LIGHTS_W - s.side_w()) + if s.side_w() == 0.0 { ICON_W } else { 0.0 } } else { 10.0 }
+    let right = if s.has_aside_button(pane) { ICON_W } else { 0.0 }
+    let room = s.pane_box(pane).w - left - right - 10.0
+    if all.len() <= tabs_in(room) && all.len() == s.tabs(pane).len() { return all }
+    let n = std.num.min(all.len(), tabs_in(room - OLDER_W))
+    let shown = [all[k] for k in all.len() - n..all.len()]
+    if all.contains(front) && !shown.contains(front) { shown[0] = front }
+    shown
+}
+
+/// The button that shows and hides the side panel is at the top right of the page.
+priv fn State.has_aside_button(s: State, pane: u64) -> bool {
+    let (c, r) = s.spot(pane)
+    c + 1 == s.cols.len() && r == 0 && s.fits_aside()
+}
+
 priv fn draw_tabs(s: State, p: Palette, pane: u64, corner: bool, quiet: f32, mut v: ui.View<Msg>) {
     let left = if corner { std.num.max(10.0, LIGHTS_W - s.side_w()) } else { 10.0 }
     let front = s.front(pane) ?? s.docs.len()
@@ -278,9 +308,10 @@ priv fn draw_tabs(s: State, p: Palette, pane: u64, corner: bool, quiet: f32, mut
         if corner && s.side_w() == 0.0 { nav_icon(s, p, mut v, "sidebar.left", .ToggleSidebar) }
         let older: u64 = 0
         let unsaved = false
+        let shown = s.bar_tabs(pane)
         for i in s.tabs(pane) {
             let on = i == front
-            if !on && s.docs[i].tucked {
+            if !shown.contains(i) {
                 older += 1
                 if s.docs[i].dirty() { unsaved = true }
                 continue
@@ -315,12 +346,13 @@ priv fn draw_tabs(s: State, p: Palette, pane: u64, corner: bool, quiet: f32, mut
                 radius: 6.0, pad: ui.Insets.xy(6.0, 4.0), font: font(12.0, ui.FACE_MEDIUM) })
             let title = if unsaved { "+$older •" } else { "+$older" }
             v.button_styled("earlier", title, st, .RevealTabs(pane))
-            let hint = if unsaved { "Show previous tabs, including unsaved edits" } else { "Show previous tabs" }
+            let hint = if unsaved { "Show the other tabs, including unsaved edits" } else { "Show the other tabs" }
             v.describe_label(hint)
             tip(mut v, s, hint, "")
         }
         v.spacer("rest", .Fill, .Fill)
         v.on_input_masked(ui.InputMask.of(.Down)) { move e => bar_input(pane, move e) }
+        if s.has_aside_button(pane) { nav_icon(s, p, mut v, "sidebar.right", if s.aside_tab is .Links { .ToggleLinks } else { .ToggleContents }) }
     }
 }
 
@@ -882,7 +914,7 @@ priv fn draw_query(s: State, p: Palette, w: f32, mut v: ui.View<Msg>) {
         .Files => "Find a note or folder by name or path", .Commands => s.palette_hint(), .Shortcuts => s.sheet_hint(), .Search => "Search within notes", .SearchFolders => "Choose a folder for this search"
         .Find => "Find in this note", .NewNote => "Name, or folder/name"
         .Safety => s.safety.caption.clone(),
-        .Rename => "New name", .MoveTo => "Move to folder", .Unseen => "Files that are not shown", .Template => "Insert a template", .AddProp => "Name, or name: value", .Outline => "Go to a heading", .Links => "Notes that link here", .TaskList => "Tasks: ↩ opens the note, ${Cmd.ToggleTask.keys()} ticks", .Review | .Trash | .Settings => "↩ to go ahead, esc to cancel", _ => s.space_hint()
+        .Rename => "New name", .MoveTo => "Move to folder", .Unseen => "Files that are not shown", .Template => "Insert a template", .AddProp => "Name, or name: value", .Outline => "Go to a heading", .Links => "Notes that link here", .Tabs => "Go to a tab", .TaskList => "Tasks: ↩ opens the note, ${Cmd.ToggleTask.keys()} ticks", .Review | .Trash | .Settings => "↩ to go ahead, esc to cancel", _ => s.space_hint()
     }
     let st = v.style(ui.Style { pad: ui.Insets.xy(18.0, 0.0), bg: .Some(p.raised), font: font(16.0, ui.FACE_REGULAR), caret_ink: .Some(p.accent) })
     v.field("query", hint, s.query, ui.FieldSpec { h: .Fixed { pt: 52.0 }, style: st }) { move q => .Query(move q) }
@@ -962,7 +994,7 @@ priv fn draw_toast(s: State, p: Palette, mut v: ui.View<Msg>) {
                 }
                 // Not a click, which would take the keyboard.
                 v.on_input_masked(ui.InputMask.of(.Down)) { move e => if e.kind is .Down { button: .Left, .. } { .Send(.Run(.UndoFile)) } else { .Take } }
-                v.describe_label("Undo rename, move, Trash or tick")
+                v.describe_label("Undo rename, move, delete or tick")
             }
         }
         v.describe_live_polite()

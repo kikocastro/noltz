@@ -14,7 +14,7 @@ pub enum Action {
     /// Runs a command on the page, where the selection is.
     Do(Cmd)
     Close, CloseOthers, CloseRight, CloseLeft, CloseAll, SplitRight, SplitDown, NextPane
-    Open, OpenTab, OpenBeside, Rename, Move, Duplicate, Trash, CopyLink, CopyPath, Reveal, Finder
+    Open, OpenTab, OpenBeside, Rename, Move, Duplicate, Trash, DeleteFolder, CopyLink, CopyPath, Reveal, Finder
     NewHere, SearchFolder, Only, Pin, Unpin, Overview, Expand, Collapse
     EditLink, Cut, Copy, Paste, SelectAll
     /// Headings in the table of contents: the section on the page, then the list itself.
@@ -30,7 +30,7 @@ pub enum Action {
 /// shown is that of `cmd`, else `keys`.
 pub struct Choice { pub menu: Menu, pub group: u32, pub act: Action, pub name: str, pub cmd: Option<Cmd> = .None, pub keys: str = "" }
 
-pub const CHOICES: [Choice; 123] = [
+pub const CHOICES: [Choice; 124] = [
     Choice { menu: .Tab, group: 1, act: .Close, name: "Close", cmd: .Some(.CloseTab) },
     Choice { menu: .Tab, group: 1, act: .CloseOthers, name: "Close others", cmd: .Some(.CloseOthers) },
     Choice { menu: .Tab, group: 1, act: .CloseRight, name: "Close to the right", cmd: .Some(.CloseRight) },
@@ -47,7 +47,7 @@ pub const CHOICES: [Choice; 123] = [
     Choice { menu: .Tab, group: 4, act: .Pin, name: "Pin to sidebar" },
     Choice { menu: .Tab, group: 4, act: .Unpin, name: "Unpin from sidebar" },
     Choice { menu: .Tab, group: 4, act: .Finder, name: "Show in Finder", cmd: .Some(.ShowInFinder) },
-    Choice { menu: .Tab, group: 5, act: .Trash, name: "Move to Trash…", cmd: .Some(.TrashNote) },
+    Choice { menu: .Tab, group: 5, act: .Trash, name: "Delete…", cmd: .Some(.TrashNote) },
 
     Choice { menu: .Note, group: 1, act: .Open, name: "Open" },
     Choice { menu: .Note, group: 1, act: .OpenTab, name: "Open in new tab" },
@@ -60,7 +60,7 @@ pub const CHOICES: [Choice; 123] = [
     Choice { menu: .Note, group: 4, act: .Pin, name: "Pin to sidebar" },
     Choice { menu: .Note, group: 4, act: .Unpin, name: "Unpin from sidebar" },
     Choice { menu: .Note, group: 4, act: .Finder, name: "Show in Finder", cmd: .Some(.ShowInFinder) },
-    Choice { menu: .Note, group: 5, act: .Trash, name: "Move to Trash…", cmd: .Some(.TrashNote) },
+    Choice { menu: .Note, group: 5, act: .Trash, name: "Delete…", cmd: .Some(.TrashNote) },
 
     Choice { menu: .Folder, group: 1, act: .NewHere, name: "New note here…" },
     Choice { menu: .Folder, group: 1, act: .SearchFolder, name: "Search in folder…" },
@@ -71,6 +71,7 @@ pub const CHOICES: [Choice; 123] = [
     Choice { menu: .Folder, group: 2, act: .Expand, name: "Expand all inside" },
     Choice { menu: .Folder, group: 2, act: .Collapse, name: "Collapse all inside" },
     Choice { menu: .Folder, group: 3, act: .Finder, name: "Show in Finder" },
+    Choice { menu: .Folder, group: 4, act: .DeleteFolder, name: "Delete folder…" },
 
     Choice { menu: .Files, group: 1, act: .NewHere, name: "New note…", cmd: .Some(.NewNote) },
     Choice { menu: .Files, group: 2, act: .Collapse, name: "Collapse all folders" },
@@ -232,7 +233,7 @@ priv const MARK_NS: u64 = 2_500_000_000
 // ---- What it holds
 
 /// Whether anything in the vault or the note could change.
-fn Action.writes(a: Action) -> bool { a.edits() || a is .Rename | .Move | .Duplicate | .Trash | .NewHere }
+fn Action.writes(a: Action) -> bool { a.edits() || a is .Rename | .Move | .Duplicate | .Trash | .DeleteFolder | .NewHere }
 
 /// Whether the text of the note in use could change.
 priv fn Action.edits(a: Action) -> bool {
@@ -290,6 +291,7 @@ pub fn State.can(s: State, t: Thing, a: Action) -> bool {
         }
         .OpenTab | .Rename | .Move | .Trash | .Reveal | .Duplicate => s.vault.find(path) is .Some(_)
         .CopyPath => !path.is_empty()
+        .DeleteFolder => path.ends_with("/")
         .CopyLink => t is .Link(_) || s.vault.find(path) is .Some(_)
         .Collapse => { for f in s.open_folders.items() { if f.starts_with(path) && f != s.top { return true } }; false }
         .Expand => { for f in s.folders() { let full = "$f/"; if full.starts_with(path) && full != s.top && !s.open_folders.contains(full) { return true } }; false }
@@ -562,6 +564,10 @@ pub fn State.act(mut s: State, t: Thing, a: Action) needs { ui.WindowHost, std.s
         .Rename => s.ask_about(path, .Rename)
         .Move => s.ask_about(path, .MoveTo)
         .Trash => s.ask_about(path, .Trash)
+        .DeleteFolder => {
+            s.doomed = (try s.vault.mark_folder(path)).ok()
+            s.ask_about(path, .Trash)
+        }
         .Duplicate => s.duplicate(path)
         .CopyPath => s.copy_out(s.vault.disk_path(path), "path")
         .CopyLink => s.copy_out(if t is .Link(l) { s.link_text(l.to) } else { s.link_for(t, path) }, "link")

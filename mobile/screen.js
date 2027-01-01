@@ -17,6 +17,7 @@ export function start(host) {
     const library = new Library(
         (path, line, version) => run(() => openListed(path, line, version)),
         path => run(() => actions(path)),
+        folder => run(() => folderActions(folder)),
     )
 
     // Navigation, folder changes and file publication are exclusive. Background
@@ -154,6 +155,12 @@ export function start(host) {
                 link: preview ? null : target => run(() => follow(target)),
                 tick: preview || !book.info.editInPlace ? null : at => run(() => tick(at)),
                 toggle: preview || !book.info.editInPlace ? null : at => run(() => tick(at, true)),
+                change: preview || !book.info.editInPlace ? null : {
+                    set: (field, item) => run(() => setProperty(field, item)),
+                    add: field => run(() => addItem(field)),
+                    remove: (field, item) => run(() => changeProperty({ op: 'remove', line: field.line, item })),
+                    create: () => run(newProperty),
+                },
                 fold: {
                     open: !foldedProps.has(at('props')),
                     save: open => open ? foldedProps.delete(at('props')) : foldedProps.add(at('props')),
@@ -258,13 +265,56 @@ export function start(host) {
 
         const start = lines.slice(0, at).reduce((sum, line) => sum + line.length + 1, 0)
         const end = start + lines[at].length
+        stage(start, end, replacement, scroll, property ? 'property' : 'task')
+    }
+
+    // Changes in the reader go to the editor, where they are seen and saved.
+    function stage(start, end, replacement, scroll, what) {
+        const source = doc.source
         source.update(source.value.slice(0, start) + replacement + source.value.slice(end), { start, end })
         doc.dirty = true
         edit(false)
         body.setSelectionRange(start + replacement.length, start + replacement.length)
         body.scrollTop = scroll
         changed()
-        toast(`Review the ${property ? 'property' : 'task'} and tap Save.`)
+        toast(`Review the ${what} and tap Save.`)
+    }
+
+    async function changeProperty(request) {
+        const scroll = article.scrollTop
+        const note = doc
+        const change = await book.catalog.call('property', note.source.value, JSON.stringify(request))
+        if (change === null || doc !== note) return
+        if (change.problem) throw new Error(change.problem)
+        const start = change.before.length
+        stage(start, start + change.gone.length, change.text, scroll, 'property')
+    }
+
+    async function ask(title, detail, value, done, field, type) {
+        return choose(title, detail, [[true, done, 'primary']], value, field, type)
+    }
+
+    async function setProperty(field, item) {
+        const was = field.items[item] ?? ''
+        // A day has the system's own picker. A date with a time stays as text.
+        const day = field.kind === 'date' && was.length === 10
+        const value = await ask(field.name, field.kind === 'date' && !day ? 'A date, as 2026-12-31T09:30' : '',
+            was, 'Done', field.name, day ? 'date' : 'text')
+        if (value !== null) await changeProperty({ op: 'set', line: field.line, item, value })
+    }
+
+    async function addItem(field) {
+        const value = await ask(field.name, 'Add a value', '', 'Add', 'New value')
+        if (value?.trim()) await changeProperty({ op: 'add', line: field.line, value })
+    }
+
+    async function newProperty() {
+        // A byte order mark has to stay first, and then nothing after it counts as properties.
+        if (doc.source.raw.startsWith('\uFEFF') && !article.querySelector('.props')) {
+            throw new Error("Properties can't go in this note.")
+        }
+        const value = await ask('Add property', 'Name, or name: value', '', 'Add', 'Property')
+        if (value?.trim()) await changeProperty({ op: 'new', value })
     }
 
     async function save(asCopy = false) {
@@ -380,7 +430,10 @@ export function start(host) {
         const picked = await choose(name, folder.slice(0, -1) || book.info.name, [
             reading ? ['folder', folder ? 'Go to folder' : 'Go to all notes'] : ['open', 'Open'],
             ['rename', 'Rename…'], ['duplicate', 'Duplicate'], ['link', 'Copy link'],
-            ['path', 'Copy path'], ['share', 'Share text'], ['delete', 'Delete', 'danger'],
+            ['path', 'Copy path'], ['share', 'Share text'],
+            // The only way in for a note that has no properties block yet.
+            ...(reading && book.info.editInPlace ? [['property', 'Add property…']] : []),
+            ['delete', 'Delete', 'danger'],
         ])
         if (picked === 'open') await open(path)
         if (picked === 'folder') {
@@ -392,10 +445,40 @@ export function start(host) {
             if (to && reading) await open(to)
         }
         if (picked === 'duplicate') await duplicate(path)
+        if (picked === 'property') await newProperty()
         if (picked === 'link') await copy(await book.catalog.call('link', path), 'Link copied')
         if (picked === 'path') await copy(path, 'Path copied')
         if (picked === 'share') await host.request('share', { title: name, text: (await book.request('read', { path })).text })
         if (picked === 'delete' && await remove(path) && reading) display('home')
+    }
+
+    async function folderActions(folder) {
+        const name = folder.slice(0, -1).split('/').pop()
+        const picked = await choose(name, folderOf(folder.slice(0, -1)).slice(0, -1) || book.info.name,
+            [['open', 'Open'], ['delete', 'Delete folder', 'danger']])
+        if (picked === 'open') library.go(folder)
+        if (picked === 'delete') await removeFolder(folder, name)
+    }
+
+    async function removeFolder(folder, name) {
+        const count = library.folders.get(folder) || 0
+        const inside = `${count} ${count === 1 ? 'note' : 'notes'} and everything else in it. `
+        const yes = await choose('Delete folder ' + name + '?', inside + (book.info.private
+            ? 'You can undo right after.'
+            : 'A copy stays in the hidden .trash folder of ' + book.info.name + '.'), [[true, 'Delete', 'danger']])
+        if (!yes) return
+        const { kept } = await book.request('deleteFolder', { path: folder })
+        const workspace = book.info.workspace
+        await relist()
+        toast('Folder deleted', 8000, {
+            label: 'Undo',
+            run: () => run(async () => {
+                if (book.info.workspace !== workspace) throw new Error('The active folder changed.')
+                await book.request('restoreFolder', { path: folder, kept })
+                await relist()
+                toast('Folder restored', 1600)
+            }),
+        })
     }
 
     async function copy(text, done) {

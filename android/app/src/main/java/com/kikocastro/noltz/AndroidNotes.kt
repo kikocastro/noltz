@@ -165,6 +165,61 @@ internal class AndroidNotes(
         return DocumentsContract.getDocumentId(uri)
     }
 
+    private fun folderEntry(parent: String, name: String, entries: List<Entry>) {
+        if (entries.size > MAX_ENTRIES || entries.none { it.folder && it.name == name }) conflict()
+    }
+
+    private fun moveDocument(id: String, from: String, to: String): String {
+        val uri = DocumentsContract.moveDocument(resolver, document(id), document(from), document(to))
+            ?: unavailable()
+        return DocumentsContract.getDocumentId(uri)
+    }
+
+    // The provider renames and moves whole folders, so nothing inside is copied or rewritten.
+    override fun deleteFolder(folder: String): String {
+        ids.keys.retainAll(setOf(""))
+        val (parent, name) = folderParts(folder)
+        val siblings = children(parent, MAX_ENTRIES + 1)
+        folderEntry(parent, name, siblings)
+        val kept = folderName(name, trash(), siblings.map { it.name })
+        val from = resolve(parent.removeSuffix("/"))
+        val bin = resolve(TRASH)
+        var id = resolve(parent + name)
+        try {
+            if (kept != name) {
+                id = renameDocument(id, kept)
+                if (id != child(from, kept)) conflict()
+            }
+            if (moveDocument(id, from, bin) != child(bin, kept)) conflict()
+        } catch (e: Exception) {
+            if (id != child(from, name)) runCatching { renameDocument(id, name) }
+            throw e
+        } finally {
+            ids.keys.retainAll(setOf(""))
+        }
+        return kept
+    }
+
+    override fun restoreFolder(kept: String, folder: String) {
+        ids.keys.retainAll(setOf(""))
+        val (parent, name) = folderParts(folder)
+        folderParts("$kept/")
+        if ('/' in kept) invalidPath()
+        val siblings = children(parent, MAX_ENTRIES + 1)
+        if (siblings.size > MAX_ENTRIES || siblings.any { key(it.name) == key(name) || key(it.name) == key(kept) }) {
+            conflict()
+        }
+        folderEntry("$TRASH/", kept, children("$TRASH/", MAX_ENTRIES + 1))
+        val to = resolve(parent.removeSuffix("/"))
+        val id = moveDocument(resolve("$TRASH/$kept"), resolve(TRASH), to)
+        try {
+            if (id != child(to, kept)) conflict()
+            if (kept != name && renameDocument(id, name) != child(to, name)) conflict()
+        } finally {
+            ids.keys.retainAll(setOf(""))
+        }
+    }
+
     // The bytes are never rewritten. The provider picks another name rather than replace a file.
     override fun rename(path: String, version: String, to: String): Note {
         ids.keys.retainAll(setOf(""))

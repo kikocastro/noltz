@@ -9,8 +9,16 @@ export function element(tag, text = '', className = '') {
 
 // Source strings only become textContent. Links are inert until the host resolves
 // a tap. Markdown cannot supply HTML, URLs for images, styles or event handlers.
-// Names and values, folded or open as the reader left them.
-function renderProps(row, { inline, toggle, fold }) {
+function button(text, label, act, className = '') {
+    const node = element('button', text, className)
+    node.setAttribute('aria-label', label)
+    node.onclick = act
+    return node
+}
+
+// Names and values, folded or open as the reader left them. With `change`, a tap on a name or a
+// value edits it; a link in a value is still followed.
+function renderProps(row, { inline, toggle, fold, change }) {
     const props = element('details', '', 'props')
     props.open = fold?.open ?? true
     props.ontoggle = () => fold?.save(props.open)
@@ -30,22 +38,40 @@ function renderProps(row, { inline, toggle, fold }) {
             if (toggle) box.onclick = () => toggle(field.line)
             value.append(box)
         } else if (field.kind === 'list') {
-            value.append(...field.values.map(run => {
+            // Empty items don't show, but still count.
+            let shown = 0
+            field.items?.forEach((text, item) => {
+                if (!text) return
                 const chip = element('span', '', 'chip')
-                chip.append(...inline([run]))
-                return chip
-            }))
+                chip.append(...inline([field.values[shown++]]))
+                if (change) {
+                    chip.onclick = () => change.set(field, item)
+                    chip.append(button('×', `Remove ${text}`, event => {
+                        event.stopPropagation()
+                        change.remove(field, item)
+                    }, 'drop'))
+                }
+                value.append(chip)
+            })
+            if (change) value.append(button('+', `Add to ${field.name}`, () => change.add(field), 'add'))
         } else {
             value.append(...inline(field.values))
         }
-        if (field.name) prop.append(element('div', field.name, 'prop-name'))
+        const editable = change && field.name && !['check', 'list', 'raw'].includes(field.kind)
+        if (editable) value.onclick = () => change.set(field, 0)
+        if (editable) {
+            prop.append(button(field.name, `Edit ${field.name}`, () => change.set(field, 0), 'prop-name'))
+        } else if (field.name) {
+            prop.append(element('div', field.name, 'prop-name'))
+        }
         prop.append(value)
         props.append(prop)
     }
+    if (change) props.append(button('+ Add property', 'Add property', () => change.create(), 'new-prop'))
     return props
 }
 
-export function renderRows(article, rows, { link, tick, toggle, fold, widths }) {
+export function renderRows(article, rows, { link, tick, toggle, fold, change, widths }) {
     const page = document.createDocumentFragment()
     const headings = []
     const inline = runs => runs.map(run => {
@@ -54,6 +80,7 @@ export function renderRows(article, rows, { link, tick, toggle, fold, widths }) 
             node.href = '#'
             node.onclick = event => {
                 event.preventDefault()
+                event.stopPropagation()
                 link(run.target)
             }
         }
@@ -63,7 +90,7 @@ export function renderRows(article, rows, { link, tick, toggle, fold, widths }) 
         const row = rows[line]
         if (row.kind === 'hidden') continue
         if (row.kind === 'props') {
-            page.append(renderProps(row, { inline, toggle, fold }))
+            page.append(renderProps(row, { inline, toggle, fold, change }))
             continue
         }
         if (row.cells?.length && rows[line + 1]?.kind === 'trule') {

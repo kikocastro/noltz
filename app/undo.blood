@@ -11,6 +11,9 @@ pub enum Undo {
     /// `at` is where macOS put the file, `open` whether the note was in a tab, and `list` whether
     /// the keyboard was in the file list.
     Trash { pub mark: core.vault.Mark, pub at: str, pub open: bool, pub list: bool, pub kept: Traces }
+    /// As `Trash`, of a whole folder: the notes of it that were in tabs, its pins, its unfolded folders and what
+    /// was remembered of each note.
+    Folder { pub mark: core.vault.FolderMark, pub at: str, pub open: Vec<str>, pub list: bool, pub pins: Vec<str>, pub unfolded: Vec<str>, pub kept: Vec<(str, Traces)> }
     /// A task ticked in a list: its line before, and where it is with its line after.
     Tick { pub was: str, pub now: TaskSpot }
 }
@@ -62,9 +65,10 @@ pub fn State.undo_file(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
     s.toast_undo = false
     s.want_page = true
     match s.undo.clone() {
-        .None => s.say("There is no rename, move, Trash or tick to undo", false)
+        .None => s.say("There is no rename, move, delete or tick to undo", false)
         .Some(.Move { plan, made, .. }) => { s.undo = .Some(.Move { plan: plan.clone(), made: made.clone(), back: true }); s.undo_move(plan) }
         .Some(.Trash { mark, at, open, list, kept }) => s.undo_trash(mark, at, open, list, kept)
+        .Some(.Folder { mark, at, open, list, pins, unfolded, kept }) => s.undo_folder(mark, at, open, list, pins, unfolded, kept)
         .Some(.Tick { was, now }) => s.undo_tick(was, now)
     }
 }
@@ -92,22 +96,50 @@ priv fn State.undo_trash(mut s: State, mark: core.vault.Mark, at: str, open: boo
     let path = mark.path.clone()
     if (try s.vault.bring_back(mark, at)).err() is .Some(e) {
         return match e {
-            .Conflict => s.say("Not put back: there is something else at $path now. The old note is still in the Trash.", true)
-            .Io(why) => s.say("Not put back from the Trash: $why. Look for it in Finder.", true)
+            .Conflict => s.say("Not put back: there is something else at $path now. The old note is still in the macOS Trash.", true)
+            .Io(why) => s.say("Not put back: $why. Look in the macOS Trash.", true)
         }
     }
     s.undo = .None
     let beside = s.beside
     s.disk_changed()
+    s.remember_again(path, kept)
+    if open { s.visit(path, .None) }
+    // With no note left open the keyboard went to the list by itself.
+    if !open || list { s.beside = beside }
+    if s.beside is .Some(.Files) { s.show_path(path); s.tree_pick = path.clone() }
+    s.say("$path is back", false)
+}
+
+/// Puts back what was remembered of the note at `path`.
+priv fn State.remember_again(mut s: State, path: str, kept: Traces) {
     if !kept.folds.is_empty() { s.folds.push(kept.folds.clone()) }
     if kept.pin && s.places.pins.len() < PIN_LIMIT && !s.places.pins.contains(path) { s.places.pins.push(path.clone()) }
     put_places(mut s.places.recent, kept.recent)
     s.places.recent.truncate(HISTORY_LIMIT)
     put_places(mut s.back, kept.back)
     put_places(mut s.forward, kept.forward)
-    if open { s.visit(path, .None) }
-    // With no note left open the keyboard went to the list by itself.
-    if !open || list { s.beside = beside }
-    if s.beside is .Some(.Files) { s.show_path(path); s.tree_pick = path.clone() }
-    s.say("$path is back", false)
+}
+
+priv fn State.undo_folder(mut s: State, mark: core.vault.FolderMark, at: str, open: Vec<str>, list: bool, pins: Vec<str>, unfolded: Vec<str>, kept: Vec<(str, Traces)>) needs { ui.WindowHost, std.sys.Fs } {
+    let name = std.text.strip_suffix(mark.path, "/") ?? mark.path
+    if (try s.vault.bring_folder_back(mark, at)).err() is .Some(e) {
+        return match e {
+            .Conflict => s.say("Not put back: there is something else at $name now. The old folder is still in the macOS Trash.", true)
+            .Io(why) => s.say("Not put back: $why. Look in the macOS Trash.", true)
+        }
+    }
+    s.undo = .None
+    let beside = s.beside
+    for f in unfolded { let _ = s.open_folders.insert(f.clone()) }
+    s.disk_changed()
+    // Last forgotten, first put back, so that each place finds its old position.
+    for k in 0..kept.len() {
+        let (path, traces) = kept[kept.len() - 1 - k].clone()
+        s.remember_again(path, traces)
+    }
+    for p in pins { if s.places.pins.len() < PIN_LIMIT && !s.places.pins.contains(p) { s.places.pins.push(p.clone()) } }
+    for path in open { s.visit(path, .None) }
+    if open.is_empty() || list { s.beside = beside }
+    s.say("$name is back", false)
 }

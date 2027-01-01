@@ -38,6 +38,32 @@ test "portable pages give properties as names and values, and tick a checkbox in
     assert dispatch(mut s, ["render", "---\nopen: yes", ""]).contains(r#""kind":"front""#)
 }
 
+// The note after a change, which must start from what the reply says is there.
+fn after(mut s: core.vault.Snapshot, text: str, request: str) -> str {
+    let .Ok(c) = try std.json.decode<Splice>(dispatch(mut s, ["property", text.clone(), request.clone()])) else { return "unchanged" }
+    if !c.problem.is_empty() { return c.problem }
+    let old = "${c.before}${c.gone}"
+    assert text.starts_with(old)
+    "${c.before}${c.text}${text[old.len()..]}"
+}
+
+test "portable property changes touch only their own bytes" {
+    let s = core.vault.Snapshot.new(["One.md"])
+    let text = "---\ntítulo: 'Chá' # keep\nwhen: 2026-04-19\ntags:\n  - a\n  - b\nempty:\n---\nbody ação\n"
+    assert after(mut s, text, r#"{"op":"set","line":1,"value":"Café"}"#) == text.replace("'Chá'", "'Café'")
+    assert after(mut s, text, r#"{"op":"set","line":3,"item":1,"value":"c"}"#) == text.replace("- b", "- c")
+    assert after(mut s, text, r#"{"op":"add","line":3,"value":"c"}"#) == text.replace("  - b\n", "  - b\n  - c\n")
+    assert after(mut s, text, r#"{"op":"remove","line":3,"item":0}"#) == text.replace("  - a\n", "")
+    assert after(mut s, text, r#"{"op":"set","line":6,"value":"x"}"#) == text.replace("empty:", "empty: x")
+    assert after(mut s, text, r#"{"op":"new","value":"rating: 5"}"#) == text.replace("empty:\n", "empty:\nrating: 5\n")
+    assert after(mut s, "body", r#"{"op":"new","value":"tags"}"#) == "---\ntags:\n---\nbody"
+    assert after(mut s, text, r#"{"op":"set","line":1,"value":"Chá"}"#) == "unchanged"
+    assert after(mut s, text, r#"{"op":"set","line":2,"value":"tomorrow"}"#).starts_with("Write the date")
+    assert after(mut s, text, r#"{"op":"add","line":3,"value":"a"}"#).contains("already there")
+    assert after(mut s, text, r#"{"op":"new","value":"when: 1"}"#).contains("already has")
+    assert after(mut s, text, r#"{"op":"set","line":9,"value":"x"}"#).starts_with("Edit this property")
+}
+
 test "portable links name a note by title, or by folder when titles repeat" {
     let s = core.vault.Snapshot.new(["One.md", "A/Two.md", "B/Two.md"])
     assert dispatch(mut s, ["link", "One.md", ""]) == std.json.encode("[[One]]")

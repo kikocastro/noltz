@@ -57,6 +57,6 @@ Noltz supports a subset of Obsidian Tasks queries. An unsupported line shows an 
 
 ## Rename, move or remove notes
 
-Use **⇧⌘R** to rename, **⇧⌘M** to move or **⇧⌘⌫** to move a note to the Trash. Review the proposed link changes before applying them. **⌥⌘Z** undoes the last file action. **⌘Z** undoes text edits.
+Use **⇧⌘R** to rename, **⇧⌘M** to move or **⇧⌘⌫** to delete a note. A deleted note or folder goes to the macOS Trash, and **⌥⌘Z** brings it back. Review the proposed link changes before applying them. **⌥⌘Z** also undoes a rename or move. **⌘Z** undoes text edits.
 
 For files missing from the sidebar, press **⌥⌘U** to see skipped files and the reasons, including unsupported encodings and symbolic links.

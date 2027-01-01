@@ -160,6 +160,31 @@ class VaultStoreTest {
         assertEquals("Pasta/Cafe\u0301/", session().list().getJSONObject("draft").getString("folder"))
     }
 
+    @Test fun aDeletedFolderMovesToTrashWholeAndComesBack() {
+        val app = session()
+        val id = app.list().id()
+        File(notes, "Beds/Herbs").mkdirs()
+        val text = "\uFEFF# Seeds\r\n"
+        File(notes, "Beds/Herbs/Mint.md").writeText(text)
+        File(notes, "Beds/photo.bin").writeText("x")
+        for (bad in listOf("", "/", ".trash/", "Beds", "Gone/", "../")) {
+            assertThrows(Exception::class.java) { app.request("deleteFolder", call(id, bad)) }
+        }
+        assertEquals("Beds", app.request("deleteFolder", call(id, "Beds/")).getString("kept"))
+        assertTrue(app.list().paths().isEmpty())
+        assertArrayEquals(text.toByteArray(), File(notes, ".trash/Beds/Herbs/Mint.md").readBytes())
+        assertEquals("x", File(notes, ".trash/Beds/photo.bin").readText())
+
+        // A second one of the same name never replaces the first.
+        File(notes, "Beds").mkdir()
+        File(notes, "Beds/New.md").writeText("new")
+        assertThrows(Exception::class.java) { app.request("restoreFolder", call(id, "Beds/").put("kept", "Beds")) }
+        assertEquals("Beds 2", app.request("deleteFolder", call(id, "Beds/")).getString("kept"))
+        app.request("restoreFolder", call(id, "Beds/").put("kept", "Beds"))
+        assertEquals(setOf("Beds/Herbs/Mint.md"), app.list().paths())
+        assertEquals("new", File(notes, ".trash/Beds 2/New.md").readText())
+    }
+
     @Test fun deletedNotesKeepTheirBytesInTrash() {
         val app = session()
         val id = app.list().id()

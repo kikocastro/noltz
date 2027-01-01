@@ -178,7 +178,7 @@ test "the palette finds commands by keys too" {
         r.cmd('p')
         assert r.look("cmd shift f") == "Search all notes" && r.look("⌥↑") == "Move line up"
         // Words that are also names of keys find names first, and then keys.
-        assert r.look("split right") == "Split right" && r.look("delete") == "Delete line"
+        assert r.look("split right") == "Split right" && r.look("delete") == "Delete note"
         let _ = r.look("right")
         assert r.a.s.items[0].label != "Next pane"
         let has = false

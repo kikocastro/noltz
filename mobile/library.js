@@ -34,11 +34,13 @@ export class Library {
     #timer
     #open
     #actions
+    #folderActions
     folder = ''
 
-    constructor(open, actions) {
+    constructor(open, actions, folderActions) {
         this.#open = open
         this.#actions = actions
+        this.#folderActions = folderActions
         $('query').oninput = () => {
             this.#ticket++
             clearTimeout(this.#timer)
@@ -148,7 +150,13 @@ export class Library {
         row.append(icon('folder'), element('b', nameOf(folder)),
             element('span', String(this.folders.get(folder))), icon('chevron'))
         row.onclick = () => this.go(folder)
-        return row
+        const more = element('button', '', 'more')
+        more.setAttribute('aria-label', 'Actions for folder ' + nameOf(folder))
+        more.append(icon('more'))
+        more.onclick = () => this.#folderActions(folder)
+        const line = element('div', '', 'row')
+        line.append(row, more)
+        return line
     }
 
     async draw() {
