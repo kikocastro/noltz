@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { Source } from '../../mobile/edit.js'
 import { engine } from '../../mobile/engine.js'
+import { findQueries } from '../../mobile/queries.js'
 
 const bytes = readFileSync(new URL('../../target/mobile/noltz.wasm', import.meta.url))
 
@@ -84,4 +85,25 @@ test('the Mac smoke fixture opens and round-trips on mobile', async () => {
     assert.equal(call('search', 'acao')[0].path, path)
     assert.equal(call('resolve', path, 'Projects/Garden plan|the garden plan'), 'Projects/Garden plan.md')
     assert.deepEqual(Buffer.from(page.raw), source)
+})
+
+test('a dataview block becomes a table whose rows lead to their notes', async () => {
+    const files = { 'Hub.md': '', 'Garden/C# 100%.md': '---\ncreated: 2026-12-30\n---\n', 'inbox/Raw.md': '', 'Old.md': '' }
+    const call = await engine(bytes, Object.keys(files))
+    for (const [path, text] of Object.entries(files)) call('supply', path, text)
+    const now = Date.UTC(2027, 0, 2, 15)
+    call('stamp', JSON.stringify(Object.keys(files).map(path =>
+        ({ path, size: 1, modified: now - 3600000, created: path === 'Old.md' ? now - 90 * 86400000 : now }))))
+    const note = '## New\n```dataview\nTABLE WITHOUT ID file.link AS "Note", dateformat(file.cday, "yyyy-MM-dd") AS "Created"\n' +
+        'FROM -"inbox"\nWHERE file.cday >= date(today) - dur(7 days)\nSORT file.cday DESC\n```\n```js\nx\n```\n~~~Dataview\nTASK'
+    const rows = call('render', note)
+    const queries = findQueries(rows)
+    assert.deepEqual(queries.map(q => [q.line, q.end]), [[1, 6], [10, 12]])
+    assert.equal(rows[1].query, queries[0])
+    const answer = call('query', queries[0].text, String(now))
+    assert.deepEqual(answer.heads, ['Note', 'Created'])
+    assert.deepEqual(answer.rows.map(r => [r[0][0].path, r[1][0].text]),
+        [['Hub.md', '2027-01-02'], ['Garden/C# 100%.md', '2026-12-30']])
+    assert.equal(answer.created, true)
+    assert.match(call('query', queries[1].text, String(now)).problem, /only TABLE and LIST/)
 })

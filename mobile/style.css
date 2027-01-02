@@ -148,6 +148,11 @@ h2 { font-size: 1.48rem; font-weight: 660; letter-spacing: -.035em; overflow-wra
     .grip { width: 16px }
     .grip::after { opacity: .55 }
 }
+#reader .query { white-space: normal; margin: .2em 0 .6em }
+#reader .query .hint, #reader .query .problem { color: var(--dim); font-size: .8em; line-height: 1.45; padding: .4em 0 }
+#reader .query .problem { color: var(--danger) }
+#reader .query .code { white-space: pre-wrap; padding-block: .5em; border-radius: 9px }
+.count { color: var(--dim); font-weight: 400; font-size: .85em; margin-inline-start: .5em }
 #reader .rule { margin: 1.2em 0; border-top: 1px solid var(--line) }
 .mono { border-radius: 5px; padding: .14em .32em }
 .bold { font-weight: 700 }

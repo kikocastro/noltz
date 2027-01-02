@@ -1,0 +1,936 @@
+/// A `dataview` block: a table or list of notes, read as the Obsidian plugin reads it. What isn't understood
+/// fails the whole query, since a table without it would be wrong.
+///
+/// Dates are milliseconds since 1970 on the reader's own clock, so a day starts at midnight where they are.
+/// The host converts them: this module knows no time zone.
+namespace core.dataview
+
+/// Why there is no answer, for showing.
+priv struct Bad { why: str }
+
+/// What a host knows of a file that its text doesn't say. Zero is unknown.
+@derive(std.Json)
+pub struct Stamp { pub path: str, pub created: i64 = 0, pub modified: i64 = 0, pub size: u64 = 0 }
+
+/// Part of a cell. `path` is a note of this vault, `target` a link as it is written.
+@derive(std.Json, Eq, Show)
+pub struct Shown { pub text: str, pub path: str = "", pub target: str = "" }
+
+/// Either `problem` or the rest. `rows` has cells, which have parts, and stops at `MAX_ROWS`; `total` counts
+/// them all. `created` says that the answer depends on when notes were created.
+@derive(std.Json)
+pub struct Answer {
+    pub problem: str = ""
+    pub list: bool = false
+    pub heads: Vec<str> = []
+    pub rows: Vec<Vec<Vec<Shown>>> = []
+    pub total: u64 = 0
+    pub created: bool = false
+}
+
+priv const MAX_ROWS: u64 = 500
+priv const DAY: i64 = 86_400_000
+priv const HOUR: i64 = 3_600_000
+/// The largest count in a duration. Keeps dates well inside what fits.
+priv const MAX_COUNT: i64 = 100_000
+/// Parentheses and the like, one in another.
+priv const MAX_DEPTH: u64 = 60
+
+priv enum Value {
+    Nothing, Bool(bool), Number(f64), Text(str), Date(i64)
+    Span { months: i64, ms: i64 }
+    Link { path: str, target: str, text: str }
+    List(Vec<Value>)
+}
+
+@derive(Copy, Eq)
+priv enum Field { Name, Path, Folder, Link, Size, Tags, Created, CreatedDay, Modified, ModifiedDay }
+
+@derive(Copy, Eq)
+priv enum Call { Date, Dur, DateFormat, Contains, Lower, Upper, Length, Default, StripTime }
+
+@derive(Copy, Eq)
+priv enum Op { And, Or, Less, AtMost, More, AtLeast, Same, Other, Plus, Minus, Times, Over, Rest }
+
+priv enum Expr {
+    Is(Value)
+    Property(str)
+    File(Field)
+    Call { f: Call, args: Vec<Expr> }
+    Not(Box<Expr>)
+    Two { op: Op, a: Box<Expr>, b: Box<Expr> }
+}
+
+/// The notes that `FROM` names.
+priv enum Source {
+    Folder(str)
+    Tag(str)
+    Not(Box<Source>)
+    Two { all: bool, a: Box<Source>, b: Box<Source> }
+}
+
+priv struct Column { name: str, what: Expr }
+priv struct Key { by: Expr, down: bool }
+priv enum Step { Where(Expr), Sort(Vec<Key>), Limit(u64) }
+
+priv struct Query {
+    list: bool = false
+    /// The first column is the note itself.
+    with_file: bool = true
+    columns: Vec<Column> = []
+    from: Option<Source> = .None
+    /// In the order they are written, which counts: a limit can come before a sort.
+    steps: Vec<Step> = []
+}
+
+/// A note while a query looks at it.
+priv struct Page { note: u64, props: Vec<core.props.Prop>, created: i64, modified: i64, size: u64 }
+
+// ---- Asking
+
+/// The answer to the text of a block. `now` is the reader's time, as in `Stamp`.
+pub fn ask(s: core.vault.Snapshot, text: str, now: i64) -> Answer {
+    try { answer(s, text, now)? } catch { Bad { why } => Answer { problem: why.clone() } }
+}
+
+priv fn answer(s: core.vault.Snapshot, text: str, now: i64) -> Answer fails { Bad } {
+    let r = Reader { text: text.clone(), now }
+    let q = r.query()?
+    let pages: Vec<Page> = []
+    for i in 0..s.index.notes.len() {
+        if q.from is .Some(from) { if !from.has(s, i) { continue } }
+        pages.push(page_of(s, i))
+    }
+    for step in q.steps {
+        match step {
+            .Where(e) => {
+                let kept: Vec<Page> = []
+                for p in move pages { if truthy(e.eval(s, p)?) { kept.push(move p) } }
+                pages = move kept
+            }
+            .Sort(keys) => pages = sorted(s, move pages, keys)?
+            .Limit(n) => if n < pages.len() { pages.truncate(n) }
+        }
+    }
+    let out = Answer { list: q.list, total: pages.len(), created: r.created }
+    if !q.list {
+        if q.with_file { out.heads.push("File") }
+        for c in q.columns { out.heads.push(c.name.clone()) }
+    }
+    for p in pages {
+        if out.rows.len() == MAX_ROWS { break }
+        let row: Vec<Vec<Shown>> = []
+        if q.with_file { row.push(shown(link_to(s, p))) }
+        for c in q.columns { row.push(shown(c.what.eval(s, p)?)) }
+        out.rows.push(move row)
+    }
+    out
+}
+
+priv fn page_of(s: core.vault.Snapshot, i: u64) -> Page {
+    let n = s.index.notes[i]
+    let props = core.props.read_text(n.text)
+    let p = Page { note: i, props: move props, created: 0, modified: 0, size: n.text.len() }
+    if s.stamps.get_view(n.path) is .Some(x) { p.created = x.created; p.modified = x.modified; p.size = x.size }
+    // What the note says of itself outlives copies and syncs. Dates of files don't.
+    if said(p.props) is .Some(at) { p.created = at }
+    p
+}
+
+/// When the properties say that the note was created.
+priv fn said(props: Vec<core.props.Prop>) -> Option<i64> {
+    for p in props {
+        match canonical(p.name) {
+            "created" | "created-at" | "date-created" | "creation-date" => {}
+            _ => continue
+        }
+        if p.items.len() != 1 { continue }
+        if date_in(p.items[0].text) is .Some(at) { return .Some(at) }
+        if long_date(p.items[0].text) is .Some(at) { return .Some(at) }
+    }
+    .None
+}
+
+/// Names of properties match in any case, with `-` or `_` for spaces.
+priv fn canonical(name: str) -> str { std.text.lower(name.trim()).replace(" ", "-").replace("_", "-") }
+
+priv fn Source.has(x: Source, s: core.vault.Snapshot, i: u64) -> bool {
+    let n = s.index.notes[i]
+    match x {
+        .Folder(name) => {
+            if name.is_empty() || n.path.starts_with("$name/") { return true }
+            // A note only if there's no folder of that name.
+            if n.path != name && n.path != "$name.md" { return false }
+            for other in s.index.notes { if other.path.starts_with("$name/") { return false } }
+            true
+        }
+        .Tag(tag) => {
+            for t in tags_of(n.text) { if t == tag || t.starts_with("$tag/") { return true } }
+            false
+        }
+        .Not(a) => !a.view().has(s, i)
+        .Two { all, a, b } => if all { a.view().has(s, i) && b.view().has(s, i) } else { a.view().has(s, i) || b.view().has(s, i) }
+    }
+}
+
+/// The tags of a note in small letters with their `#`: those of its properties, then those in the text.
+priv fn tags_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in core.props.read_text(text) {
+        if p.name != "tags" && p.name != "tag" { continue }
+        for it in p.items {
+            for word in it.text.replace(",", " ").split_whitespace() { add_tag(word, mut out) }
+        }
+    }
+    if !text.contains("#") { return out }
+    let carry: core.md.Carry = .Start
+    let spans: Vec<core.md.Span> = []
+    for line in text.split("\n") {
+        let q = core.md.scan_line(line, mut carry)
+        if q.block is .Fence | .Front | .Code { continue }
+        if !line.contains("#") { continue }
+        core.md.spans(line, q.content, mut spans)
+        for x in spans { if x.kind is .Tag { add_tag(line[x.start.to_u64()..x.end.to_u64()].clone(), mut out) } }
+    }
+    out
+}
+
+priv fn add_tag(word: str, mut out: Vec<str>) {
+    let low = std.text.lower(word)
+    let tag = if low.starts_with("#") { low } else { "#$low" }
+    if tag.len() > 1 && !out.contains(tag) { out.push(tag) }
+}
+
+/// Equal ones keep their order.
+priv fn sorted(s: core.vault.Snapshot, move pages: Vec<Page>, keys: Vec<Key>) -> Vec<Page> fails { Bad } {
+    let rows: Vec<(u64, Vec<Value>, Page)> = []
+    for p in move pages {
+        let own: Vec<Value> = []
+        for k in keys { own.push(k.by.eval(s, p)?) }
+        rows.push((rows.len(), move own, move p))
+    }
+    rows.sort_by { (a: (u64, Vec<Value>, Page), b: (u64, Vec<Value>, Page)) -> std.Ordering =>
+        for i in 0..keys.len() {
+            let o = compare(a.1[i], b.1[i])
+            if o is .Equal { continue }
+            return if keys[i].down { o.reverse() } else { o }
+        }
+        a.0.cmp(b.0)
+    }
+    let out: Vec<Page> = []
+    for (_, _, p) in move rows { out.push(move p) }
+    out
+}
+
+// ---- Values
+
+priv fn link_to(s: core.vault.Snapshot, p: Page) -> Value {
+    let n = s.index.notes[p.note]
+    .Link { path: n.path.clone(), target: "", text: n.title.clone() }
+}
+
+priv fn Expr.eval(e: Expr, s: core.vault.Snapshot, p: Page) -> Value fails { Bad } {
+    match e {
+        .Is(v) => v.clone()
+        .Property(name) => property(s, p, name)?
+        .File(f) => file(s, p, f)
+        .Not(a) => .Bool(!truthy(a.view().eval(s, p)?))
+        .Two { op, a, b } => combined(op, a.view().eval(s, p)?, b.view().eval(s, p)?)?
+        .Call { f, args } => {
+            let all: Vec<Value> = []
+            for a in args { all.push(a.eval(s, p)?) }
+            called(f, all)?
+        }
+    }
+}
+
+priv fn dated(at: i64) -> Value { if at == 0 { .Nothing } else { .Date(at) } }
+
+priv fn file(s: core.vault.Snapshot, p: Page, f: Field) -> Value {
+    let n = s.index.notes[p.note]
+    match f {
+        .Name => .Text(n.title.clone())
+        .Path => .Text(n.path.clone())
+        .Folder => .Text(match std.bytes.rfind_byte(n.path, '/') { .Some(i) => n.path[..i].clone(), .None => "" })
+        .Link => link_to(s, p)
+        .Size => .Number(p.size.to_f64())
+        .Tags => .List([.Text(t.clone()) for t in tags_of(n.text)])
+        .Created => dated(p.created)
+        .CreatedDay => dated(midnight(p.created))
+        .Modified => dated(p.modified)
+        .ModifiedDay => dated(midnight(p.modified))
+    }
+}
+
+/// A property of the note, or nothing.
+priv fn property(s: core.vault.Snapshot, p: Page, name: str) -> Value fails { Bad } {
+    for x in p.props {
+        if x.name != name && canonical(x.name) != canonical(name) { continue }
+        if x.kind is .Raw { fail Bad { why: "Noltz can't read the property `$name` of ${s.index.notes[p.note].path}" } }
+        if x.kind is .List { return .List([typed(it.text) for it in x.items]) }
+        let text = x.items[0].text
+        if text.is_empty() { return .Nothing }
+        return match x.kind {
+            .Check => .Bool(x.is_on())
+            .Number => match try std.num.parse_f64(text) { .Ok(n) => .Number(n), .Err(_) => .Text(text.clone()) }
+            .Date => match date_in(text) { .Some(at) => .Date(at), .None => .Text(text.clone()) }
+            _ => typed(text)
+        }
+    }
+    // The plugin also reads `name:: value` from the text. Taking that for nothing would give a wrong answer.
+    if s.index.notes[p.note].text.contains("$name::") { fail Bad { why: "Noltz can't read fields written as `$name:: value` yet, only properties" } }
+    .Nothing
+}
+
+priv fn typed(text: str) -> Value {
+    if !text.starts_with("[[") || !text.ends_with("]]") || text.len() <= 4 { return .Text(text.clone()) }
+    let target: str = text[2..text.len() - 2].clone()
+    let name = target.clone()
+    for part in target.split("|") { name = part.clone() }
+    .Link { path: "", target, text: name }
+}
+
+priv fn truthy(v: Value) -> bool {
+    match v {
+        .Nothing => false
+        .Bool(b) => b
+        .Number(n) => n != 0.0
+        .Text(t) => !t.is_empty()
+        .Date(at) => at != 0
+        .Span { months, ms } => months != 0 || ms != 0
+        .Link { .. } => true
+        .List(all) => !all.is_empty()
+    }
+}
+
+/// Values of different kinds go by the name of the kind, as in the plugin.
+priv fn kind(v: Value) -> str {
+    match v {
+        .Nothing => "null", .Bool(_) => "boolean", .Number(_) => "number", .Text(_) => "string", .Date(_) => "date"
+        .Span { .. } => "duration", .Link { .. } => "link", .List(_) => "array"
+    }
+}
+
+/// Nothing comes before everything.
+priv fn compare(a: Value, b: Value) -> std.Ordering {
+    match (a, b) {
+        (.Nothing, .Nothing) => .Equal
+        (.Nothing, _) => .Less
+        (_, .Nothing) => .Greater
+        (.Bool(x), .Bool(y)) => if x == y { .Equal } else if y { .Less } else { .Greater }
+        (.Number(x), .Number(y)) => if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        (.Text(x), .Text(y)) => by_letter(x, y)
+        (.Date(x), .Date(y)) => x.cmp(y)
+        // A month counts as 30 days here, as in the plugin.
+        (.Span { months: m, ms: x }, .Span { months: n, ms: y }) => (m * 30 * DAY + x).cmp(n * 30 * DAY + y)
+        (.Link { path, target, .. }, .Link { path: p, target: t, .. }) => by_letter("$path$target", "$p$t")
+        (.List(x), .List(y)) => {
+            for i in 0..std.num.min(x.len(), y.len()) {
+                let o = compare(x[i], y[i])
+                if !(o is .Equal) { return o }
+            }
+            x.len().cmp(y.len())
+        }
+        _ => std.text.cmp(kind(a), kind(b))
+    }
+}
+
+/// Case decides only between texts that are otherwise the same.
+priv fn by_letter(a: str, b: str) -> std.Ordering {
+    let o = std.text.cmp(std.text.lower(a), std.text.lower(b))
+    if o is .Equal { std.text.cmp(a, b) } else { o }
+}
+
+priv fn combined(op: Op, a: Value, b: Value) -> Value fails { Bad } {
+    match op {
+        .And => return .Bool(truthy(a) && truthy(b))
+        .Or => return .Bool(truthy(a) || truthy(b))
+        .Less => return .Bool(compare(a, b) is .Less)
+        .AtMost => return .Bool(!(compare(a, b) is .Greater))
+        .More => return .Bool(compare(a, b) is .Greater)
+        .AtLeast => return .Bool(!(compare(a, b) is .Less))
+        .Same => return .Bool(compare(a, b) is .Equal)
+        .Other => return .Bool(!(compare(a, b) is .Equal))
+        _ => {}
+    }
+    let sign: i64 = if op is .Minus { -1 } else { 1 }
+    let adds = op is .Plus | .Minus
+    match (a, b) {
+        (.Number(x), .Number(y)) => return .Number(match op {
+            .Plus => x + y, .Minus => x - y, .Times => x * y, .Over => x / y, _ => x % y
+        })
+        (.Date(at), .Span { months, ms }) if adds => return .Date(moved(at, months * sign, ms * sign))
+        (.Span { months, ms }, .Date(at)) if op is .Plus => return .Date(moved(at, months, ms))
+        (.Span { months, ms }, .Span { months: m, ms: x }) if adds => return .Span { months: months + m * sign, ms: ms + x * sign }
+        (.Nothing, .Nothing) => return .Nothing
+        (.Nothing, .Date(_)) if adds => return .Nothing
+        (.Date(_), .Nothing) if adds => return .Nothing
+        (.Text(_), _) if op is .Plus => return .Text("${plain(a)}${plain(b)}")
+        (_, .Text(_)) if op is .Plus => return .Text("${plain(a)}${plain(b)}")
+        _ => {}
+    }
+    let sym = match op { .Plus => "+", .Minus => "-", .Times => "*", .Over => "/", _ => "%" }
+    fail Bad { why: "Noltz can't work out ${kind(a)} $sym ${kind(b)}" }
+}
+
+priv fn called(f: Call, args: Vec<Value>) -> Value fails { Bad } {
+    let (name, count): (str, u64) = match f {
+        .Date => ("date", 1), .Dur => ("dur", 1), .DateFormat => ("dateformat", 2), .Contains => ("contains", 2)
+        .Lower => ("lower", 1), .Upper => ("upper", 1), .Length => ("length", 1), .Default => ("default", 2), .StripTime => ("striptime", 1)
+    }
+    if args.len() != count { fail Bad { why: "`$name` takes $count ${if count == 1 { "value" } else { "values" }}" } }
+    let a = args[0]
+    if f is .Default { return if a is .Nothing { args[1].clone() } else { a.clone() } }
+    if f is .Contains { return .Bool(contains(a, args[1])) }
+    if f is .Length {
+        match a {
+            .Nothing => return .Number(0.0)
+            .Text(t) => return .Number(std.text.char_count(t).to_f64())
+            .List(all) => return .Number(all.len().to_f64())
+            _ => {}
+        }
+    }
+    if a is .Nothing { return .Nothing }
+    match (f, a) {
+        (.Date, .Date(_)) => return a.clone()
+        (.Date, .Text(t)) => return match date_in(t) { .Some(at) => .Date(at), .None => .Nothing }
+        (.Dur, .Span { .. }) => return a.clone()
+        (.Lower, .Text(t)) => return .Text(std.text.lower(t))
+        (.Upper, .Text(t)) => return .Text(std.text.upper(t))
+        (.StripTime, .Date(at)) => return .Date(midnight(at))
+        (.DateFormat, .Date(at)) => if args[1] is .Text(format) { return .Text(formatted(at, format)?) }
+        _ => {}
+    }
+    fail Bad { why: "`$name` can't be used on ${kind(a)}" }
+}
+
+/// Part of a text, or of any text in a list.
+priv fn contains(a: Value, what: Value) -> bool {
+    match (a, what) {
+        (.Text(t), .Text(w)) => t.contains(w)
+        (.List(all), _) => {
+            for x in all { if contains(x, what) { return true } }
+            false
+        }
+        _ => compare(a, what) is .Equal
+    }
+}
+
+// ---- Showing
+
+priv fn shown(v: Value) -> Vec<Shown> {
+    match v {
+        .Link { path, target, text } => [Shown { text: text.clone(), path: path.clone(), target: target.clone() }]
+        .List(all) => {
+            let out: Vec<Shown> = []
+            for x in all {
+                if !out.is_empty() { out.push(Shown { text: ", " }) }
+                for part in shown(x) { out.push(part.clone()) }
+            }
+            out
+        }
+        _ => [Shown { text: plain(v) }]
+    }
+}
+
+priv fn plain(v: Value) -> str {
+    match v {
+        .Nothing => "-"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Number(n) => if n > -1e15 && n < 1e15 && n.to_i64().to_f64() == n { "${n.to_i64()}" } else { "$n" }
+        .Text(t) => t.clone()
+        .Date(at) => (try formatted(at, if midnight(at) == at { "MMMM dd, yyyy" } else { "h:mm a - MMMM dd, yyyy" })).ok() ?? ""
+        .Span { months, ms } => {
+            let out: Vec<str> = []
+            for (n, one) in [(months / 12, "year"), (months % 12, "month"), (ms / DAY, "day"), (ms % DAY / HOUR, "hour"), (ms % HOUR / 60_000, "minute"), (ms % 60_000 / 1000, "second")] {
+                if n != 0 { out.push("$n $one${if n == 1 { "" } else { "s" }}") }
+            }
+            std.text.join(out, ", ")
+        }
+        .Link { text, .. } => text.clone()
+        .List(all) => std.text.join([plain(x) for x in all], ", ")
+    }
+}
+
+// ---- Dates
+
+priv fn floor_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b < 0 { q - 1 } else { q } }
+priv fn midnight(at: i64) -> i64 { floor_div(at, DAY) * DAY }
+
+priv fn civil(at: i64) -> std.time.Date {
+    std.time.civil_from_days(std.num.clamp(floor_div(at, DAY), std.time.CIVIL_MIN_DAY, std.time.CIVIL_MAX_DAY))
+}
+
+/// The last day of a shorter month stands for the days it doesn't have.
+priv fn moved(at: i64, months: i64, ms: i64) -> i64 {
+    if months == 0 { return at + ms }
+    let day = std.time.add_months_checked(civil(at), months) ?? civil(at)
+    std.time.days_from_civil(day) * DAY + (at - midnight(at)) + ms
+}
+
+priv fn digits(b: [u8], from: u64, n: u64) -> Option<i64> {
+    if from + n > b.len() { return .None }
+    let out: i64 = 0
+    for i in from..from + n {
+        if b[i] < '0' || b[i] > '9' { return .None }
+        out = out * 10 + (b[i] - '0').to_i64()
+    }
+    .Some(out)
+}
+
+priv fn instant(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<i64> {
+    if day < 1 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 { return .None }
+    if month < 1 || month > 12 { return .None }
+    let m = std.time.Month(month.to_u8())
+    if day > std.time.days_in_month(year.to_i32(), m).to_i64() { return .None }
+    let .Ok(d) = try std.time.date(year.to_i32(), m, std.time.Day(day.to_u8())) else { return .None }
+    .Some(std.time.days_from_civil(d) * DAY + hour * HOUR + minute * 60_000 + second * 1000)
+}
+
+/// `2026-12`, `2026-12-31`, or with `T09:30` and seconds. A zone at the end is left out: the time stays as written.
+priv fn date_in(typed: str) -> Option<i64> {
+    let text = typed.trim()
+    let b: [u8] = text
+    let year = digits(b, 0, 4)?
+    if b.len() < 7 || b[4] != '-' { return .None }
+    let month = digits(b, 5, 2)?
+    if b.len() == 7 { return instant(year, month, 1, 0, 0, 0) }
+    if b[7] != '-' { return .None }
+    let day = digits(b, 8, 2)?
+    if b.len() == 10 { return instant(year, month, day, 0, 0, 0) }
+    if b[10] != 'T' && b[10] != ' ' { return .None }
+    let hour = digits(b, 11, 2)?
+    if b.len() == 13 { return instant(year, month, day, hour, 0, 0) }
+    if b[13] != ':' { return .None }
+    let minute = digits(b, 14, 2)?
+    let second = if b.len() > 16 && b[16] == ':' { digits(b, 17, 2)? } else { 0 }
+    instant(year, month, day, hour, minute, second)
+}
+
+/// `March 9, 2020 5:04 PM`, as notes from Notion have it, with or without the time.
+priv fn long_date(text: str) -> Option<i64> {
+    let words = text.replace(",", " ").split_whitespace()
+    if words.len() != 3 && words.len() != 5 { return .None }
+    let month: i64 = 0
+    for m in 1..=12 { if std.time.month_long(std.time.Month(m.to_u8())) == words[0] { month = m.to_i64() } }
+    if words[1].len() > 2 || words[2].len() != 4 { return .None }
+    let day = digits(words[1], 0, words[1].len())?
+    let year = digits(words[2], 0, 4)?
+    if words.len() == 3 { return instant(year, month, day, 0, 0, 0) }
+    let clock = words[3].split(":")
+    if clock.len() != 2 || clock[1].len() != 2 || clock[0].len() > 2 { return .None }
+    let hour = digits(clock[0], 0, clock[0].len())?
+    if hour < 1 || hour > 12 || (words[4] != "AM" && words[4] != "PM") { return .None }
+    instant(year, month, day, hour % 12 + (if words[4] == "PM" { 12 } else { 0 }), digits(clock[1], 0, 2)?, 0)
+}
+
+/// Writes a date with the letters the plugin takes, in English. Text in `'quotes'` is not read.
+priv fn formatted(at: i64, format: str) -> str fails { Bad } {
+    let day = civil(at)
+    let rest = at - midnight(at)
+    let hour = rest / HOUR
+    let half = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let b: [u8] = format
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\'' {
+            let end = std.bytes.find_byte(b, i + 1, b.len(), '\'')
+            out.push(format[i + 1..end])
+            i = end + 1
+            continue
+        }
+        let j = i + 1
+        while j < b.len() && (b[j] == b[i] || (b[j] & 0xC0) == 0x80) { j += 1 }
+        let run = format[i..j]
+        let is_letter = (b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z')
+        match run {
+            "yyyy" => padded(mut out, day.year.to_i64(), 4)
+            "y" => padded(mut out, day.year.to_i64(), 1)
+            "yy" => padded(mut out, day.year.to_i64() % 100, 2)
+            "MMMM" | "LLLL" => out.push(std.time.month_long(day.month))
+            "MMM" | "LLL" => out.push(std.time.month_short(day.month))
+            "MM" | "LL" => padded(mut out, day.month.to_i64(), 2)
+            "M" | "L" => padded(mut out, day.month.to_i64(), 1)
+            "dd" => padded(mut out, day.day.to_i64(), 2)
+            "d" => padded(mut out, day.day.to_i64(), 1)
+            "EEEE" | "cccc" => out.push(std.time.weekday_long(std.time.weekday(day)))
+            "EEE" | "ccc" => out.push(std.time.weekday_short(std.time.weekday(day)))
+            "HH" => padded(mut out, hour, 2)
+            "H" => padded(mut out, hour, 1)
+            "hh" => padded(mut out, half, 2)
+            "h" => padded(mut out, half, 1)
+            "mm" => padded(mut out, rest % HOUR / 60_000, 2)
+            "m" => padded(mut out, rest % HOUR / 60_000, 1)
+            "ss" => padded(mut out, rest % 60_000 / 1000, 2)
+            "s" => padded(mut out, rest % 60_000 / 1000, 1)
+            "a" => out.push(if hour < 12 { "AM" } else { "PM" })
+            _ => {
+                if is_letter { fail Bad { why: "Noltz doesn't know `$run` in a date format" } }
+                out.push(run)
+            }
+        }
+        i = j
+    }
+    out
+}
+
+priv fn padded(mut out: str, n: i64, width: u64) {
+    if n < 0 { out.push("$n") } else { std.text.push_u64_pad_start(mut out, n.to_u64(), width, std.text.Char('0')) }
+}
+
+// ---- Reading
+
+priv struct Reader { text: str, at: u64 = 0, now: i64, depth: u64 = 0, created: bool = false }
+
+priv fn Reader.peek(r: Reader, ahead: u64) -> u8 { if r.at + ahead < r.text.len() { r.text.byte(r.at + ahead) } else { 0 } }
+
+/// Skips blanks, and lines that start with `//`.
+priv fn Reader.skip(mut r: Reader) {
+    while r.at < r.text.len() {
+        let c = r.peek(0)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { r.at += 1; continue }
+        if c != '/' || r.peek(1) != '/' { return }
+        r.at = std.text.find_byte_in(r.text, r.at, r.text.len(), '\n')
+    }
+}
+
+priv fn Reader.take(mut r: Reader, want: str) -> bool {
+    r.skip()
+    if !std.text.matches_at(r.text, r.at, want) { return false }
+    r.at += want.len()
+    true
+}
+
+priv fn in_name(c: u8) -> bool { starts_name(c) || (c >= '0' && c <= '9') || c == '_' || c == '-' }
+/// Letters beyond ASCII count, as their bytes do.
+priv fn starts_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80 }
+
+/// The name that comes next, which stays; empty if none does.
+priv fn Reader.name(mut r: Reader) -> str {
+    r.skip()
+    if !starts_name(r.peek(0)) { return "" }
+    let end = r.at
+    while end < r.text.len() && in_name(r.text.byte(end)) { end += 1 }
+    r.text[r.at..end].clone()
+}
+
+/// Takes a word of the language, in any case.
+priv fn Reader.word(mut r: Reader, want: str) -> bool {
+    let name = r.name()
+    if std.text.ascii_upper_str(name) != want { return false }
+    r.at += name.len()
+    true
+}
+
+priv fn Reader.at_step(mut r: Reader) -> bool {
+    match std.text.ascii_upper_str(r.name()) { "FROM" | "WHERE" | "SORT" | "LIMIT" | "GROUP" | "FLATTEN" | "" => true, _ => false }
+}
+
+priv fn Reader.lost(mut r: Reader, wanted: str) -> Bad {
+    r.skip()
+    if r.at >= r.text.len() { return Bad { why: "The query ends where $wanted should be" } }
+    let end = std.text.find_byte_in(r.text, r.at, r.text.len(), '\n')
+    let near = r.text[r.at..r.text.floor_char_boundary(std.num.min(end, r.at + 40))].trim()
+    Bad { why: "Expected $wanted at `$near`" }
+}
+
+priv fn Reader.query(mut r: Reader) -> Query fails { Bad } {
+    let q = Query {}
+    if r.word("LIST") { q.list = true }
+    else if r.word("TASK") || r.word("CALENDAR") { fail Bad { why: "Noltz shows only TABLE and LIST queries so far" } }
+    else if !r.word("TABLE") { fail r.lost("TABLE or LIST") }
+    if r.word("WITHOUT") {
+        if !r.word("ID") { fail r.lost("ID") }
+        q.with_file = false
+    }
+    r.skip()
+    if q.list {
+        if r.at < r.text.len() && !r.clause_next() { q.columns.push(Column { name: "", what: r.expr()? }) }
+        if q.columns.is_empty() { q.with_file = true }
+    } else if r.at < r.text.len() && !r.clause_next() {
+        q.columns.push(r.column()?)
+        while r.take(",") { q.columns.push(r.column()?) }
+    }
+    if r.word("FROM") { q.from = .Some(r.source()?) }
+    loop {
+        r.skip()
+        if r.at >= r.text.len() { break }
+        if r.word("WHERE") { q.steps.push(.Where(r.expr()?)) }
+        else if r.word("SORT") {
+            let keys: Vec<Key> = [r.key()?]
+            while r.take(",") { keys.push(r.key()?) }
+            q.steps.push(.Sort(move keys))
+        }
+        else if r.word("LIMIT") {
+            r.skip()
+            let from = r.at
+            while r.peek(0) >= '0' && r.peek(0) <= '9' { r.at += 1 }
+            let limit: Option<u64> = try std.num.parse_u64(r.text[from..r.at].clone())
+            let .Some(n) = limit else { r.at = from; fail r.lost("a whole number") }
+            q.steps.push(.Limit(n))
+        }
+        else if r.word("GROUP") || r.word("FLATTEN") { fail Bad { why: "Noltz can't do GROUP BY or FLATTEN yet" } }
+        else { fail r.lost("WHERE, SORT or LIMIT") }
+    }
+    q
+}
+
+/// Whether the next word starts a step, so that no column is meant.
+priv fn Reader.clause_next(mut r: Reader) -> bool { !r.name().is_empty() && r.at_step() }
+
+priv fn Reader.column(mut r: Reader) -> Column fails { Bad } {
+    r.skip()
+    let from = r.at
+    let what = r.expr()?
+    let name: str = r.text[from..r.at].trim().clone()
+    if r.word("AS") {
+        r.skip()
+        if r.peek(0) == '"' { name = r.quoted()? }
+        else {
+            name = r.name()
+            if name.is_empty() { fail r.lost("a name for the column") }
+            r.at += name.len()
+        }
+    }
+    Column { name, what }
+}
+
+priv fn Reader.key(mut r: Reader) -> Key fails { Bad } {
+    let by = r.expr()?
+    if r.word("DESC") || r.word("DESCENDING") { return Key { by, down: true } }
+    let _ = r.word("ASC") || r.word("ASCENDING")
+    Key { by, down: false }
+}
+
+priv fn Reader.quoted(mut r: Reader) -> str fails { Bad } {
+    let from = r.at
+    r.at += 1
+    let out = ""
+    while r.at < r.text.len() {
+        let c = r.peek(0)
+        if c == '"' { r.at += 1; return out }
+        if c == '\\' && (r.peek(1) == '"' || r.peek(1) == '\\') { out.push(r.text[r.at + 1..r.at + 2]); r.at += 2; continue }
+        let end = r.at + 1
+        while end < r.text.len() && !r.text.is_char_boundary(end) { end += 1 }
+        out.push(r.text[r.at..end])
+        r.at = end
+    }
+    r.at = from
+    fail r.lost("a text that ends with a quote")
+}
+
+priv fn Reader.deeper(mut r: Reader) fails { Bad } {
+    r.depth += 1
+    if r.depth > MAX_DEPTH { fail Bad { why: "This query is nested too deeply" } }
+}
+
+/// `and` and `or` have the same rank in the plugin: whichever comes first is done first.
+priv fn Reader.joint(mut r: Reader) -> Option<bool> {
+    if r.word("AND") || r.take("&") { .Some(true) } else if r.word("OR") || r.take("|") { .Some(false) } else { .None }
+}
+
+priv fn Reader.source(mut r: Reader) -> Source fails { Bad } {
+    let a = r.source_atom()?
+    while r.joint() is .Some(all) {
+        let b = r.source_atom()?
+        a = .Two { all, a: Box.new(move a), b: Box.new(move b) }
+    }
+    a
+}
+
+priv fn Reader.source_atom(mut r: Reader) -> Source fails { Bad } {
+    r.skip()
+    if r.take("-") || r.take("!") {
+        r.deeper()?
+        let a = r.source_atom()?
+        r.depth -= 1
+        return .Not(Box.new(move a))
+    }
+    if r.take("(") {
+        r.deeper()?
+        let a = r.source()?
+        if !r.take(")") { fail r.lost("`)`") }
+        r.depth -= 1
+        return a
+    }
+    if r.peek(0) == '"' { return .Folder(r.quoted()?) }
+    if r.peek(0) == '#' {
+        let end = r.at + 1
+        while end < r.text.len() && (in_name(r.text.byte(end)) || r.text.byte(end) == '/') { end += 1 }
+        let tag = std.text.lower(r.text[r.at..end].clone())
+        if tag.len() == 1 { fail r.lost("a tag") }
+        r.at = end
+        return .Tag(tag)
+    }
+    if std.text.matches_at(r.text, r.at, "[[") || r.name() == "outgoing" || r.name() == "csv" {
+        fail Bad { why: "Noltz can't take notes from links or CSV files yet, only from folders and tags" }
+    }
+    fail r.lost("a folder in quotes or a tag")
+}
+
+priv fn two(op: Op, move a: Expr, move b: Expr) -> Expr { .Two { op, a: Box.new(move a), b: Box.new(move b) } }
+
+priv fn Reader.expr(mut r: Reader) -> Expr fails { Bad } {
+    r.deeper()?
+    let a = r.comparison()?
+    while r.joint() is .Some(all) { a = two(if all { .And } else { .Or }, move a, r.comparison()?) }
+    r.depth -= 1
+    a
+}
+
+priv fn Reader.comparison(mut r: Reader) -> Expr fails { Bad } {
+    let a = r.sum()?
+    loop {
+        let op: Op = if r.take(">=") { .AtLeast } else if r.take("<=") { .AtMost } else if r.take("!=") { .Other }
+            else if r.take(">") { .More } else if r.take("<") { .Less } else if r.take("=") { .Same } else { return a }
+        a = two(op, move a, r.sum()?)
+    }
+}
+
+priv fn Reader.sum(mut r: Reader) -> Expr fails { Bad } {
+    let a = r.product()?
+    loop {
+        let op: Op = if r.take("+") { .Plus } else if r.take("-") { .Minus } else { return a }
+        a = two(op, move a, r.product()?)
+    }
+}
+
+priv fn Reader.product(mut r: Reader) -> Expr fails { Bad } {
+    let a = r.atom()?
+    loop {
+        let op: Op = if r.take("*") { .Times } else if r.take("/") { .Over } else if r.take("%") { .Rest } else { return a }
+        a = two(op, move a, r.atom()?)
+    }
+}
+
+priv fn Reader.atom(mut r: Reader) -> Expr fails { Bad } {
+    r.skip()
+    let c = r.peek(0)
+    if c == '!' {
+        r.at += 1
+        r.deeper()?
+        let a = r.atom()?
+        r.depth -= 1
+        return .Not(Box.new(move a))
+    }
+    if c == '(' {
+        r.at += 1
+        let a = r.expr()?
+        if !r.take(")") { fail r.lost("`)`") }
+        return a
+    }
+    if c == '"' { return .Is(.Text(r.quoted()?)) }
+    let digit = if c == '-' { r.peek(1) } else { c }
+    if digit >= '0' && digit <= '9' {
+        let end = r.at + 1
+        while end < r.text.len() && ((r.text.byte(end) >= '0' && r.text.byte(end) <= '9') || r.text.byte(end) == '.') { end += 1 }
+        let .Ok(n) = try std.num.parse_f64(r.text[r.at..end].clone()) else { fail r.lost("a number") }
+        r.at = end
+        return .Is(.Number(n))
+    }
+    let name = r.name()
+    if name.is_empty() || r.at_step() { fail r.lost("a field or value") }
+    r.at += name.len()
+    if r.peek(0) == '(' { return r.call(name)? }
+    match name {
+        "true" | "True" => return .Is(.Bool(true)), "false" | "False" => return .Is(.Bool(false)), "null" => return .Is(.Nothing)
+        "file" => if r.peek(0) == '.' { r.at += 1; return .File(r.file_field()?) }
+        _ => {}
+    }
+    if r.peek(0) == '.' || r.peek(0) == '[' { fail Bad { why: "Noltz can't look inside `$name` yet" } }
+    .Property(name)
+}
+
+priv fn Reader.file_field(mut r: Reader) -> Field fails { Bad } {
+    let name = r.name()
+    r.at += name.len()
+    let f: Field = match name {
+        "name" => .Name, "path" => .Path, "folder" => .Folder, "link" => .Link, "size" => .Size, "tags" => .Tags
+        "ctime" => .Created, "cday" => .CreatedDay, "mtime" => .Modified, "mday" => .ModifiedDay
+        _ => fail Bad { why: "Noltz doesn't have `file.$name` yet" }
+    }
+    if f is .Created | .CreatedDay { r.created = true }
+    if r.peek(0) == '.' || r.peek(0) == '[' { fail Bad { why: "Noltz can't look inside `file.$name` yet" } }
+    f
+}
+
+priv fn Reader.call(mut r: Reader, name: str) -> Expr fails { Bad } {
+    r.at += 1
+    let f: Call = match name {
+        "date" => .Date, "dur" => .Dur, "dateformat" => .DateFormat, "contains" => .Contains, "lower" => .Lower, "upper" => .Upper
+        "length" => .Length, "default" => .Default, "striptime" => .StripTime
+        _ => fail Bad { why: "Noltz doesn't have the function `$name` yet" }
+    }
+    // `date(today)` and `dur(7 days)` have a language of their own inside.
+    if f is .Date | .Dur {
+        let end = std.text.find_byte_in(r.text, r.at, r.text.len(), ')')
+        let inside: str = r.text[r.at..end].trim().clone()
+        let bare = std.text.strip_suffix(std.text.strip_prefix(inside, "\"") ?? inside, "\"") ?? inside
+        let literal: Option<Value> = if f is .Dur { span_of(bare) } else if day_named(inside, r.now) is .Some(at) { .Some(.Date(at)) }
+            else if date_in(inside) is .Some(at) { .Some(.Date(at)) } else { .None }
+        if end < r.text.len() && literal is .Some(v) { r.at = end + 1; return .Is(v.clone()) }
+        if f is .Dur { fail r.lost("a duration like `7 days`") }
+    }
+    let args: Vec<Expr> = []
+    if !r.take(")") {
+        args.push(r.expr()?)
+        while r.take(",") { args.push(r.expr()?) }
+        if !r.take(")") { fail r.lost("`)`") }
+    }
+    .Call { f, args }
+}
+
+/// `today`, `eow` and the like. Weeks start on Monday, and what ends a span is its last millisecond.
+priv fn day_named(name: str, now: i64) -> Option<i64> {
+    let today = midnight(now)
+    let day = civil(now)
+    let first = today - (day.day.to_i64() - 1) * DAY
+    let monday = today - (floor_div(now, DAY) + 3 - floor_div(floor_div(now, DAY) + 3, 7) * 7) * DAY
+    let january = moved(first, 1 - day.month.to_i64(), 0)
+    .Some(match name {
+        "now" => now, "today" => today, "yesterday" => today - DAY, "tomorrow" => today + DAY
+        "sow" | "start-of-week" => monday
+        "eow" | "end-of-week" => monday + 7 * DAY - 1
+        "som" | "start-of-month" => first
+        "eom" | "end-of-month" => moved(first, 1, -1)
+        "soy" | "start-of-year" => january
+        "eoy" | "end-of-year" => moved(january, 12, -1)
+        _ => return .None
+    })
+}
+
+/// `7 days`, `1 week, 2 days`, `4hr2min`.
+priv fn span_of(text: str) -> Option<Value> {
+    let b: [u8] = text
+    let months: i64 = 0
+    let ms: i64 = 0
+    let i: u64 = 0
+    let any = false
+    loop {
+        while i < b.len() && (b[i] == ' ' || (any && b[i] == ',')) { i += 1 }
+        if i == b.len() { break }
+        let sign: i64 = if b[i] == '-' { i += 1; -1 } else { 1 }
+        let from = i
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+        if i == from || i - from > 6 { return .None }
+        let n = digits(b, from, i - from)?
+        if n > MAX_COUNT { return .None }
+        n = n * sign
+        while i < b.len() && b[i] == ' ' { i += 1 }
+        let word = i
+        while i < b.len() && b[i] >= 'a' && b[i] <= 'z' { i += 1 }
+        match text[word..i] {
+            "year" | "years" | "yr" | "yrs" => months += n * 12
+            "month" | "months" | "mo" | "mos" => months += n
+            "week" | "weeks" | "wk" | "wks" | "w" => ms += n * 7 * DAY
+            "day" | "days" | "d" => ms += n * DAY
+            "hour" | "hours" | "hr" | "hrs" | "h" => ms += n * HOUR
+            "minute" | "minutes" | "min" | "mins" | "m" => ms += n * 60_000
+            "second" | "seconds" | "sec" | "secs" | "s" => ms += n * 1000
+            _ => return .None
+        }
+        any = true
+    }
+    if any { .Some(.Span { months, ms }) } else { .None }
+}

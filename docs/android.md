@@ -18,6 +18,18 @@ The editor shows Markdown source, including unsupported syntax. The preview lays
 
 The preview shows front matter as **Properties**: names and values, which you can fold. Links in them open. Tap a checkbox, a value or a name to change it, **×** to remove a list item, **+** to add one and **Add property** for a new one. A note without properties has **Add property…** in its title's actions. Each change is staged in the editor: review it and save. The Mac app writes the same bytes in place. Values that need the editor, and an unclosed or unreadable block, stay as text.
 
+### Dataview queries
+
+The reader and the preview answer `dataview` blocks over the open folder, as the Obsidian plugin does. Tap a note in the result to open it. A query waits until the folder is indexed and follows later changes.
+
+- `TABLE` and `LIST`, with `WITHOUT ID` and `AS`. `FROM` takes folders, notes and tags, with `AND`, `OR`, `-` and parentheses. Then any number of `WHERE`, `SORT` and `LIMIT`.
+- Properties, and `file.name`, `path`, `folder`, `link`, `size`, `tags`, `ctime`, `cday`, `mtime` and `mday`.
+- `date`, `dur`, `dateformat`, `striptime`, `contains`, `lower`, `upper`, `length` and `default`.
+
+Anything else, such as `TASK`, `GROUP BY`, `FLATTEN`, `key:: value` fields and DataviewJS, is unsupported. An unsupported query says why and shows its text rather than part of an answer. A result shows up to 500 rows.
+
+**Creation dates differ from Obsidian on a computer.** Android's folder access has none. `file.ctime` and `file.cday` are the note's `created` property (also `created_at`, `date created` or `creation date`), or else the earliest change that Noltz has seen. So a note edited just before Noltz first read the folder can look new, until that change is older than the query asks for. Later edits don't move the date. Noltz keeps these dates with the text it stores for a device folder: opening another folder starts them over, and for private notes they last until the app closes.
+
 ## Build and update
 
 Use the Blood version pinned in `workspace.blood`, the Android Studio JDK, SDK platform 37 and build tools 37.0.0. Use a matching LLVM 21 WebAssembly linker. On a Mac with Homebrew's `lld@21` installed, run from the repository root.
@@ -66,10 +78,11 @@ Check the instrumentation summary. The runner gives each test disposable private
 | Part | Responsibility |
 |---|---|
 | `core/snapshot.blood` | Read-only index over supplied paths and text. Shares the Mac query engine and link parser. Returns paths and line numbers. |
+| `core/dataview.blood` | Reads a `dataview` block and answers it from a snapshot. The host supplies dates as local time and today's. |
 | `portable/` | Freestanding Blood exports for snapshots, formatted text runs, sections and task edits. No filesystem, DOM or native calls. |
 | `mobile/engine.js`, `worker.js`, `catalog.js` | Call the Wasm ABI off the input thread. A replacement listing gets a fresh worker. |
 | `mobile/notebook.js`, `edit.js`, `store.js` | Scope reads, checkpoints and saves. Keep read text between starts. Map textarea selections to edits while retaining BOM and original line separators. |
-| `mobile/screen.js`, `library.js`, `files.js`, `reader.js`, `tables.js`, `toolbar.js` | Navigation, search, preview, touch actions and keyboard interaction. Note content becomes text nodes. |
+| `mobile/screen.js`, `library.js`, `files.js`, `reader.js`, `queries.js`, `tables.js`, `toolbar.js` | Navigation, search, preview, touch actions and keyboard interaction. Note content becomes text nodes. |
 | `mobile/android.js`, `android/` | Local WebView origin, lifecycle, IME insets, intents, directory grants, verified file publication and recovery. |
 
 For a browser host, pass a different adapter to `start` in `mobile/main.js`. Implement `listen(callback)` and asynchronous `request(op, args)`. A listing identifies one workspace and its capabilities. Read replies carry an opaque version. Save must check that version or use exclusive creation for a null version. Drafts are scoped by workspace. Keep provider access, permissions and persistence in the adapter. A browser file adapter is still needed.
