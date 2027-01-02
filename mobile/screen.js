@@ -1,7 +1,8 @@
 import { Notebook, Document, titleOf, folderOf, pathFor, sameListing } from './notebook.js'
 import { copyTitle, restore } from './files.js'
 import { Library } from './library.js'
-import { renderRows } from './reader.js'
+import { renderRows, inlineWith } from './reader.js'
+import { findQueries, askAll, renderQuery } from './queries.js'
 import { bindToolbar } from './toolbar.js'
 import { $, choose, toast } from './controls.js'
 
@@ -65,7 +66,7 @@ export function start(host) {
         $('outline').hidden = !reading
         $('share').hidden = !reading
         if (mode === 'home') {
-            doc = null
+            doc = asked = null
             trail.length = 0
             body.value = title.value = ''
             article.replaceChildren()
@@ -85,6 +86,7 @@ export function start(host) {
         if (!listing) return
         book?.close()
         book = new Notebook(host, listing)
+        answered.clear()
         library.show(book, reset)
         display('home')
         if (listing.draft) {
@@ -132,7 +134,8 @@ export function start(host) {
             block = [...props.querySelectorAll('.prop')].reverse().find(p => Number(p.dataset.line) <= line) || props
         } else {
             block = article.querySelector(`[data-line="${line}"]`) ||
-                article.querySelector(`[data-line="${line - 1}"]`)
+                article.querySelector(`[data-line="${line - 1}"]`) ||
+                [...article.querySelectorAll('.query')].find(q => q.dataset.line <= line && line <= q.dataset.end)
         }
         if (!block) return
         block.scrollIntoView({ block: 'center' })
@@ -140,19 +143,65 @@ export function start(host) {
         setTimeout(() => block.classList.remove('focus-line'), 1600)
     }
 
+    // The queries on the page, how to draw one, and the index that answered them.
+    let asked = null
+    // The last answer to each query of this folder, which shows until there is a newer one.
+    const answered = new Map()
+
+    async function answer(queries, from) {
+        const missed = await from.indexed
+        const answers = await askAll(from, queries)
+        const first = answers.findIndex(a => a.created)
+        queries.forEach((q, i) => {
+            Object.assign(q, { answer: answers[i], missed, explain: i === first })
+            answered.set(q.text, { answer: q.answer, missed, explain: q.explain })
+        })
+    }
+
+    // Answers that had to wait for the index, or that another listing or day made stale.
+    async function update() {
+        const page = asked
+        const from = book
+        if (!page || page.book === from) return
+        page.book = from
+        try {
+            await answer(page.queries, from)
+        } catch {
+            page.queries.forEach(q => { q.answer ??= { problem: 'Index unavailable. Refresh the folder.' } })
+        }
+        if (asked !== page || page.book !== from) return
+        const blocks = article.querySelectorAll('.query')
+        page.queries.forEach((q, i) => blocks[i]?.replaceWith(renderQuery(q, page.how)))
+    }
+
     async function render(preview = false, line, scroll = 0) {
         const value = doc.source.value
         headings = []
+        asked = null
         try {
             if (value.length > 200000 || value.split('\n', 5001).length > 5000) throw new Error()
             const rows = await book.catalog.call('render', value)
             const at = key => `${book.info.workspace}\n${doc.path}\n${key}`
+            const widths = {
+                saved: key => tableWidths.get(at(key)),
+                save: (key, widths) => widths ? tableWidths.set(at(key), widths) : tableWidths.delete(at(key)),
+            }
+            const link = preview ? null : (target, path) => run(() => path ? visit(path) : follow(target))
+            const waiting = 'Reading notes…'
+            const queries = findQueries(rows)
+            if (queries.length) {
+                asked = { queries, how: { cell: inlineWith(link), waiting, ...widths } }
+                queries.forEach(q => Object.assign(q, answered.get(q.text)))
+                // With the index ready the page opens complete, so that Back finds its place.
+                // If that fails, `update` says so in place of the answer.
+                if (book.ready) {
+                    await answer(queries, book).then(() => { asked.book = book }, () => {})
+                }
+            }
             headings = renderRows(article, rows, {
-                widths: {
-                    saved: key => tableWidths.get(at(key)),
-                    save: (key, widths) => widths ? tableWidths.set(at(key), widths) : tableWidths.delete(at(key)),
-                },
-                link: preview ? null : target => run(() => follow(target)),
+                widths,
+                link,
+                waiting,
                 tick: preview || !book.info.editInPlace ? null : at => run(() => tick(at)),
                 toggle: preview || !book.info.editInPlace ? null : at => run(() => tick(at, true)),
                 change: preview || !book.info.editInPlace ? null : {
@@ -169,6 +218,7 @@ export function start(host) {
             if (!value) article.textContent = 'Empty note.'
             article.classList.remove('plain')
         } catch {
+            asked = null
             article.textContent = value
             article.classList.add('plain')
             toast('Showing the original Markdown.')
@@ -176,6 +226,7 @@ export function start(host) {
         display(preview ? 'preview' : 'read')
         article.scrollTop = scroll
         if (line !== undefined) jump(line)
+        update()
     }
 
     async function open(path, line, version, target, scroll) {
@@ -214,6 +265,12 @@ export function start(host) {
             if (!library.paths.has(path)) throw new Error('This note was moved or deleted.')
             await open(path, line, version)
         }
+    }
+
+    // A note that a query found. Its path needs no resolving.
+    async function visit(path) {
+        if (!library.paths.has(path)) throw new Error('This note was moved or deleted.')
+        await open(path, undefined, null, 'query')
     }
 
     async function follow(target) {
@@ -387,6 +444,7 @@ export function start(host) {
         old.close()
         if (doc) doc.book = book
         library.show(book, false)
+        if (mode === 'read') update()
     }
 
     async function relist() {
@@ -509,6 +567,7 @@ export function start(host) {
         const to = pathFor(title, folderOf(path))
         if (to === path) return
         await book.request('rename', { path, version, to })
+        book.moved(path, to)
         await relist()
         toast('Note renamed', 1600)
         return to
@@ -584,7 +643,14 @@ export function start(host) {
 
     function event(name, text) {
         if (name === 'pause' && doc?.dirty) doc.checkpoint(status)
-        if (name === 'resume') refresh()
+        if (name === 'resume') {
+            refresh()
+            // `today` may be another day by now.
+            if (asked && mode === 'read') {
+                asked.book = null
+                update()
+            }
+        }
         if (name === 'scanning') loading('Reading folder…')
         if (name === 'back') {
             if ($('sheet').open) $('sheet').close()

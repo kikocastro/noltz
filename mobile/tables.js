@@ -13,7 +13,8 @@ export function renderTable(header, rule, body, { cell, saved, save }) {
     table.append(cols)
     const add = ({ row, line }, tag) => {
         const tr = document.createElement('tr')
-        tr.dataset.line = line
+        // Rows that no line of the note holds have none.
+        if (line !== undefined) tr.dataset.line = line
         for (let c = 0; c < columns; c++) {
             const td = document.createElement(tag)
             const how = rule.marker[c]

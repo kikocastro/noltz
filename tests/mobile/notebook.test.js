@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Notebook, Document, pathFor } from '../../mobile/notebook.js'
+import { Notebook, Document, pathFor, wallTime } from '../../mobile/notebook.js'
 
 test('late text from another folder never enters the current index', async () => {
     const read = Promise.withResolvers()
@@ -160,4 +160,43 @@ test('private notes, undated files and a broken store are read every time', asyn
     const broken = { load: async () => { throw new Error('no') }, write: async () => { throw new Error('no') } }
     const { supplied } = await launch(broken, files)
     assert.equal(supplied.size, 2)
+})
+
+test('a note keeps its earliest known date through edits, renames and restarts', async () => {
+    const day = 86400000
+    const store = memory()
+    const files = { 'a.md': { text: 'um', modified: 10 * day }, 'b.md': { text: 'dois', modified: 20 * day } }
+    const created = book => Object.fromEntries(book.stamps().map(s => [s.path, s.created]))
+    const first = await launch(store, files)
+    assert.equal(await first.book.indexed, 0)
+    assert.deepEqual(created(first.book), { 'a.md': wallTime(10 * day), 'b.md': wallTime(20 * day) })
+
+    // An edit that another app made, met by opening the note before the index gets to it.
+    files['a.md'] = { text: 'UM!', modified: 30 * day }
+    await first.book.request('read', { path: 'a.md' })
+    const next = await launch(store, files)
+    assert.deepEqual(next.reads, ['a.md'])
+    assert.deepEqual(created(next.book), { 'a.md': wallTime(10 * day), 'b.md': wallTime(20 * day) })
+    assert.equal(next.book.stamps()[0].modified, wallTime(30 * day))
+
+    // A file put back from an older copy is as old as that copy.
+    files['b.md'] = { text: 'two', modified: 5 * day }
+    assert.equal(created((await launch(store, files)).book)['b.md'], wallTime(5 * day))
+
+    next.book.moved('a.md', 'c.md')
+    const listing = { workspace: 'w', notes: [{ path: 'c.md', size: 3, modified: 30 * day }] }
+    const renamed = new Notebook({ store, request: async () => ({ text: 'UM!', version: 'c' }) }, listing,
+        () => ({ close() {}, call: async op => op === 'supply' ? true : '' }), next.book)
+    await renamed.index(() => {})
+    assert.deepEqual(created(renamed), { 'c.md': wallTime(10 * day) })
+    assert.deepEqual([...store.kept.keys()], ['c.md'])
+})
+
+test('entries from before dates were kept count from their last change', async () => {
+    const store = memory()
+    const files = { 'a.md': { text: 'um', modified: 86400000 } }
+    await launch(store, files)
+    delete store.kept.get('a.md').born
+    files['a.md'] = { text: 'UM', modified: 9 * 86400000 }
+    assert.equal((await launch(store, files)).book.stamps()[0].created, wallTime(86400000))
 })

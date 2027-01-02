@@ -1,0 +1,125 @@
+namespace core.dataview
+
+/// 2 January 2027, 15:05.
+priv const NOW: i64 = 1_798_902_300_000
+
+priv fn on(text: str) -> i64 { date_in(text) ?? 0 }
+
+/// `path`, when it was created and last changed, and its text.
+priv fn vault(files: Vec<(str, str, str, str)>) -> core.vault.Snapshot {
+    let s = core.vault.Snapshot.new([f.0.clone() for f in files])
+    for f in files { let _ = s.supply(f.0, f.3.clone()) }
+    s.stamp([Stamp { path: f.0.clone(), created: on(f.1), modified: on(f.2), size: f.3.len() } for f in files])
+    s
+}
+
+priv fn sample() -> core.vault.Snapshot {
+    vault([
+        ("Hub.md", "2026-06-01", "2026-06-02", "")
+        ("Garden/Mint.md", "2026-12-30T10:00", "2026-12-31T09:00", "---\nrating: 4\ntags: [plants, herb/fresh]\nsee: \"[[Rose|the rose]]\"\n---\n")
+        ("Garden/Rose.md", "2026-03-01", "2027-01-01T08:30", "---\nrating: 10\nlast seen: 2026-12-24\n---\nA #Flower here\n```\n#code\n```")
+        ("Garden/Old/Fern.md", "2026-12-26", "2026-12-26", "")
+        ("inbox/Raw.md", "2027-01-01", "2027-01-01", "")
+        ("inbox notes.md", "2026-12-27T23:59", "2026-12-28", "")
+        ("Lost.md", "", "", "")
+    ])
+}
+
+/// Cells with `|` between them and rows on lines of their own, or what is wrong.
+priv fn table(s: core.vault.Snapshot, query: str) -> str {
+    let a = ask(s, query, NOW)
+    if !a.problem.is_empty() { return a.problem }
+    let lines: Vec<str> = if a.list { [] } else { [std.text.join(a.heads, "|")] }
+    for row in a.rows { lines.push(std.text.join([std.text.join([p.text.clone() for p in cell], "") for cell in row], "|")) }
+    std.text.join(lines, "\n")
+}
+
+/// The notes for which `rule` holds, by name.
+priv fn where(rule: str) -> str { table(sample(), "LIST WHERE $rule").replace("\n", ", ") }
+
+/// One value, asked of `Garden/Rose`.
+priv fn value(expr: str) -> str { table(sample(), "LIST WITHOUT ID $expr FROM \"Garden/Rose\"") }
+
+test "dataview tables of recent notes read as in the plugin" {
+    let s = sample()
+    let created = "TABLE WITHOUT ID\n  file.link AS \"Note\",\n  dateformat(file.cday, \"yyyy-MM-dd\") AS \"Created\",\n  file.folder AS \"Folder\"\nFROM \"\" AND -\"inbox\" AND -\"_plug\" AND -\".trash\"\nWHERE file.cday >= date(today) - dur(7 days)\nSORT file.cday DESC\n"
+    // The seventh day back counts in full. A folder is left out with its name alone, not with what starts like it.
+    assert table(s, created) == "Note|Created|Folder\nMint|2026-12-30|Garden\ninbox notes|2026-12-27|\nFern|2026-12-26|Garden/Old"
+    let edited = "TABLE WITHOUT ID file.link AS \"Note\", dateformat(file.mday, \"yyyy-MM-dd\") AS \"Last edited\"\nFROM -\"inbox\"\nWHERE file.mday >= date(today) - dur(7 days) AND file.cday < date(today) - dur(7 days)\nSORT file.mday DESC\nLIMIT 50"
+    assert table(s, edited) == "Note|Last edited\nRose|2027-01-01"
+    let a = ask(s, created, NOW)
+    assert a.rows[0][0][0] == Shown { text: "Mint", path: "Garden/Mint.md" } && a.total == 3 && a.created
+    assert !ask(s, "TABLE file.mday", NOW).created
+}
+
+test "dataview takes notes from folders, files and tags" {
+    let s = sample()
+    assert table(s, "LIST FROM \"Garden\"") == "Mint\nFern\nRose"
+    assert table(s, "LIST FROM \"Garden/Rose\" OR \"Garden/Old\"") == "Fern\nRose"
+    assert table(s, "LIST FROM #herb or #flower") == "Mint\nRose"
+    assert table(s, "LIST FROM #code") == "" && table(s, "LIST FROM \"Nowhere\"") == ""
+    assert table(s, "LIST FROM !(\"Garden\" or \"inbox\")") == "Hub\nLost\ninbox notes"
+    // From left to right: `and` does not come first.
+    assert table(s, "LIST FROM \"Garden/Old\" or \"Garden\" and #plants") == "Mint"
+}
+
+test "dataview compares properties, and nothing comes before everything" {
+    assert where("rating > 5") == "Rose" && where("rating >= 4 and rating < 10") == "Mint"
+    assert where("rating and !contains(tags, \"plants\")") == "Rose"
+    assert where("last-seen = date(2026-12-24)") == "Rose" && where("Last-Seen") == "Rose"
+    assert where("file.cday < date(2026-01-01)") == "Lost"
+    assert where("file.cday = null") == "Lost" && where("file.name = \"Mint\" or file.name = \"mint\"") == "Mint"
+    assert where("contains(lower(file.path), \"garden/o\")") == "Fern"
+    assert table(sample(), "LIST rating SORT rating DESC, file.name ASC LIMIT 3") == "Rose|10\nMint|4\nFern|-"
+    assert table(sample(), "LIST LIMIT 3 SORT file.name DESC") == "Rose\nMint\nFern"
+}
+
+test "dataview works out dates, numbers and texts" {
+    assert value("date(today)") == "January 02, 2027" && value("date(now)") == "3:05 PM - January 02, 2027"
+    assert value("date(sow)") == "December 28, 2026" && value("date(eom)") == "11:59 PM - January 31, 2027"
+    assert value("date(2026-01-31) + dur(1 month)") == "February 28, 2026" && value("date(2026-12-31) - dur(1 yr, 2 d)") == "December 29, 2025"
+    assert value("dur(1 week, 3h)") == "7 days, 3 hours" && value("date(\"2026-02-30\")") == "-"
+    assert value("dateformat(file.mtime, \"EEE d MMM yy 'at' HH:mm\")") == "Fri 1 Jan 27 at 08:30"
+    assert value("1 + 2 * 3") == "7" && value("(1 + 2) * 3 / 2") == "4.5" && value("-3 - 1") == "-4"
+    assert value("\"a \\\"b\\\" \" + rating") == "a \"b\" 10" && value("length(file.tags)") == "1" && value("default(nope, \"x\")") == "x"
+    assert value("file.tags") == "#flower" && value("nope") == "-" && value("date(today) - nope") == "-"
+}
+
+test "dataview follows links in properties and names columns as they are written" {
+    let a = ask(sample(), "table rating, see as Seen\n// not read\nfrom \"Garden/Mint\"", NOW)
+    assert a.heads == ["File", "rating", "Seen"]
+    assert a.rows[0][2][0] == Shown { text: "the rose", target: "Rose|the rose" }
+}
+
+test "dataview believes what a note says of its own creation" {
+    let s = vault([
+        ("A.md", "2027-01-01", "2027-01-01", "---\ncreated: \"March 9, 2020 5:04 PM\"\n---\n")
+        ("B.md", "2027-01-01", "2027-01-01", "---\ncreated_at: '2025-02-03T04:05:06.789012+00:00'\n---\n")
+        ("C.md", "2027-01-01", "2027-01-01", "---\ncreated: some day\n---\n")
+        ("D.md", "2027-01-01", "2027-01-01", "---\ndate: 2024-04-01\n---\n")
+        ("E.md", "2027-01-01", "2027-01-01", "---\ncreated: May 123456789012345678901234567890, 2021\n---\n")
+    ])
+    assert table(s, "LIST dateformat(file.ctime, \"yyyy-MM-dd HH:mm\")") == "A|2020-03-09 17:04\nB|2025-02-03 04:05\nC|2027-01-01 00:00\nD|2027-01-01 00:00\nE|2027-01-01 00:00"
+}
+
+test "dataview says what it can't do instead of showing part of it" {
+    let s = sample()
+    for (query, why) in [
+        ("TASK", "only TABLE and LIST"), ("TABLE a GROUP BY b", "GROUP BY"), ("LIST FROM [[Rose]]", "links"), ("LIST WHERE file.inlinks", "file.inlinks")
+        ("LIST WHERE regexmatch(\"a\", \"b\")", "regexmatch"), ("LIST WHERE rating.x", "look inside"), ("TABLE dateformat(file.mday, \"WW\") FROM \"Garden\"", "WW")
+        ("LIST WHERE dur(7 moons) = 1", "duration"), ("LIST WHERE dur(99999999 years) = 1", "duration"), ("LIST WHERE", "ends where"), ("LIST WHERE (rating", "`)`"), ("LIST LIMIT x", "whole number")
+        ("LIST FROM Garden", "folder in quotes"), ("LIST WHERE \"open", "quote"), ("hello", "TABLE or LIST"), ("", "ends where"), ("LIST SORT rating 5", "WHERE, SORT or LIMIT")
+        ("LIST WHERE dateformat(rating, \"yy\")", "number")
+    ] { assert table(s, query).contains(why) }
+    let deep = ""
+    for _ in 0..500 { deep.push("(") }
+    assert table(s, "LIST WHERE $deep").contains("nested") && table(s, "LIST WHERE ${deep.replace("(", "!")}1").contains("nested") && table(s, "LIST FROM ${deep.replace("(", "-")}\"a\"").contains("nested")
+    // A field in the text is not the same as no field.
+    assert table(vault([("A.md", "", "", "mood:: good")]), "LIST WHERE mood").contains("mood:: value")
+}
+
+test "dataview stops at a number of rows and counts the rest" {
+    let s = core.vault.Snapshot.new(["N$i.md" for i in 0..700])
+    let a = ask(s, "LIST", NOW)
+    assert a.rows.len() == 500 && a.total == 700
+}

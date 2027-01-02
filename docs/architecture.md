@@ -2,7 +2,7 @@
 
 | Package | Namespaces | Holds | Must not |
 |---|---|---|---|
-| `core` | `core.catalog`, `core.checkouts`, `core.capture`, `core.md`, `core.rich`, `core.buffer`, `core.link`, `core.vault`, `core.daily`, `core.props`, `core.outline`, `core.sections`, `core.table`, `core.blocks`, `core.mindmap`, `core.tasks`, `core.graph`, `core.git`, `core.review_git`, `core.review` | Markdown, editing, tables, notes, links, search, properties, headings, daily notes, templates, mind maps, tasks and queries over them, the graph of links, what Git says of a folder | depend on `ui`, or any OS other than through `std.sys` |
+| `core` | `core.catalog`, `core.checkouts`, `core.capture`, `core.md`, `core.rich`, `core.buffer`, `core.link`, `core.vault`, `core.daily`, `core.props`, `core.outline`, `core.sections`, `core.table`, `core.blocks`, `core.mindmap`, `core.tasks`, `core.dataview`, `core.graph`, `core.git`, `core.review_git`, `core.review` | Markdown, editing, tables, notes, links, search, properties, headings, daily notes, templates, mind maps, tasks and queries over them, the graph of links, what Git says of a folder | depend on `ui`, or any OS other than through `std.sys` |
 | `app` | `app` | window, drawing, input, themes, commands | parse Markdown or touch note files directly |
 
 [Android](android.md) compiles `core` and the `portable` adapter to freestanding WebAssembly. A worker owns one in-memory `core.vault.Snapshot` per listing. The same worker and touch UI can be embedded in a web host. Only `mobile/main.js` selects a host. The Kotlin adapter owns Android permissions, file publication, recovery and system events.

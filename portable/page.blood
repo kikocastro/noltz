@@ -35,6 +35,10 @@ fn page(text: str) -> Vec<Row> {
         let row = Row { kind: k, indent: q.indent }
         if q.block is .Task(mark) { row.marker = std.text.from_scalar(mark) }
         if q.block is .Ordered { row.marker = line[..q.content.to_u64()].trim().clone() }
+        // The language says whether a block is a query.
+        if q.block is .Fence && q.starts {
+            for word in line[q.content.to_u64()..].split_whitespace() { row.marker = word.clone(); break }
+        }
         if q.block is .Code | .Front | .Table {
             row.runs.push(Run { text: line.clone() })
         } else if !(q.block is .Fence) {

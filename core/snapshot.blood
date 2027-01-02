@@ -2,7 +2,11 @@
 /// No filesystem capability, writable Vault or numeric ID crosses this boundary.
 namespace core.vault
 
-pub struct Snapshot { priv index: Vault }
+pub struct Snapshot {
+    priv index: Vault
+    /// What the provider says of its files, by path.
+    priv stamps: Map<str, core.dataview.Stamp>
+}
 
 @derive(std.Json)
 pub struct SnapshotHit { pub path: str, pub line: u32, pub excerpt: str }
@@ -15,7 +19,13 @@ pub fn Snapshot.new(move paths: Vec<str>) -> Snapshot {
         if is_note_path(path) { v.notes.push(indexed_note(path, "")) }
     }
     v.reindex()
-    Snapshot { index: move v }
+    Snapshot { index: move v, stamps: Map.new() }
+}
+
+/// Dates and sizes for `core.dataview`, in place of those from before.
+pub fn Snapshot.stamp(mut s: Snapshot, move all: Vec<core.dataview.Stamp>) {
+    s.stamps = Map.new()
+    for x in move all { s.stamps.insert(x.path.clone(), move x) }
 }
 
 pub fn Snapshot.supply(mut s: Snapshot, path: str, move text: str) -> bool {

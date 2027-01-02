@@ -20,8 +20,14 @@ export function sameListing(a, b) {
     return b.notes.every(n => known.get(n.path)?.size === n.size && known.get(n.path)?.modified === n.modified)
 }
 
+// The time a clock on the wall here showed, as if it were UTC. Queries know no time zones.
+export const wallTime = ms => ms > 0 ? ms - new Date(ms).getTimezoneOffset() * 60000 : 0
+
 // Bytes of text the search index holds. It uses about three times as much memory.
 const INDEX_BYTES = 128 * 1024 * 1024
+
+// The earliest change known of a note. Entries from before this was kept have only the last one.
+const born = known => known ? known.born ?? known.modified : 0
 
 // Each listing owns an index. Read at most one file ahead of user actions.
 // A late read can only address the old worker, never its replacement.
@@ -29,6 +35,9 @@ export class Notebook {
     #host
     #store
     #closed = false
+    // Settles with the number of files that could not be read, once the index has the rest.
+    indexed = null
+    ready = false
     // `previous` is the index this one replaces. Unchanged files are not read again.
     constructor(host, listing, makeIndex = notes => new Catalog(notes), previous) {
         this.cache = previous?.info.workspace === listing.workspace ? previous.cache : new Map()
@@ -46,11 +55,29 @@ export class Notebook {
         return reply.then(data => {
             // A writer can keep both size and date. The text just read is the evidence.
             const known = this.cache.get(args.path)
-            if (known && known.version !== data.version) {
-                this.cache.delete(args.path)
-                this.#write([], [args.path])
+            if (known?.version && known.version !== data.version) {
+                this.#forget(args.path, known)
+                this.#write([args.path])
             }
             return data
+        })
+    }
+    // Drops what was read but not when the note is from. No file has a size below zero, so it is read again.
+    #forget(path, known) {
+        this.cache.set(path, { born: born(known), size: -1, modified: -1, version: '', value: '', length: 0 })
+    }
+    // A note that only changed its name is as old as before.
+    moved(from, to) {
+        const known = this.cache.get(from)
+        if (known) this.#forget(to, known)
+    }
+    // Folder access on Android has no creation dates. A note is at least as old as its earliest known change.
+    // `core.dataview` prefers what the note itself says.
+    stamps() {
+        return this.notes.map(({ path, size, modified }) => {
+            const first = born(this.cache.get(path))
+            const created = first && modified > 0 ? Math.min(first, modified) : first || modified
+            return { path, size, modified: wallTime(modified), created: wallTime(created) }
         })
     }
     // Stored text only saves reading. Without it the folder is simply read again.
@@ -80,7 +107,11 @@ export class Notebook {
             console.warn('Index not stored: ' + error?.name)
         }
     }
-    async index(update) {
+    index(update) {
+        this.indexed = this.#index(update)
+        return this.indexed
+    }
+    async #index(update) {
         await this.catalog.ready
         await this.#restore()
         let unsaved = []
@@ -92,6 +123,7 @@ export class Notebook {
             if (this.#closed) return
             if (note.size > budget || budget <= 0) { missed++; continue }
             let known = this.cache.get(note.path)
+            const first = born(known)
             if (known?.size !== note.size || known.modified !== note.modified) known = null
             if (!known) {
                 let data
@@ -105,6 +137,7 @@ export class Notebook {
                 reads++
                 const length = new TextEncoder().encode(data.text).length
                 known = { size: note.size, modified: note.modified, version: data.version,
+                    born: first && note.modified > 0 ? Math.min(first, note.modified) : first || note.modified,
                     value: new Source(data.text).value, length }
             }
             if (known.length > budget) { missed++; continue }
@@ -142,6 +175,8 @@ export class Notebook {
         }
         await this.#write(unsaved, gone)
         if (this.#store) console.info(`Index: ${reads} read of ${this.notes.length}`)
+        this.ready = true
+        return missed
     }
     close() {
         this.#closed = true

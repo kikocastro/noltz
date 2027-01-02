@@ -1,4 +1,5 @@
 import { renderTable } from './tables.js'
+import { renderQuery } from './queries.js'
 
 export function element(tag, text = '', className = '') {
     const node = document.createElement(tag)
@@ -71,24 +72,34 @@ function renderProps(row, { inline, toggle, fold, change }) {
     return props
 }
 
-export function renderRows(article, rows, { link, tick, toggle, fold, change, widths }) {
+// A run with a `path` leads to that very note. Any other target is resolved as a link.
+export const inlineWith = link => runs => runs.map(run => {
+    const leads = link && (run.path || run.target)
+    const node = element(leads ? 'a' : 'span', run.text, run.style ?? '')
+    if (leads) {
+        node.href = '#'
+        node.onclick = event => {
+            event.preventDefault()
+            event.stopPropagation()
+            link(run.target, run.path)
+        }
+    }
+    return node
+})
+
+export function renderRows(article, rows, { link, tick, toggle, fold, change, widths, waiting }) {
     const page = document.createDocumentFragment()
     const headings = []
-    const inline = runs => runs.map(run => {
-        const node = element(run.target && link ? 'a' : 'span', run.text, run.style ?? '')
-        if (run.target && link) {
-            node.href = '#'
-            node.onclick = event => {
-                event.preventDefault()
-                event.stopPropagation()
-                link(run.target)
-            }
-        }
-        return node
-    })
+    const inline = inlineWith(link)
     for (let line = 0; line < rows.length; line++) {
         const row = rows[line]
         if (row.kind === 'hidden') continue
+        if (row.query) {
+            page.append(renderQuery(row.query, { cell: inline, waiting, ...widths }))
+            // The closing fence, if there is one.
+            line = row.query.end
+            continue
+        }
         if (row.kind === 'props') {
             page.append(renderProps(row, { inline, toggle, fold, change }))
             continue

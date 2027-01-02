@@ -30,6 +30,12 @@ fn dispatch(mut s: core.vault.Snapshot, a: Vec<str>) -> str {
         "backlinks" => std.json.encode(s.backlinks(a[1], 100))
         "resolve" => std.json.encode(s.destination(a[1], a[2]))
         "link" => std.json.encode(s.link(a[1]))
+        "stamp" => {
+            let .Ok(all) = try std.json.decode<Vec<core.dataview.Stamp>>(a[1]) else { return "" }
+            s.stamp(move all)
+            "true"
+        }
+        "query" => std.json.encode(core.dataview.ask(s, a[1], std.num.parse_i64(a[2]) ?? 0))
         "render" => std.json.encode(page(a[1]))
         "section" => {
             if core.sections.place(a[2]) is .Heading(name) {

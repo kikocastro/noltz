@@ -79,3 +79,16 @@ test "portable ABI sizes replies before copying and rejects malformed requests" 
     assert call(h, r#"["search","Olá",""]"#, mut out) == 2 && out[0] == '['
     assert std.hot.try_box_drop<core.vault.Snapshot>(h)
 }
+
+test "portable queries answer from the dates a host gives, and fences say their language" {
+    let s = core.vault.Snapshot.new(["One.md", "Two.md"])
+    assert dispatch(mut s, ["supply", "Two.md", "---\ncreated: 2026-12-01\n---"]) == "true"
+    assert dispatch(mut s, ["stamp", r#"[{"path":"One.md","created":86400000,"modified":172800000,"size":3}]"#, ""]) == "true"
+    let query = "LIST dateformat(file.cday, \"yyyy-MM-dd\") SORT file.cday"
+    let reply = dispatch(mut s, ["query", query, "1798902300000"])
+    assert reply.contains(r#"[[{"text":"One","path":"One.md","target":""}],[{"text":"1970-01-02""#) && reply.contains(r#""text":"2026-12-01""#)
+    assert dispatch(mut s, ["query", "TASK", "0"]).contains(r#""problem":"Noltz"#)
+    let rows = page("```dataview\nLIST\n```\n~~~ js x\n~~~\n```\n```")
+    assert rows[0].marker == "dataview" && rows[1].kind == "code" && rows[2].marker.is_empty()
+    assert rows[3].marker == "js" && rows[5].marker.is_empty()
+}
